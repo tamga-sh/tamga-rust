@@ -4,12 +4,30 @@ What was changed to make local `cargo` builds and test runs of this crate faster
 to check before merging. Scope: the developer machine. CI (`.github/workflows/`) is not changed
 by this work; the follow-ups it needs are at the end.
 
-**Not measured on tamga-rust yet.** The settings were measured on alaz-app (a 1000-crate Rust
-workspace on an Intel MacBook Pro, macOS 26), whose `docs/dev/build-performance.md` holds the
-method and every number; the figures below are quoted from there. This crate is much smaller
-(about 170 crates in its normal dependency graph, 226 with dev-dependencies, 19 integration test
-files), so the absolute gains will be smaller. The ratios are expected to hold because the same
-two costs dominate: recompiling the edited crate, and linking one test binary per test file.
+**Measured on tamga-rust on 2026-11-09** (`main` at `eeb32df` against this branch, each in its
+own worktree after `cargo clean`, rustup `rustc 1.99.1`, Intel MacBook Pro i9-9880H, macOS 26,
+nothing else building; medians of three runs, the cold build once):
+
+| Scenario | `main` | this branch | Change |
+|---|---:|---:|---:|
+| cold `cargo test --no-run` | 67.3 s | 63.1 s | -6 % |
+| no-op rebuild | 1.1 s | 0.3 s | -68 % |
+| rebuild after a comment in `src/lib.rs` | 16.8 s | 3.2 s | **-81 %** |
+| rebuild after a comment in `tests/entitlements.rs` | 2.6 s | 1.9 s | -28 % |
+| `cargo nextest run` | 3.0 s | 2.8 s | -8 % |
+| `target/` | 0.93 GiB | 0.74 GiB | -20 % |
+| test executables in `target/debug/deps` | 20, 0.37 GiB | 2, 0.04 GiB | -90 % |
+
+Tests: 389 on `main`, 391 here (the two `test_layout` guard tests); with the binary and module
+prefixes removed the two lists are the same set, and every test passed on both. `cargo clippy
+--all-targets --all-features -- -D warnings` and `cargo fmt --check` are clean, and `cargo check
+--all-targets` passes with `--no-default-features --features native-tls` and with
+`--features blocking`. The loose `.o` files in `target/debug` (394 on `main`, 2258 here) are the
+C build scripts' objects (the same 394 on both) plus the incremental cache of this crate, not
+`split-debuginfo` output.
+
+The method and the reasons for each setting come from alaz-app (a 1000-crate workspace on the
+same machine), whose `docs/dev/build-performance.md` holds them; its figures are quoted below.
 
 ## What changed
 
@@ -106,9 +124,14 @@ metadata hash, so `target/` holds two copies of everything and each switch rebui
 graph. Fix it machine-wide, never per tool: `brew uninstall rust`, or put `~/.cargo/bin` first in
 the login shell's `PATH` and restart terminals and editors.
 
+**Done on the owner's machine on 2026-11-09**: `~/.cargo/bin` is first in `~/.zprofile` and
+`~/.zshrc`, and `brew unlink rust` removed Homebrew's `cargo` and `rustc` from `/usr/local/bin`
+(`brew link rust` undoes it).
+
 ## Verify before merging
 
-Nothing here was compiled or run when it was written. Before merging:
+Items 1, 2, 3 and 6 ran on 2026-11-09 (results at the top); 4 (coverage) and 5 (the probe) are
+still open. Before merging:
 
 1. **Same tests, none lost.** On `main` and on this branch, compare
    `cargo nextest list` (or `cargo test -- --list 2>/dev/null | grep -c ': test$'`). Expected:
