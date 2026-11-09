@@ -435,7 +435,11 @@ acts as a drift canary if a future dependency bump ever flips `preserve_order` o
 - Unit tests live inline (`#[cfg(test)]`) next to the code they cover. Integration tests live in
   `tests/*.rs`, one file per feature area (`tests/license_validation.rs`,
   `tests/checkout_license_file.rs`, etc.) and mock the HTTP layer with `wiremock` — no live server
-  required.
+  required. They compile into **one** test binary: `Cargo.toml` sets `autotests = false` and
+  `tests/it_all.rs` declares each file as `mod <file>;`, so a new test file must be added there
+  (`tests/test_layout.rs` fails otherwise). Run one file with
+  `cargo nextest run --test it_all -E 'test(/^<file>::/)'`; `cargo test --test <file>` no longer
+  exists. Why, and the dev-profile settings: `docs/dev/build-performance.md`.
 - `tests/fixtures/` holds known-good `.lic`/`.mach` files captured from a real Tamga API instance.
   These must come from a real server response, not be hand-constructed — the point of these tests is
   confirming this SDK's verifier reproduces the server's *actual* signing/serialization behavior
