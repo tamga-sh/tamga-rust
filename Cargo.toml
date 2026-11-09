@@ -11,6 +11,9 @@ documentation = "https://docs.rs/tamga"
 readme = "README.md"
 keywords = ["licensing", "software-licensing", "license-key", "activation", "entitlements"]
 categories = ["api-bindings", "cryptography", "authentication"]
+# The integration tests compile into one binary (`[[test]] it_all` below), so a new tests/*.rs
+# file is compiled only once tests/it_all.rs declares it; tests/test_layout.rs fails otherwise.
+autotests = false
 
 [package.metadata.docs.rs]
 all-features = true
@@ -67,6 +70,13 @@ insta = { version = "1", features = ["json"] }
 # Test-only: generating fresh Ed25519 keypairs for crypto unit tests
 # (production code only ever verifies, never generates, keys).
 rand = "0.8"
+
+# Every tests/*.rs file is a module of this one binary instead of a binary of its own: one link
+# of the dependency graph instead of nineteen (docs/dev/build-performance.md). A test that needs
+# a crate feature would get its own entry with `required-features`; none does today.
+[[test]]
+name = "it_all"
+path = "tests/it_all.rs"
 
 # Local build speed, see docs/dev/build-performance.md. On macOS the unpacked split-debuginfo
 # default left ~400k loose .o files in target/ and slowed every process launch, so it stays
