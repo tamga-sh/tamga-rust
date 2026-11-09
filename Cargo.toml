@@ -68,8 +68,15 @@ insta = { version = "1", features = ["json"] }
 # (production code only ever verifies, never generates, keys).
 rand = "0.8"
 
-# macOS: incremental caches and unpacked split-debuginfo grew target/ to hundreds of GB
-# (one dep-graph per test binary, ~400k loose .o files, each slowing every process launch).
+# Local build speed, see docs/dev/build-performance.md. On macOS the unpacked split-debuginfo
+# default left ~400k loose .o files in target/ and slowed every process launch, so it stays
+# "off"; with "off", incremental caches cost little disk and save most of a rebuild after an
+# edit. CI disables incremental through CARGO_INCREMENTAL=0, which overrides this profile.
 [profile.dev]
-incremental = false
+incremental = true
 split-debuginfo = "off"
+
+# Third-party crates without debug info: smaller test binaries and faster links. The crate's
+# own code keeps the default debug level, so backtraces and debuggers still work in it.
+[profile.dev.package."*"]
+debug = false
