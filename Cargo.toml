@@ -60,6 +60,9 @@ sha2 = "0.10"
 # in the Rust crypto ecosystem, already a near-universal transitive
 # dependency of crates like aes-gcm itself.
 zeroize = "1"
+# Constant-time comparison of the licence key a plain `.lic` carries with the one the
+# caller holds. Already in the tree through ed25519-dalek.
+subtle = "2"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util", "macros", "rt-multi-thread"] }

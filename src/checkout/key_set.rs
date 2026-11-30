@@ -30,10 +30,24 @@
 //! had; every SDK now shares this one.)
 //!
 //! Trying every key is sound because a [`SigningKeySet`] can only be built
-//! from keys the caller supplies — the account's published key set
-//! ([`crate::Client::signing_key_set`]) or public keys embedded in the
-//! application binary ([`SigningKeySet::from_public_keys`]) — never from
-//! anything the file carries.
+//! from keys the caller supplies, never from anything the file carries.
+//!
+//! # Trust anchor
+//!
+//! **Where the keys come from decides whether any of this protects you.** A
+//! key set fetched at runtime ([`crate::Client::signing_key_set`]) is only
+//! trustworthy in a backend the vendor controls. An application installed on a
+//! customer's machine or site must verify only against keys compiled into its
+//! build ([`SigningKeySet::from_public_keys`]) and must never merge fetched
+//! keys into that set: a rogue host, a TLS-intercepting proxy or an edited
+//! config could then inject the attacker's own key and sign any licence.
+//!
+//! Rotation is handled by shipping the new public key in a release *before*
+//! rotating, and by keeping retired keys in the set.
+//! [`crate::error::CheckoutError::UnknownSigningKey`] in a customer-side
+//! application therefore means "this build predates the rotation": the remedy
+//! is a release, never a fetch. Re-fetching on that error is fine in a vendor
+//! backend and nowhere else.
 //!
 //! # Ed25519 only
 //!
@@ -46,10 +60,13 @@
 
 /// A set of trusted Ed25519 public keys, indexed by `kid`.
 ///
-/// Build one from the account's published key set with
-/// [`crate::Client::signing_key_set`], from [`SigningKeySet::from_resources`],
-/// or from keys embedded in the binary with
-/// [`SigningKeySet::from_public_keys`]. Then pass it to
+/// Build one from keys embedded in the binary with
+/// [`SigningKeySet::from_public_keys`] — what an application on a customer's
+/// machine must do, and the only thing it should do. A vendor backend may
+/// instead build it from the account's published key set with
+/// [`crate::Client::signing_key_set`] or [`SigningKeySet::from_resources`];
+/// see the module's trust-anchor rule for why a customer-side application
+/// must not. Then pass it to
 /// [`crate::checkout::license_file::verify_license_file_with_key_set`] or
 /// [`crate::checkout::machine_file::verify_machine_file_with_key_set`].
 #[derive(Debug, Clone, Default)]
@@ -72,6 +89,11 @@ impl SigningKeySet {
     ///
     /// Each key's `kid` is derived with [`crate::crypto::ed25519::key_id`], so
     /// this works with no network access at all.
+    ///
+    /// **This is the constructor for an application installed on a customer's
+    /// machine**, fed with public keys compiled into the build. Include the
+    /// keys the account has retired as well as the current one, and ship the
+    /// next key in a release before the account rotates to it.
     pub fn from_public_keys<I, S>(public_keys: I) -> Result<Self, crate::error::CryptoError>
     where
         I: IntoIterator<Item = S>,
@@ -88,6 +110,11 @@ impl SigningKeySet {
 
     /// Builds a key set from the account's published key set, as returned by
     /// [`crate::Client::list_signing_keys`].
+    ///
+    /// **Vendor backends and tooling only.** Never merge the result into the
+    /// key set of an application installed on a customer's machine: keys
+    /// fetched at runtime are exactly what a rogue host or an intercepting
+    /// proxy would use to inject its own. See the module's trust-anchor rule.
     ///
     /// Lenient where [`SigningKeySet::from_public_keys`] is strict, and for the
     /// opposite reason: this input is the server's whole key history, and one

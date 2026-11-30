@@ -79,8 +79,13 @@
 pub enum TamgaError {
     /// Underlying HTTP transport error (connection, timeout, TLS, or
     /// malformed request such as an invalid `User-Agent`/timeout value).
+    ///
+    /// The URL's query string is removed before the error is stored: with
+    /// [`crate::transport::AuthTransport::Query`] it carries the credential, and
+    /// `reqwest` prints the URL in the error's `Display`. Build one with
+    /// [`TamgaError::http`] or `?`; both strip it.
     #[error("HTTP transport error: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(reqwest::Error),
     /// Response body could not be parsed as the expected JSON shape.
     #[error("failed to parse response body: {0}")]
     Json(#[from] serde_json::Error),
@@ -160,6 +165,31 @@ pub enum TamgaError {
     /// machine.
     #[error("pid taken: {detail}", detail = .0.detail)]
     PidTaken(Box<JsonApiError>),
+    /// `422 ENCRYPTION_REQUIRED` — a plain (`encrypt=false`) checkout was
+    /// requested by a licence-key bearer or against a policy with
+    /// `encrypted = true`. Request an encrypted file; the checkout helpers do
+    /// so by default under licence-key auth.
+    #[error("encryption required: {detail}", detail = .0.detail)]
+    EncryptionRequired(Box<JsonApiError>),
+    /// `LICENSE_SUSPENDED` — the licence is suspended: a `422` on checkout and
+    /// offline-proof generation, a `401` at the licence-key auth gate.
+    /// See also [`LicenseAuthCode`].
+    #[error("license suspended: {detail}", detail = .0.detail)]
+    LicenseSuspended(Box<JsonApiError>),
+    /// `LICENSE_EXPIRED` — the licence expired under a `REVOKE_ACCESS` policy:
+    /// a `422` on checkout and offline-proof generation, a `401` at the
+    /// licence-key auth gate. See also [`LicenseAuthCode`].
+    #[error("license expired: {detail}", detail = .0.detail)]
+    LicenseExpired(Box<JsonApiError>),
+    /// A validation reply failed response-signature verification — see
+    /// [`crate::response_signature::ResponseSignatureError`]
+    /// (`RESPONSE_SIGNATURE_INVALID` / `RESPONSE_SIGNATURE_MISSING`).
+    #[error(transparent)]
+    ResponseSignature(#[from] crate::response_signature::ResponseSignatureError),
+    /// [`crate::Client::activate_machine`] created the machine, but validation
+    /// did not come back `VALID`. See [`ActivationError`].
+    #[error(transparent)]
+    ActivationRefused(Box<ActivationError>),
     /// `422 METER_LIMIT_EXCEEDED` — [`crate::Client::increment_entitlement_usage`]
     /// (or [`crate::Client::decrement_entitlement_usage`], though decrement
     /// floors at `0` and cannot itself cross a cap upward) refused a write
@@ -346,6 +376,55 @@ pub enum ProofError {
     /// Signature verification itself failed — see [`CryptoError`].
     #[error(transparent)]
     Crypto(#[from] CryptoError),
+    /// A v2 proof's payload is not the expected JSON. Only reachable after the
+    /// signature verified.
+    #[error("invalid proof payload: {0}")]
+    InvalidPayload(String),
+    /// A v2 proof's payload version is not `2`.
+    #[error("unsupported proof payload version {0}")]
+    UnsupportedVersion(u64),
+    /// The proof belongs to another account.
+    #[error("proof is for another account")]
+    AccountMismatch,
+    /// The proof is about another machine.
+    #[error("proof is about another machine")]
+    MachineMismatch,
+    /// The proof names another machine fingerprint (`FINGERPRINT_MISMATCH`).
+    #[error("proof carries another machine fingerprint (FINGERPRINT_MISMATCH)")]
+    FingerprintMismatch,
+    /// The proof is about another licence (`LICENSE_MISMATCH`).
+    #[error("proof is about another license (LICENSE_MISMATCH)")]
+    LicenseMismatch,
+    /// The proof's licence belongs to another product (`PRODUCT_MISMATCH`).
+    #[error("proof is for another product (PRODUCT_MISMATCH)")]
+    ProductMismatch,
+    /// The proof's `dataset` is not the one the verifier required.
+    #[error("proof dataset does not match the expected dataset")]
+    DatasetMismatch,
+    /// The proof says the licence is suspended (`LICENSE_SUSPENDED`).
+    #[error("license is suspended (LICENSE_SUSPENDED)")]
+    LicenseSuspended,
+    /// The proof was issued in the future (`PROOF_NOT_YET_VALID`).
+    #[error("proof was issued in the future (PROOF_NOT_YET_VALID)")]
+    NotYetValid,
+    /// The proof is older than the caller's `max_age` (`PROOF_TOO_OLD`).
+    #[error("proof is too old (PROOF_TOO_OLD)")]
+    TooOld,
+}
+
+impl ProofError {
+    /// The cross-SDK error code, for the variants that have one.
+    pub fn code(&self) -> Option<&'static str> {
+        match self {
+            ProofError::FingerprintMismatch => Some("FINGERPRINT_MISMATCH"),
+            ProofError::LicenseMismatch => Some("LICENSE_MISMATCH"),
+            ProofError::ProductMismatch => Some("PRODUCT_MISMATCH"),
+            ProofError::LicenseSuspended => Some("LICENSE_SUSPENDED"),
+            ProofError::NotYetValid => Some("PROOF_NOT_YET_VALID"),
+            ProofError::TooOld => Some("PROOF_TOO_OLD"),
+            _ => None,
+        }
+    }
 }
 
 /// Cryptographic primitive failures — signature verification, decryption,
@@ -431,13 +510,17 @@ pub enum CheckoutError {
     ///
     /// **This is not a forgery.** It is the outcome a genuine file signed
     /// before a key rotation produces against a key set that has not caught up
-    /// — a stale set, an application shipped with one pinned key, or an
-    /// account whose public key was never published. A tampered file whose
+    /// — a set that predates the rotation (an application built before the new
+    /// key shipped), or an account whose public key was never published. A
+    /// tampered file whose
     /// `kid` *is* known fails as
     /// [`CheckoutError::Crypto`]`(`[`CryptoError::VerificationFailed`]`)`
     /// instead, and separating the two is the entire point of verifying
-    /// through a key set: the first calls for refreshing the keys, the second
-    /// for refusing the file.
+    /// through a key set: the first calls for a release that carries the new
+    /// public key (a vendor backend may instead fetch the set again; a
+    /// customer-side application must not, see
+    /// [`crate::checkout::key_set::SigningKeySet`]), the second for refusing
+    /// the file.
     ///
     /// Nothing about the file has been trusted at this point. Every key the
     /// caller holds has already been tried against the signature and none
@@ -451,13 +534,156 @@ pub enum CheckoutError {
         /// set did hold.
         kid: String,
     },
+    /// The file's signed `product_id` is not the expected product
+    /// (`PRODUCT_MISMATCH`).
+    #[error("license file belongs to another product (PRODUCT_MISMATCH)")]
+    ProductMismatch,
+    /// The file's signed `policy_id` is not an expected policy
+    /// (`POLICY_MISMATCH`). Also: a machine file whose policy differs from its
+    /// licence's.
+    #[error("file belongs to another policy (POLICY_MISMATCH)")]
+    PolicyMismatch,
+    /// The machine file belongs to another licence (`LICENSE_MISMATCH`).
+    #[error("machine file belongs to another license (LICENSE_MISMATCH)")]
+    LicenseMismatch,
+    /// The machine file is for another machine (`FINGERPRINT_MISMATCH`): its
+    /// signed fingerprint is not the caller's.
+    #[error("machine file is for another machine (FINGERPRINT_MISMATCH)")]
+    FingerprintMismatch,
+    /// A plain licence file's signed `key` is not the licence key the caller
+    /// holds (`LICENSE_KEY_MISMATCH`).
+    #[error("license file belongs to another license key (LICENSE_KEY_MISMATCH)")]
+    LicenseKeyMismatch,
+    /// The caller required an encrypted file and this one is plain
+    /// (`ENCRYPTION_REQUIRED`).
+    #[error("an encrypted file is required (ENCRYPTION_REQUIRED)")]
+    EncryptionRequired,
+    /// The caller required a signed `exp` and the file has none
+    /// (`EXPIRY_REQUIRED`).
+    #[error("a file with a signed expiry is required (EXPIRY_REQUIRED)")]
+    ExpiryRequired,
+    /// The file's `iat` is ahead of the verifier's clock by more than the
+    /// 60 second tolerance (`FILE_NOT_YET_VALID`). Either the file is forged or
+    /// the clock was wound back.
+    #[error("file issued in the future, iat {iat} (FILE_NOT_YET_VALID)")]
+    FileNotYetValid {
+        /// The `iat` claim, seconds since the Unix epoch.
+        iat: i64,
+    },
+    /// The licence is suspended (`LICENSE_SUSPENDED`). The file verified; the
+    /// licence it carries is not in good standing. The verified file is
+    /// attached so an application with a grace period can keep reading the
+    /// signed limits.
+    #[error("license is suspended (LICENSE_SUSPENDED)")]
+    LicenseSuspended(Box<crate::checkout::license_file::VerifiedLicenseFile>),
+    /// The licence's signed `expiry` passed more than 60 seconds ago
+    /// (`LICENSE_EXPIRED`). Attached as for [`CheckoutError::LicenseSuspended`].
+    #[error("license has expired (LICENSE_EXPIRED)")]
+    LicenseExpired(Box<crate::checkout::license_file::VerifiedLicenseFile>),
+    /// The licence lacks entitlement codes the caller required
+    /// (`ENTITLEMENTS_MISSING`).
+    #[error("license lacks required entitlements: {missing:?} (ENTITLEMENTS_MISSING)")]
+    EntitlementsMissing {
+        /// The required codes the licence does not carry.
+        missing: Vec<String>,
+    },
+    /// The file carries no `entitlements` list (`ENTITLEMENTS_UNAVAILABLE`):
+    /// it predates the server change, or was not a checkout payload.
+    #[error("file carries no entitlements list (ENTITLEMENTS_UNAVAILABLE)")]
+    EntitlementsUnavailable,
     /// Signature verification or decryption itself failed — see
     /// [`CryptoError`].
     #[error(transparent)]
     Crypto(#[from] CryptoError),
 }
 
+impl CheckoutError {
+    /// The cross-SDK error code (`PRODUCT_MISMATCH`, `LICENSE_EXPIRED`, ...)
+    /// for the variants that have one, `None` for the parse and crypto
+    /// failures.
+    pub fn code(&self) -> Option<&'static str> {
+        Some(match self {
+            CheckoutError::ProductMismatch => "PRODUCT_MISMATCH",
+            CheckoutError::PolicyMismatch => "POLICY_MISMATCH",
+            CheckoutError::LicenseMismatch => "LICENSE_MISMATCH",
+            CheckoutError::FingerprintMismatch => "FINGERPRINT_MISMATCH",
+            CheckoutError::LicenseKeyMismatch => "LICENSE_KEY_MISMATCH",
+            CheckoutError::EncryptionRequired => "ENCRYPTION_REQUIRED",
+            CheckoutError::ExpiryRequired => "EXPIRY_REQUIRED",
+            CheckoutError::FileNotYetValid { .. } => "FILE_NOT_YET_VALID",
+            CheckoutError::LicenseSuspended(_) => "LICENSE_SUSPENDED",
+            CheckoutError::LicenseExpired(_) => "LICENSE_EXPIRED",
+            CheckoutError::EntitlementsMissing { .. } => "ENTITLEMENTS_MISSING",
+            CheckoutError::EntitlementsUnavailable => "ENTITLEMENTS_UNAVAILABLE",
+            _ => return None,
+        })
+    }
+}
+
+/// [`crate::Client::activate_machine`] created a machine and validation did
+/// not come back `VALID`, so the machine was rolled back.
+///
+/// `code` and `detail` are the validation verdict (after the client-side scope
+/// assertion). If the rollback delete itself failed, `rollback_error` holds
+/// that failure and the machine row is still on the server: delete
+/// `machine_id` yourself.
+#[derive(Debug)]
+pub struct ActivationError {
+    /// The verdict that refused the activation.
+    pub code: crate::models::validation::ValidationCode,
+    /// The server's (or the client-side assertion's) explanation.
+    pub detail: String,
+    /// The machine that was created, if one was.
+    pub machine_id: Option<uuid::Uuid>,
+    /// Why the rollback delete failed, when it did.
+    pub rollback_error: Option<Box<TamgaError>>,
+}
+
+impl std::fmt::Display for ActivationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "machine activation refused: {:?} ({})",
+            self.code, self.detail
+        )?;
+        if let Some(err) = &self.rollback_error {
+            write!(f, "; rolling back the created machine also failed: {err}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ActivationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.rollback_error
+            .as_deref()
+            .map(|err| err as &(dyn std::error::Error + 'static))
+    }
+}
+
+impl From<reqwest::Error> for TamgaError {
+    fn from(err: reqwest::Error) -> Self {
+        TamgaError::http(err)
+    }
+}
+
+/// Removes the query string and fragment from the URL a transport error
+/// carries, so a query-parameter credential cannot reach a log through it.
+pub(crate) fn scrub_url(mut err: reqwest::Error) -> reqwest::Error {
+    if let Some(url) = err.url_mut() {
+        url.set_query(None);
+        url.set_fragment(None);
+    }
+    err
+}
+
 impl TamgaError {
+    /// Wraps a transport error as [`TamgaError::Http`], first removing the
+    /// query string and fragment from the URL it carries.
+    pub fn http(err: reqwest::Error) -> Self {
+        TamgaError::Http(scrub_url(err))
+    }
+
     /// The underlying JSON:API error object, for any variant that carries
     /// one. `None` for the transport (`Http`, `Json`), rate-limit and
     /// offline-verification variants, which never have a server error body.
@@ -477,6 +703,9 @@ impl TamgaError {
             | TamgaError::DatasetInvalid(err)
             | TamgaError::PidTaken(err)
             | TamgaError::MeterLimitExceeded(err)
+            | TamgaError::EncryptionRequired(err)
+            | TamgaError::LicenseSuspended(err)
+            | TamgaError::LicenseExpired(err)
             | TamgaError::NotFound(err)
             | TamgaError::Unauthorized(err)
             | TamgaError::Forbidden(err)
@@ -485,6 +714,8 @@ impl TamgaError {
             | TamgaError::Json(_)
             | TamgaError::RateLimited { .. }
             | TamgaError::Checkout(_)
+            | TamgaError::ResponseSignature(_)
+            | TamgaError::ActivationRefused(_)
             | TamgaError::Proof(_) => None,
         }
     }
@@ -552,6 +783,9 @@ impl TamgaError {
             "FINGERPRINT_TAKEN" => TamgaError::FingerprintTaken(Box::new(err)),
             "PID_TAKEN" => TamgaError::PidTaken(Box::new(err)),
             "METER_LIMIT_EXCEEDED" => TamgaError::MeterLimitExceeded(Box::new(err)),
+            "ENCRYPTION_REQUIRED" => TamgaError::EncryptionRequired(Box::new(err)),
+            "LICENSE_SUSPENDED" => TamgaError::LicenseSuspended(Box::new(err)),
+            "LICENSE_EXPIRED" => TamgaError::LicenseExpired(Box::new(err)),
             "NOT_FOUND" => TamgaError::NotFound(Box::new(err)),
             "UNAUTHORIZED" => TamgaError::Unauthorized(Box::new(err)),
             "FORBIDDEN" => TamgaError::Forbidden(Box::new(err)),

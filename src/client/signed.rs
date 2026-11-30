@@ -1,0 +1,166 @@
+//! Validation calls: product pinning, response-signature verification and
+//! the client-side scope assertion, in one place so every validation endpoint
+//! gets all three.
+
+use crate::models::validation::{ScopeObject, ValidationCode, ValidationMeta, ValidationResult};
+use crate::response_signature::{
+    accept_signature_value, verify_response_signature, ResponseSignatureError, SignatureHeaders,
+    ACCEPT_SIGNATURE_HEADER,
+};
+use crate::TamgaError;
+
+use super::Client;
+
+impl Client {
+    /// `scope` with the client's pinned product merged in. An explicit
+    /// `scope.product` wins.
+    pub(super) fn effective_scope(&self, scope: Option<ScopeObject>) -> Option<ScopeObject> {
+        match (self.config.product_id, scope) {
+            (None, scope) => scope,
+            (Some(product), None) => Some(ScopeObject {
+                product: Some(product),
+                ..Default::default()
+            }),
+            (Some(product), Some(mut scope)) => {
+                scope.product.get_or_insert(product);
+                Some(scope)
+            }
+        }
+    }
+
+    /// Sends a validation request and returns the reply body.
+    ///
+    /// With response signing configured the request carries
+    /// `Tamga-Accept-Signature` with a fresh nonce and the reply is verified
+    /// before its body is returned; a reply that fails never reaches the
+    /// caller. A non-2xx reply is an ordinary API error.
+    pub(super) async fn send_validation(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+        otp: Option<&str>,
+        enveloped: bool,
+    ) -> Result<Vec<u8>, TamgaError> {
+        let mut builder = self.request(method.clone(), path, otp);
+        if enveloped {
+            builder = builder.header(reqwest::header::CONTENT_TYPE, "application/vnd.api+json");
+        }
+        if let Some(body) = body {
+            builder = builder.json(&body);
+        }
+        let signing = self
+            .config
+            .response_signing
+            .as_ref()
+            .map(|signing| (signing, signing.next_nonce()));
+        if let Some((_, nonce)) = &signing {
+            builder = builder.header(ACCEPT_SIGNATURE_HEADER, accept_signature_value(nonce));
+        }
+
+        let response = self.send_with_retry(builder, &method, path).await?;
+        if !response.status().is_success() {
+            return Err(Self::api_error(response).await);
+        }
+        let status = response.status().as_u16();
+        let headers = response.headers().clone();
+        let body = response.bytes().await?.to_vec();
+
+        if let Some((signing, nonce)) = signing {
+            let requested_path = self.requested_path(path)?;
+            verify_reply(
+                signing,
+                &nonce,
+                method.as_str(),
+                &requested_path,
+                status,
+                &headers,
+                &body,
+            )?;
+        }
+        Ok(body)
+    }
+
+    /// The path this client requests for `path`, as the server sees it.
+    fn requested_path(&self, path: &str) -> Result<String, TamgaError> {
+        let url = format!("{}{path}", self.config.base_url());
+        reqwest::Url::parse(&url)
+            .map(|url| url.path().to_string())
+            .map_err(|_| {
+                ResponseSignatureError::Invalid {
+                    reason: "request URL is not valid",
+                }
+                .into()
+            })
+    }
+
+    /// Sends an enveloped validation request (`{data, meta}`).
+    pub(super) async fn send_validation_result(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: serde_json::Value,
+        otp: Option<&str>,
+        scope: Option<&ScopeObject>,
+    ) -> Result<ValidationResult, TamgaError> {
+        #[derive(serde::Deserialize)]
+        struct Envelope {
+            data: crate::models::license::LicenseResource,
+            meta: ValidationMeta,
+        }
+        let bytes = self
+            .send_validation(method, path, Some(body), otp, true)
+            .await?;
+        let envelope: Envelope = serde_json::from_slice(&bytes)?;
+        let mut result = ValidationResult {
+            license: envelope.data,
+            meta: envelope.meta,
+        };
+        if let Some(scope) = scope {
+            result.assert_scope(scope);
+        }
+        Ok(result)
+    }
+}
+
+/// Applies the `require` policy, then verifies whatever the reply carries.
+fn verify_reply(
+    signing: &crate::response_signature::ResponseSigning,
+    nonce: &str,
+    method: &str,
+    requested_path: &str,
+    status: u16,
+    headers: &reqwest::header::HeaderMap,
+    body: &[u8],
+) -> Result<(), ResponseSignatureError> {
+    let text = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    let present = |name: &str| headers.contains_key(name);
+    let any_present =
+        present("content-digest") || present("signature-input") || present("signature");
+    if !any_present {
+        return if signing.require {
+            Err(ResponseSignatureError::Missing)
+        } else {
+            Ok(())
+        };
+    }
+    verify_response_signature(
+        &signing.key_set,
+        nonce,
+        method,
+        requested_path,
+        status,
+        SignatureHeaders {
+            content_digest: text("content-digest"),
+            signature_input: text("signature-input"),
+            signature: text("signature"),
+        },
+        body,
+    )
+    .map(|_| ())
+}
+
+/// Whether a verdict lets an activation stand: valid, and `VALID`.
+pub(super) fn verdict_is_valid(meta: &ValidationMeta) -> bool {
+    meta.valid && meta.code == ValidationCode::Valid
+}

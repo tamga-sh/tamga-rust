@@ -52,6 +52,26 @@ pub struct MachineResource {
 /// `MachineAttributes` field-for-field.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MachineAttributes {
+    /// The licence this machine is activated against. The server signs it
+    /// into a `.mach`; `None` only when the server predates it (the machine
+    /// foreign keys were exposed on 2026-09-06). To prove a `.mach` belongs to
+    /// a licence you hold, use
+    /// [`crate::checkout::pair::verify_license_and_machine`], which refuses a
+    /// file that does not carry it.
+    #[serde(default)]
+    pub license_id: Option<uuid::Uuid>,
+    /// The licence's policy. Same availability as `license_id`.
+    #[serde(default)]
+    pub policy_id: Option<uuid::Uuid>,
+    /// Owning user, if any.
+    #[serde(default)]
+    pub owner_id: Option<uuid::Uuid>,
+    /// Owning group, if any.
+    #[serde(default)]
+    pub group_id: Option<uuid::Uuid>,
+    /// Environment, if any.
+    #[serde(default)]
+    pub environment_id: Option<uuid::Uuid>,
     /// Unique per `(account_id, license_id, fingerprint)`.
     pub fingerprint: String,
     /// CPU core count, if reported at registration.

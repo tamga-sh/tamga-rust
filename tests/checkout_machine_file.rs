@@ -32,6 +32,8 @@ fn representative_payload_json() -> String {
             "type": "machines",
             "id": "01926b3e-2222-7000-8000-000000000000",
             "attributes": {
+                "license_id": "01936f3e-0000-7000-8000-00000000b001",
+                "policy_id": "01936f3e-0000-7000-8000-00000000c001",
                 "fingerprint": "fp-abc123", "cores": 4, "memory": null, "disk": null,
                 "ip": null, "hostname": "host1", "platform": "linux", "name": null,
                 "heartbeat_status": "NOT_STARTED", "last_heartbeat_at": null,

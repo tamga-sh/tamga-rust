@@ -1012,4 +1012,11 @@ async fn an_https_redirect_url_is_accepted() {
         matches!(err, ArtifactDownloadError::Fetch(_)),
         "https must pass the scheme guard and fail at the transport, got {err:?}"
     );
+    // The presigned URL's query is a bearer capability; the error must not
+    // repeat it.
+    let shown = format!("{err} | {err:?}");
+    assert!(
+        !shown.contains("sig=xyz"),
+        "the presigned query leaked: {shown}"
+    );
 }
