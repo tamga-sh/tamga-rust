@@ -668,9 +668,9 @@ pub struct PolicyAttributes {
     /// Arbitrary caller-set metadata.
     pub metadata: serde_json::Value,
     /// Creation timestamp.
-    pub created: chrono::DateTime<chrono::Utc>,
+    pub created: jiff::Timestamp,
     /// Last-updated timestamp.
-    pub updated: chrono::DateTime<chrono::Utc>,
+    pub updated: jiff::Timestamp,
 }
 
 impl PolicyAttributes {

@@ -52,10 +52,10 @@ pub struct ReleaseAttributes {
     pub metadata: serde_json::Value,
     /// Creation timestamp (wire name `created`).
     #[serde(rename = "created")]
-    pub created: chrono::DateTime<chrono::Utc>,
+    pub created: jiff::Timestamp,
     /// Last-updated timestamp (wire name `updated`).
     #[serde(rename = "updated")]
-    pub updated: chrono::DateTime<chrono::Utc>,
+    pub updated: jiff::Timestamp,
 }
 
 #[cfg(test)]

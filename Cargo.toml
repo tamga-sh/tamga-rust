@@ -36,9 +36,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 base64 = "0.23"
-# Wire timestamps (`created`, `updated`, `expiry`, `ts`, ...) are RFC 3339 via
-# `chrono::DateTime<Utc>`, matching the server's own serializers exactly.
-chrono = { version = "0.4", default-features = false, features = ["serde", "std"] }
+# Wire timestamps (`created`, `updated`, `expiry`, `ts`, ...) are RFC 3339 UTC
+# instants, held as `jiff::Timestamp`. Replaces `chrono` (RUSTSEC-2026-0543,
+# unmaintained). No system-clock or tz-database features: the SDK only parses
+# and compares instants, and reads the wall clock through `std` itself.
+jiff = { version = "1", default-features = false, features = ["std", "serde"] }
 # `v7` only — this SDK/server convention is UUIDv7 everywhere. The `v4`
 # feature is intentionally absent.
 uuid = { version = "1", features = ["v7", "serde"] }

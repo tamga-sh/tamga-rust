@@ -105,9 +105,9 @@ pub struct LicenseFile {
     pub ttl: Option<i64>,
     /// Absolute expiry timestamp derived from `issued + ttl`, if `ttl` was
     /// set. Same "metadata only" caveat as `ttl`.
-    pub expiry: Option<chrono::DateTime<chrono::Utc>>,
+    pub expiry: Option<jiff::Timestamp>,
     /// When this checkout call was issued.
-    pub issued: chrono::DateTime<chrono::Utc>,
+    pub issued: jiff::Timestamp,
 }
 
 /// The inner `{ enc, sig, alg }` JSON payload wrapped by the PEM envelope.
@@ -216,9 +216,9 @@ pub fn verify_license_file_with_claims(
 
 /// Current wall-clock time as a Unix timestamp.
 ///
-/// `chrono` is built here without its `clock` feature on purpose (the SDK does
-/// not want a system-time dependency in its default build), so this reads the
-/// clock directly. A clock set before the epoch yields 0.
+/// `jiff` is built here without its tz/system-clock features on purpose (the
+/// SDK does not want a system-time dependency in its default build), so this
+/// reads the clock directly. A clock set before the epoch yields 0.
 ///
 /// Shared with [`crate::checkout::machine_file`] so both offline file formats
 /// read the same clock.

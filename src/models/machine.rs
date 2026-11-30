@@ -84,7 +84,7 @@ pub struct MachineAttributes {
     /// never touches the heartbeat column. Match exhaustively either way.
     pub heartbeat_status: HeartbeatStatus,
     /// Timestamp of the last `ping-heartbeat` call.
-    pub last_heartbeat_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_heartbeat_at: Option<jiff::Timestamp>,
     /// Server-computed next-expected-heartbeat deadline, if derivable.
     ///
     /// ⚠️ Which window this reflects depends on the route, and it is a
@@ -97,15 +97,15 @@ pub struct MachineAttributes {
     /// genuine deadline and `next_heartbeat_at - last_heartbeat_at` recovers
     /// the effective window. See
     /// [`MachineAttributes::observed_heartbeat_window`].
-    pub next_heartbeat_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub next_heartbeat_at: Option<jiff::Timestamp>,
     /// Timestamp of the last machine-file checkout.
-    pub last_check_out_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_check_out_at: Option<jiff::Timestamp>,
     /// Arbitrary caller-set metadata.
     pub metadata: serde_json::Value,
     /// Creation timestamp.
-    pub created: chrono::DateTime<chrono::Utc>,
+    pub created: jiff::Timestamp,
     /// Last-updated timestamp.
-    pub updated: chrono::DateTime<chrono::Utc>,
+    pub updated: jiff::Timestamp,
 }
 
 impl MachineAttributes {
@@ -135,7 +135,9 @@ impl MachineAttributes {
     pub fn observed_heartbeat_window(&self) -> Option<std::time::Duration> {
         let last = self.last_heartbeat_at?;
         let next = self.next_heartbeat_at?;
-        (next - last).to_std().ok()
+        // A negative window (clock skew between the two server stamps) is not
+        // a window: `try_from` rejects it, so it surfaces as `None`.
+        std::time::Duration::try_from(next.duration_since(last)).ok()
     }
 }
 
@@ -326,9 +328,9 @@ pub struct ComponentAttributes {
     /// Arbitrary caller-set metadata.
     pub metadata: serde_json::Value,
     /// Creation timestamp.
-    pub created: chrono::DateTime<chrono::Utc>,
+    pub created: jiff::Timestamp,
     /// Last-updated timestamp.
-    pub updated: chrono::DateTime<chrono::Utc>,
+    pub updated: jiff::Timestamp,
 }
 
 /// The `processes` JSON:API resource: `{ id, type, attributes }`. Field set
@@ -360,13 +362,13 @@ pub struct ProcessAttributes {
     /// A process starts `ALIVE` immediately at creation (unlike a machine,
     /// which starts `NOT_STARTED`) — this timestamp is set on creation, not
     /// left `None` until a first ping.
-    pub last_heartbeat_at: chrono::DateTime<chrono::Utc>,
+    pub last_heartbeat_at: jiff::Timestamp,
     /// Arbitrary caller-set metadata.
     pub metadata: serde_json::Value,
     /// Creation timestamp.
-    pub created: chrono::DateTime<chrono::Utc>,
+    pub created: jiff::Timestamp,
     /// Last-updated timestamp.
-    pub updated: chrono::DateTime<chrono::Utc>,
+    pub updated: jiff::Timestamp,
 }
 
 /// Process ID newtype. The wire format is a JSON **string**, not a number —
