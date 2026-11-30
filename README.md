@@ -56,29 +56,48 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+This validates the key against *any* product of the account. Add
+`.product_id(YOUR_PRODUCT_ID)` to the builder to pin the client to yours — see
+the [Secure integration checklist](#secure-integration-checklist).
+
 `ClientConfig::builder` takes the account ID and the API host; `auth` is
 required and `build` panics without it. `examples/validate_license.rs` is a
 runnable version of the above, and `examples/verify_license_file.rs` covers
 the offline path.
 
 Activating a machine is a create-then-validate flow, because no seat limit is
-checked at creation time — `Client::activate_machine` composes it and deletes
-the machine row again if validation comes back over the limit:
+checked at creation time — `Client::activate_machine` composes it. It **fails
+closed**: the activation stands only if validation answers `VALID`. Any other
+verdict (over limit, suspended, expired, a product or policy mismatch, a code a
+future server adds) deletes the machine row it just created and returns
+`TamgaError::ActivationRefused`, which carries the code and detail — and, if
+that delete also failed, the delete's error and the id of the machine left
+behind:
 
 ```rust
 use tamga::client::CreateMachineOptions;
+use tamga::TamgaError;
 
 let result = client
     .activate_machine(
         license_id,
         "machine-fingerprint",
         CreateMachineOptions::default(),
-        None, // optional validation scope
-        true, // delete the new machine again if the licence is over its limit
+        None,  // optional validation scope
+        false, // ignored: rollback is unconditional
     )
-    .await?;
+    .await;
 
-println!("activation outcome: {:?}", result.meta.code);
+match result {
+    Ok(validated) => println!("activated: {:?}", validated.meta.code),
+    Err(TamgaError::ActivationRefused(refusal)) => {
+        println!("refused: {:?} ({})", refusal.code, refusal.detail);
+        if let Some(failure) = &refusal.rollback_error {
+            println!("machine {:?} is still on the server: {failure}", refusal.machine_id);
+        }
+    }
+    Err(other) => return Err(other.into()),
+}
 ```
 
 Re-running an activation for a fingerprint the licence already knows is the
@@ -97,6 +116,8 @@ let activation = client
     )
     .await?;
 
+// Same fail-closed rule as `activate_machine`. A machine it adopted is never
+// deleted, because this call did not create it.
 if activation.reused {
     println!("already activated; carrying on");
 }
@@ -142,6 +163,111 @@ println!("now at {}", updated.attributes.current_value);
 // `422` a caller hits once `current_value` would cross `max_value`.
 ```
 
+## Secure integration checklist
+
+One account has **one** signing key set, shared by every product on it. A
+licence file for your other product therefore carries a perfectly valid
+signature in this one. Getting a licensing integration right means asking the
+questions the signature cannot answer. The minimal correct setup
+(`examples/secure_integration.rs` is the runnable version of this snippet):
+
+```rust
+use tamga::checkout::key_set::SigningKeySet;
+use tamga::checkout::options::LicenseVerifyOptions;
+use tamga::checkout::pair::verify_license_and_machine;
+use tamga::response_signature::ResponseSigning;
+use tamga::transport::AuthTransport;
+use tamga::{Client, ClientConfig};
+
+// 1. Keys compiled into the build: the current key and every retired one.
+let keys = SigningKeySet::from_public_keys([CURRENT_KEY_B64, RETIRED_KEY_B64])?;
+
+// 3 + 4. A product-pinned client that requires signed validation replies.
+let client = Client::new(
+    ClientConfig::builder(account_id, "api.tamga.sh")
+        .auth(AuthTransport::License(license_key.clone()))
+        .product_id(PRODUCT_ID)
+        .response_signing(ResponseSigning::new(keys.clone(), true))
+        .build(),
+)?;
+let online = client.validate_by_key(&license_key, None).await?;
+
+// 2 + 5. Licence and machine file verified together, offline.
+let options = LicenseVerifyOptions {
+    expected_product_id: Some(PRODUCT_ID),
+    require_encrypted: true,
+    require_expiry: true,
+    required_entitlements: Some(vec!["pro".to_string()]),
+    ..Default::default()
+};
+let pair = verify_license_and_machine(&lic_pem, &mach_pem, &license_key, &fingerprint, &keys, &options)?;
+```
+
+1. **Embed the public keys; never fetch them at runtime.** See the trust
+   anchor rule below. `GET /signing-keys` needs `account.read`, which a licence
+   key does not have, so an embedded client cannot call it anyway.
+2. **Verify through `verify_license_and_machine`** with `expected_product_id`,
+   `require_encrypted = true` and a trusted clock (use the `_at` variant and
+   pass a server-derived time rather than the local clock a user can wind
+   back). It also proves the machine file belongs to *that* licence, policy
+   and fingerprint — two files that each verify on their own prove neither.
+   Set `require_expiry = true` as well, unless the application deliberately
+   supports perpetual licences offline: a licence with no expiry checked out
+   without a `ttl` produces a file that never expires, on purpose, so that a
+   site that cannot reach Tamga keeps its licence for its whole term. Pass a
+   `ttl` at checkout, and `require_expiry`, when you want a bounded offline
+   period. A file's `exp` never outlives the licence's own expiry, and
+   `enforce_license_state` (on by default) checks the licence's signed
+   `expiry` and `suspended` independently, including on files from a server
+   that does not cap `exp`.
+3. **Pin the client to your product** with `ClientConfig::product_id` (or pass
+   `scope.product`). The scope is sent to the server *and* checked against the
+   reply, so a licence of another product comes back `valid = false` with
+   `PRODUCT_SCOPE_MISMATCH` even from a server that ignores the scope.
+   `Client::quick_validate` cannot carry a scope and returns no licence, so the
+   pin does not constrain it; use `validate_by_id` or `validate_by_key`.
+4. **Require signed validation replies** with `ResponseSigning { key_set,
+   require: true }`. Without `require`, anyone who can strip headers can
+   downgrade the check away.
+5. **Gate features only on what is signed**: `LicenseAttributes::entitlements`
+   and `metadata` from a verified file (`required_entitlements` does this).
+   Entitlements under `included` are unsigned. An absent list is
+   `ENTITLEMENTS_UNAVAILABLE`, never "none required".
+6. **Offline proofs: use v2**, with a fresh verifier nonce in `dataset` and a
+   `max_age`:
+
+```rust
+use tamga::proof_v2::{verify_offline_proof_v2, ExpectedProofV2, MaxAge};
+
+// Vendor side: client.generate_offline_proofs(machine_id, Some(json!({"nonce": nonce})))
+let verified = verify_offline_proof_v2(
+    &proof_v2,
+    &keys,
+    &ExpectedProofV2 {
+        account_id,
+        machine_id,
+        fingerprint,
+        license_id: Some(license_id),
+        product_id: Some(PRODUCT_ID),
+        dataset: Some(serde_json::json!({ "nonce": nonce })),
+    },
+    MaxAge::Seconds(24 * 3600), // "unlimited" is `MaxAge::Unlimited`, written out
+    trusted_now_unix,
+)?;
+```
+
+   The `v1x0` proof (`verify_offline_proof`) binds no time and no licence or
+   product; it is deprecated.
+
+**Trust anchor rule.** A key set fetched at runtime is only trustworthy in a
+backend the vendor controls. An application installed on a customer's machine
+or site must verify only against keys compiled into its build, and must never
+merge fetched keys into that set: a rogue host, a TLS-intercepting proxy or an
+edited config could then inject the attacker's own key and sign any licence.
+Rotation is handled by shipping the new public key in a release *before*
+rotating, and by keeping retired keys in the set. `Client::signing_key_set` and
+`Client::list_signing_keys` are for vendor tooling and backends.
+
 ## Auth transports
 
 `AuthTransport` covers four of the server's five accepted transports
@@ -182,28 +308,46 @@ provisioning step, not something to retry — classify it with
 
 ## Offline verification
 
-Check out a signed `.lic` (or `.mach`) file once, embed your account's public
-key in the application, and every later verification runs with **no network
-access at all**.
+Check out a signed `.lic` (or `.mach`) file once, compile your account's public
+key into the application, and every later verification runs with **no network
+access at all**. Start from the [Secure integration
+checklist](#secure-integration-checklist); this section is the detail behind it.
 
 ```rust
-use tamga::checkout::license_file::verify_license_file_with_claims;
-use tamga::crypto::ed25519::public_key_from_base64;
+use tamga::checkout::key_set::SigningKeySet;
+use tamga::checkout::license_file::verify_license_file_with_key_set_options;
+use tamga::checkout::options::LicenseVerifyOptions;
 
-// Embedded at build time; `pem` came from `client.check_out_license(..)`.
-let pubkey = public_key_from_base64(ACCOUNT_ED25519_PUBKEY_B64)?;
+// Compiled into the build; `pem` came from `client.check_out_license(..)`.
+let keys = SigningKeySet::from_public_keys([ACCOUNT_ED25519_PUBKEY_B64])?;
+let options = LicenseVerifyOptions {
+    expected_product_id: Some(PRODUCT_ID),
+    require_encrypted: true,
+    ..Default::default()
+};
 
-let verified = verify_license_file_with_claims(&pem, &pubkey, Some(license_key))?;
+let verified = verify_license_file_with_key_set_options(&pem, &keys, Some(license_key), &options)?;
 println!(
     "license {} verified offline; exp={:?} jti={}",
     verified.license.id, verified.claims.exp, verified.claims.jti
 );
 ```
 
-`verify_license_file` returns just the licence resource if the claims are not
-needed, and `verify_license_file_at` takes the current time from the caller —
-use it to pass a server-derived timestamp rather than a local clock a user can
-wind back.
+Always on, whatever options you pass: a plain `.lic` is compared with the
+licence key you hold (`LICENSE_KEY_MISMATCH`), a plain `.mach` with the
+fingerprint you hold (`FINGERPRINT_MISMATCH`), a file issued more than 60 s in
+the future is refused (`FILE_NOT_YET_VALID`, the clock-rollback signal), the
+signed `product_id`/`policy_id` must be present, and the licence's own
+`suspended`/`expiry` are enforced (`LICENSE_SUSPENDED` / `LICENSE_EXPIRED`,
+switch off with `enforce_license_state = false`). The two state errors carry
+the verified file, so an application with a grace period can catch them and
+keep reading the signed limits. Every verified file also exposes the complete
+signed payload as `raw`, so a field the server starts signing is never lost.
+
+`verify_license_file` and `verify_license_file_with_claims` remain, with the
+default options and a single embedded key; `*_at` variants take the current
+time from the caller — pass a server-derived timestamp rather than a local
+clock a user can wind back. These run the always-on checks too.
 
 Machine files verify the same way through
 `tamga::checkout::machine_file::verify_machine_file`, with three differences:
@@ -213,61 +357,67 @@ machine fingerprint, and an encrypted `.mach` file's `enc` is
 `"<nonce_b64>.<cipher_b64>"` — two separately base64-encoded halves, where the
 `.lic` form is a single blob. `verify_machine_file_with_claims` and
 `verify_machine_file_at` mirror their licence-file counterparts, including the
-server-timestamp escape hatch. Lighter-weight machine proofs
-(`"v1x0.<base64 signature>"`, always RSA-2048 PKCS#1 v1.5 / SHA-256) verify
-through `tamga::proof::verify_offline_proof`.
+server-timestamp escape hatch. Proving a `.mach` belongs to a licence needs
+`verify_license_and_machine` (see the checklist).
+
+The lighter-weight machine proofs (`"v1x0.<base64 signature>"`, always RSA-2048
+PKCS#1 v1.5 / SHA-256, `tamga::proof::verify_offline_proof`) are **deprecated**:
+they bind no time and no licence or product, so a proof once issued stays
+valid forever. Use proof v2 (`tamga::proof_v2`).
 
 ### Surviving a signing-key rotation
 
 Verifying against one embedded key collapses two very different outcomes into
 one error. A file signed before the account rotated its signing key is
 authentic — but it fails against the current key with exactly the error a
-forgery produces, and nothing distinguishes "refresh your keys" from "refuse
-this customer".
+forgery produces, and nothing distinguishes "this build needs the new key" from
+"refuse this customer".
 
 Verify through a key set instead. The `kid` claim inside the signed payload
-names the signer, `tamga::crypto::ed25519::key_id` computes that id from any
-public key you hold, and the account publishes its whole key history —
-retired keys included — at `GET /signing-keys`:
+names the signer, and `tamga::crypto::ed25519::key_id` computes that id from any
+public key you hold:
 
 ```rust
 use tamga::checkout::key_set::SigningKeySet;
 use tamga::checkout::license_file::verify_license_file_with_key_set;
 use tamga::error::CheckoutError;
 
-// One call, cacheable for the life of the process. Or, with no network at
-// all: SigningKeySet::from_public_keys([KEY_A_B64, KEY_B_B64])?
-let keys = client.signing_key_set().await?;
+// Keys compiled into the build: the current one and every retired one.
+let keys = SigningKeySet::from_public_keys([KEY_A_B64, KEY_B_B64])?;
 
 match verify_license_file_with_key_set(&pem, &keys, Some(license_key)) {
     Ok(verified) => { /* authentic and in date */ }
     Err(CheckoutError::UnknownSigningKey { kid }) => {
-        // Signed by a key this set does not hold — a stale key set after a
-        // rotation, not a forgery. Re-fetch, or ship an application update.
+        // Signed by a key this build does not carry: the account rotated and
+        // this release predates it. Report the kid; the remedy is a release
+        // that carries the new public key. Do not fetch keys to repair it.
     }
     Err(e) => { /* tampered, expired, or malformed — refuse it */ }
 }
 ```
 
 Every key in the set is tried against the signature before a byte of the file
-is decoded; the `kid` is read afterwards, only to label a failure. So a stale
-set is still `UnknownSigningKey` and a forgery is still `VerificationFailed`
-— and once a signature has verified, `DecryptionFailed` can only mean the
-wrong licence key.
+is decoded; the `kid` is read afterwards, only to label a failure. So a set
+that predates a rotation is still `UnknownSigningKey` and a forgery is still
+`VerificationFailed` — and once a signature has verified, `DecryptionFailed`
+can only mean the wrong licence key.
 
-Two constraints worth knowing before you build on this:
+**Trust anchor.** A key set fetched at runtime is only trustworthy in a backend
+the vendor controls. An application installed on a customer's machine or site
+must verify only against keys compiled into its build, and must never merge
+fetched keys into that set — a rogue host, a TLS-intercepting proxy or an
+edited config could then inject the attacker's own key and sign any licence.
+Rotation is handled by shipping the new public key in a release *before*
+rotating, and by keeping retired keys in the set. Fetching the set
+(`Client::signing_key_set`) and fetching it again on `UnknownSigningKey` are
+fine in a vendor backend, and nowhere else. A raw licence key cannot call
+`GET /signing-keys` in any case: it needs `account.read`.
 
-- **A raw licence key cannot call `GET /signing-keys`.** It is gated on
-  `account.read`, which `Role::LicenseToken` does not hold and cannot be
-  granted, so an embedded licence-key client gets `403` — fetch the set with a
-  back-office token and pin the public keys in the application with
-  `SigningKeySet::from_public_keys`, or proxy the call through your own
-  backend.
-- **Ed25519 only.** Rotation mints Ed25519 keys and nothing else is published,
-  and `.mach` files signed under an RSA or ECDSA scheme carry a `kid` naming
-  the account's *Ed25519* key regardless of what actually signed them. Verify
-  those with `verify_machine_file` and the licence's own `scheme`; a rotation
-  is not a distinguishable outcome for them.
+Also worth knowing: **Ed25519 only.** Rotation mints Ed25519 keys and nothing
+else is published, and `.mach` files signed under an RSA or ECDSA scheme carry a
+`kid` naming the account's *Ed25519* key regardless of what actually signed
+them. Verify those with `verify_machine_file` and the licence's own `scheme`; a
+rotation is not a distinguishable outcome for them.
 
 ### Compatibility warning: both offline formats are v2 only
 
@@ -310,9 +460,10 @@ verified before.
   allowance would just extend every expired file. `.mach` files enforce the
   same `meta.exp` against the same constant, and report the same
   `CheckoutError::Expired`, so a caller can tell "expired, fetch a fresh one"
-  from "forged or corrupt" on either format. A file with no `exp` — a checkout
-  made without a `ttl` — genuinely never expires; that is the server's design,
-  not a missing check. Pass a server-derived timestamp to
+  from "forged or corrupt" on either format. A file with no `exp` — a perpetual
+  licence checked out without a `ttl` — genuinely never expires; that is the
+  server's design, not a missing check. Set `require_expiry` to refuse such a
+  file. Pass a server-derived timestamp to
   `verify_license_file_at`/`verify_machine_file_at` rather than trusting a
   local clock a user can wind back.
 - **The signature covers the base64 string, not the decoded bytes.** The
@@ -431,9 +582,11 @@ verified before.
   it either, and the licence-key role holds `machine.read`, `machine.update`
   and `machine.delete` — so a licence key can read, patch and delete any
   machine in the account. Reported upstream; the SDK cannot narrow what the
-  server allows. A machine resource carries no `license_id` and no
-  `relationships`, so `ListMachinesOptions::license_id` is the only way to
-  establish which licence a machine belongs to.
+  server allows. A machine resource carries `license_id` and `policy_id` on
+  servers since 2026-09-06 (older ones omit them), and a verified `.mach`
+  signs them; `verify_license_and_machine` is how to prove a machine file
+  belongs to a licence you hold. `ListMachinesOptions::license_id` remains the
+  way to ask the server.
 - The server does not reap process rows. The 30-second process heartbeat window
   and its delete-on-expiry sweep exist in a worker that has no call site and no
   scheduler tick, so no process is ever marked dead and no row is ever removed.
@@ -473,9 +626,12 @@ verified before.
   in singleplayer mode it does so even for a path with no account segment — so
   a credential the policy refuses would `401` the one call meant to isolate
   that failure from a host-header misconfiguration.
-- `tests/fixtures/` is still empty: the checkout tests build fixtures
-  in-process against the documented wire format rather than replaying
-  captured server output.
+- `tests/fixtures/machine-file-v2/` holds server-produced `.mach` files; there
+  is no server-produced `.lic` fixture yet, so licence-file coverage uses files
+  built in-process. The `.mach` fixtures predate the `license_id`/`policy_id`
+  fields, so a `.mach` is only required to carry them when you ask for the
+  cross-check (`expected_license_id` / `expected_policy_ids`, which
+  `verify_license_and_machine` always does).
 
 ## Documentation
 
