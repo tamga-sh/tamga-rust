@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.5.0](https://github.com/tamga-sh/tamga-rust/compare/v0.4.0...v0.5.0) - 2026-11-30
+
+### Features
+
+- Security hardening (verify options, pair helper, product pin, signed replies, proof v2) ([#63](https://github.com/tamga-sh/tamga-rust/pull/63)) (9a4d0fd)
+
+
+
 ## [0.4.0](https://github.com/tamga-sh/tamga-rust/compare/v0.3.5...v0.4.0) - 2026-11-30
 
 ### Bug Fixes
