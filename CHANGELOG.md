@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.4.0](https://github.com/tamga-sh/tamga-rust/compare/v0.3.5...v0.4.0) - 2026-11-30
+
+### Bug Fixes
+
+- [**breaking**] Ed25519-dalek 3, url 2.5.9, rustix 1.1.6, chrono -> jiff (RUSTSEC-2026-0620/0592/0486/0543) ([#61](https://github.com/tamga-sh/tamga-rust/pull/61)) (bb0d5c9)
+
+
+### Miscellaneous
+
+- Keep dev builds from filling target/ (incremental off, split-debuginfo off) ([#59](https://github.com/tamga-sh/tamga-rust/pull/59)) (eeb32df)
+
+
+
 ## [0.3.5](https://github.com/tamga-sh/tamga-rust/compare/v0.3.4...v0.3.5) - 2026-09-12
 
 ### Bug Fixes
