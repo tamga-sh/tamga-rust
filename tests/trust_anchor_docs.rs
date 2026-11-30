@@ -1,10 +1,26 @@
 //! Contract B8: the trust-anchor rule is in the README and on the methods that
 //! fetch signing keys, and the advice it forbids is gone.
 
-const README: &str = include_str!("../README.md");
-const CLIENT: &str = include_str!("../src/client.rs");
-const KEY_SET: &str = include_str!("../src/checkout/key_set.rs");
-const LIB: &str = include_str!("../src/lib.rs");
+// A Windows checkout turns `\n` into `\r\n`; the phrases below span lines.
+fn normalised(text: &str) -> String {
+    text.replace("\r\n", "\n")
+}
+
+fn readme() -> String {
+    normalised(include_str!("../README.md"))
+}
+
+fn client() -> String {
+    normalised(include_str!("../src/client.rs"))
+}
+
+fn key_set() -> String {
+    normalised(include_str!("../src/checkout/key_set.rs"))
+}
+
+fn lib() -> String {
+    normalised(include_str!("../src/lib.rs"))
+}
 
 fn doc_of<'a>(source: &'a str, item: &str) -> &'a str {
     let end = source
@@ -23,8 +39,9 @@ fn doc_of<'a>(source: &'a str, item: &str) -> &'a str {
 
 #[test]
 fn the_readme_states_the_rule() {
-    assert!(README.contains("Secure integration checklist"));
-    assert!(README.contains("**Trust anchor rule.**"));
+    let readme = readme();
+    assert!(readme.contains("Secure integration checklist"));
+    assert!(readme.contains("**Trust anchor rule.**"));
     for phrase in [
         "only trustworthy in a",
         "backend the vendor controls",
@@ -33,7 +50,7 @@ fn the_readme_states_the_rule() {
         "*before*\nrotating",
         "keeping retired keys in the set",
     ] {
-        assert!(README.contains(phrase), "README lacks: {phrase}");
+        assert!(readme.contains(phrase), "README lacks: {phrase}");
     }
 }
 
@@ -43,7 +60,8 @@ fn both_fetch_methods_carry_the_rule() {
         "pub async fn list_signing_keys(",
         "pub async fn signing_key_set(",
     ] {
-        let docs = doc_of(CLIENT, item);
+        let client = client();
+        let docs = doc_of(&client, item);
         assert!(docs.contains("**Trust anchor.**"), "{item} lacks the rule");
         assert!(docs.contains("backend the vendor controls"), "{item}");
         assert!(docs.contains("keys compiled into its build"), "{item}");
@@ -53,13 +71,18 @@ fn both_fetch_methods_carry_the_rule() {
 
 #[test]
 fn the_key_set_and_crate_docs_carry_it_too() {
-    assert!(KEY_SET.contains("# Trust anchor"));
-    assert!(LIB.contains("**Trust anchor.**"));
+    assert!(key_set().contains("# Trust anchor"));
+    assert!(lib().contains("**Trust anchor.**"));
 }
 
 #[test]
 fn the_advice_the_rule_forbids_is_gone() {
-    for (name, text) in [("README", README), ("lib.rs", LIB), ("key_set.rs", KEY_SET)] {
+    let (readme, lib, key_set) = (readme(), lib(), key_set());
+    for (name, text) in [
+        ("README", &readme),
+        ("lib.rs", &lib),
+        ("key_set.rs", &key_set),
+    ] {
         for banned in [
             "Re-fetch, or ship",
             "refresh your keys",
@@ -70,5 +93,5 @@ fn the_advice_the_rule_forbids_is_gone() {
         }
     }
     // The old equivalence between the two sources is not offered to client apps.
-    assert!(!README.contains("fetch the set with a\n  back-office token"));
+    assert!(!readme.contains("fetch the set with a\n  back-office token"));
 }
