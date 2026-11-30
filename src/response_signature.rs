@@ -31,8 +31,11 @@ const NONCE_MAX_LEN: usize = 64;
 const KID_LEN: usize = 16;
 const CREATED_MAX_DIGITS: usize = 12;
 
-const INPUT_PREFIX: &str =
+/// `Signature-Input` up to `created=`, for a request that had no body.
+const INPUT_PREFIX_NO_BODY: &str =
     "sig1=(\"@status\" \"content-digest\" \"@method\";req \"@path\";req);created=";
+/// The same for a request that had a body: it adds `"content-digest";req`.
+const INPUT_PREFIX_WITH_BODY: &str = "sig1=(\"@status\" \"content-digest\" \"@method\";req \"@path\";req \"content-digest\";req);created=";
 const KEYID_MARKER: &str = ";keyid=\"";
 const ALG_AND_NONCE_MARKER: &str = "\";alg=\"ed25519\";nonce=\"";
 
@@ -183,8 +186,17 @@ struct SignatureParams<'a> {
 }
 
 /// Strict parse of `Signature-Input`; anything else is refused.
-fn parse_signature_input(input: &str) -> Option<SignatureParams<'_>> {
-    let rest = input.strip_prefix(INPUT_PREFIX)?;
+///
+/// The form is chosen by what the SDK sent, never by what the reply claims:
+/// a request with a body gets the 5-component form, a request without one the
+/// 4-component form, and the other form is refused.
+fn parse_signature_input(input: &str, request_had_body: bool) -> Option<SignatureParams<'_>> {
+    let prefix = if request_had_body {
+        INPUT_PREFIX_WITH_BODY
+    } else {
+        INPUT_PREFIX_NO_BODY
+    };
+    let rest = input.strip_prefix(prefix)?;
     let (created_text, rest) = rest.split_once(KEYID_MARKER)?;
     if created_text.is_empty()
         || created_text.len() > CREATED_MAX_DIGITS
@@ -222,7 +234,8 @@ fn parse_signature_header(header: &str) -> Option<Vec<u8>> {
     (bytes.len() == 64).then_some(bytes)
 }
 
-fn content_digest_of(body: &[u8]) -> String {
+/// `sha-256=:<std-base64(SHA-256(bytes))>:`, the `Content-Digest` field value.
+pub fn content_digest_of(body: &[u8]) -> String {
     let digest = Sha256::digest(body);
     format!(
         "sha-256=:{}:",
@@ -252,14 +265,19 @@ fn body_timestamp(body: &[u8]) -> Option<i64> {
 /// Verifies a signed validation reply (contract A5).
 ///
 /// `expected_nonce` is the nonce this request sent, `method` its HTTP method
-/// and `requested_path` the path it actually requested. `status` and `body`
-/// are the reply's. Steps run in the order the contract lists them, and the
-/// body is parsed only after the signature has verified.
+/// and `requested_path` the path it actually requested. `request_body` is the
+/// exact byte string the request carried (`None` or empty when it had none):
+/// the reply must be bound to it, and its digest is recomputed here, never
+/// read from the reply. `status` and `body` are the reply's. Steps run in the
+/// order the contract lists them, and the body is parsed only after the
+/// signature has verified.
+#[allow(clippy::too_many_arguments)]
 pub fn verify_response_signature(
     keys: &SigningKeySet,
     expected_nonce: &str,
     method: &str,
     requested_path: &str,
+    request_body: Option<&[u8]>,
     status: u16,
     headers: SignatureHeaders<'_>,
     body: &[u8],
@@ -272,8 +290,9 @@ pub fn verify_response_signature(
         return Err(invalid("a signature header is missing"));
     };
 
-    let params =
-        parse_signature_input(input_header).ok_or_else(|| invalid("malformed Signature-Input"))?;
+    let request_body = request_body.filter(|bytes| !bytes.is_empty());
+    let params = parse_signature_input(input_header, request_body.is_some())
+        .ok_or_else(|| invalid("Signature-Input is not the form this request calls for"))?;
     if params.nonce != expected_nonce {
         return Err(invalid("nonce does not match the request"));
     }
@@ -284,8 +303,13 @@ pub fn verify_response_signature(
     let signature =
         parse_signature_header(signature_header).ok_or_else(|| invalid("malformed Signature"))?;
 
+    // Built from this SDK's own request, never from the reply: the request
+    // digest is recomputed from the bytes that were sent.
+    let request_line = request_body
+        .map(|bytes| format!("\n\"content-digest\";req: {}", content_digest_of(bytes)))
+        .unwrap_or_default();
     let base = format!(
-        "\"@status\": {status}\n\"content-digest\": {digest_header}\n\"@method\";req: {}\n\"@path\";req: {path}\n\"@signature-params\": {}",
+        "\"@status\": {status}\n\"content-digest\": {digest_header}\n\"@method\";req: {}\n\"@path\";req: {path}{request_line}\n\"@signature-params\": {}",
         method.to_ascii_uppercase(),
         params.raw,
     );
@@ -339,7 +363,12 @@ mod tests {
     #[test]
     fn signature_input_rejects_every_deviation() {
         let good = "sig1=(\"@status\" \"content-digest\" \"@method\";req \"@path\";req);created=1764460800;keyid=\"0123456789abcdef\";alg=\"ed25519\";nonce=\"q3JpX0dLm9wT2fV8aZcE1uYbN4sRhK7d\"";
-        assert!(parse_signature_input(good).is_some());
+        assert!(parse_signature_input(good, false).is_some());
+        // The other form is refused, in both directions.
+        assert!(parse_signature_input(good, true).is_none());
+        let with_body = good.replace("\"@path\";req)", "\"@path\";req \"content-digest\";req)");
+        assert!(parse_signature_input(&with_body, true).is_some());
+        assert!(parse_signature_input(&with_body, false).is_none());
         for bad in [
             good.replace("created=1764460800", "created=-1"),
             good.replace("created=1764460800", "created=1764460800123456"),
@@ -353,7 +382,7 @@ mod tests {
             format!("{good};extra=1"),
             good.replace("\"@path\";req", "\"@query\";req"),
         ] {
-            assert!(parse_signature_input(&bad).is_none(), "{bad}");
+            assert!(parse_signature_input(&bad, false).is_none(), "{bad}");
         }
     }
 

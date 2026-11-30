@@ -712,3 +712,69 @@ fn the_pair_helper_applies_the_license_options_and_the_state_checks() {
     .unwrap_err();
     assert!(matches!(err, CheckoutError::ProductMismatch));
 }
+
+// ── contract 2026-12-01: order and exact matching ───────────────────────────
+
+#[test]
+fn an_expired_or_suspended_file_of_another_product_is_a_product_mismatch() {
+    // Product and policy are checked before time and state, so such a file
+    // never reaches a grace-period handler that reads the licence it carries.
+    let signer = Signer1::new();
+    let wrong_product = LicenseVerifyOptions {
+        expected_product_id: Some(OTHER_ID.parse().unwrap()),
+        ..Default::default()
+    };
+    let wrong_policy = LicenseVerifyOptions {
+        expected_policy_ids: Some(vec![OTHER_ID.parse().unwrap()]),
+        ..Default::default()
+    };
+    let lapsed = jiff::Timestamp::from_second(NOW - 86_400)
+        .unwrap()
+        .to_string();
+    let edits: [&dyn Fn(&mut serde_json::Value); 3] = [
+        &|p| p["data"]["attributes"]["suspended"] = true.into(),
+        &|p| p["data"]["attributes"]["expiry"] = lapsed.clone().into(),
+        // The file's own exp has passed, and iat is in the future.
+        &|p| {
+            p["meta"]["exp"] = (NOW - 3600).into();
+            p["meta"]["iat"] = (NOW + 3600).into();
+        },
+    ];
+    for edit in edits {
+        let pem = lic_with(&signer, |p| edit(p), true);
+        assert!(matches!(
+            verify_lic(&pem, &signer, &wrong_product).unwrap_err(),
+            CheckoutError::ProductMismatch
+        ));
+        assert!(matches!(
+            verify_lic(&pem, &signer, &wrong_policy).unwrap_err(),
+            CheckoutError::PolicyMismatch
+        ));
+    }
+    // With the right product the same files report their own problem.
+    let suspended = lic_with(
+        &signer,
+        |p| p["data"]["attributes"]["suspended"] = true.into(),
+        true,
+    );
+    assert!(matches!(
+        verify_lic(&suspended, &signer, &LicenseVerifyOptions::default()).unwrap_err(),
+        CheckoutError::LicenseSuspended(_)
+    ));
+}
+
+#[test]
+fn required_entitlements_are_matched_exactly_and_case_sensitively() {
+    let signer = Signer1::new();
+    // The licence carries lowercase "pro" and "sso".
+    let pem = lic_with(&signer, |_| {}, true);
+    let need = |code: &str| LicenseVerifyOptions {
+        required_entitlements: Some(vec![code.to_string()]),
+        ..Default::default()
+    };
+    for near_miss in ["Pro", "PRO", " pro", "pro ", "pr\u{6f}\u{301}"] {
+        let err = verify_lic(&pem, &signer, &need(near_miss)).unwrap_err();
+        assert_eq!(err.code(), Some("ENTITLEMENTS_MISSING"), "{near_miss:?}");
+    }
+    assert!(verify_lic(&pem, &signer, &need("pro")).is_ok());
+}

@@ -683,6 +683,10 @@ fn finish(
     // `exp` is absent for a checkout made without a `ttl`, which genuinely
     // never expires, so absence is not an error unless the caller says so.
     check_claims(&payload.meta, now_unix, options.require_expiry)?;
+    // TODO-MACH-IDS (contract B1, owner decision 2026-12-01): require both ids
+    // on every verified `.mach` once the server-produced fixtures under
+    // `tests/fixtures/machine-file-v2` are regenerated with them; a later
+    // contract revision announces it.
     // A requirement the file cannot answer fails closed: a payload without the
     // identifier is malformed, not "matching". Without a requirement a missing
     // identifier is tolerated, because the machine files captured from servers

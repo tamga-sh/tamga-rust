@@ -70,9 +70,14 @@ checked at creation time — `Client::activate_machine` composes it. It **fails
 closed**: the activation stands only if validation answers `VALID`. Any other
 verdict (over limit, suspended, expired, a product or policy mismatch, a code a
 future server adds) deletes the machine row it just created and returns
-`TamgaError::ActivationRefused`, which carries the code and detail — and, if
-that delete also failed, the delete's error and the id of the machine left
-behind:
+`TamgaError::ActivationRefused`, which carries the code and detail. If that
+delete also fails the error is `TamgaError::ActivationRollbackFailed`
+(`ACTIVATION_ROLLBACK_FAILED`): it carries the rejection, the delete's error
+and the id of the machine left behind. The one exception is
+`HEARTBEAT_NOT_STARTED`: a machine created a moment ago cannot have pinged
+yet, so a policy that requires heartbeats reports it on every fresh
+activation. That keeps the machine and returns `Ok` (with `meta.valid == false`
+and the code intact); start the heartbeat:
 
 ```rust
 use tamga::client::CreateMachineOptions;
@@ -92,9 +97,12 @@ match result {
     Ok(validated) => println!("activated: {:?}", validated.meta.code),
     Err(TamgaError::ActivationRefused(refusal)) => {
         println!("refused: {:?} ({})", refusal.code, refusal.detail);
-        if let Some(failure) = &refusal.rollback_error {
-            println!("machine {:?} is still on the server: {failure}", refusal.machine_id);
-        }
+    }
+    Err(TamgaError::ActivationRollbackFailed(refusal)) => {
+        println!(
+            "refused ({:?}) and machine {:?} is still on the server: {:?}",
+            refusal.code, refusal.machine_id, refusal.rollback_error
+        );
     }
     Err(other) => return Err(other.into()),
 }
@@ -222,13 +230,19 @@ let pair = verify_license_and_machine(&lic_pem, &mach_pem, &license_key, &finger
    that does not cap `exp`.
 3. **Pin the client to your product** with `ClientConfig::product_id` (or pass
    `scope.product`). The scope is sent to the server *and* checked against the
-   reply, so a licence of another product comes back `valid = false` with
-   `PRODUCT_SCOPE_MISMATCH` even from a server that ignores the scope.
-   `Client::quick_validate` cannot carry a scope and returns no licence, so the
-   pin does not constrain it; use `validate_by_id` or `validate_by_key`.
+   reply, so a licence of another product — or a reply that omits
+   `product_id` — comes back `valid = false` with `PRODUCT_SCOPE_MISMATCH`
+   even from a server that ignores the scope (`POLICY_SCOPE_MISMATCH` for
+   `scope.policy`). `Client::quick_validate` cannot carry a scope and its flat
+   reply has no licence, so it is never product-bound: a client with a pin or
+   any scope must use `validate_by_id` (or `validate_by_key`).
 4. **Require signed validation replies** with `ResponseSigning { key_set,
    require: true }`. Without `require`, anyone who can strip headers can
-   downgrade the check away.
+   downgrade the check away. The signature also covers the request body the
+   client sent, so a relay that strips `scope.fingerprint` or
+   `scope.entitlements` from a validate request cannot pass the server's
+   signed `VALID` on. `require` applies to 2xx replies; an error reply that
+   does carry signature headers is verified too.
 5. **Gate features only on what is signed**: `LicenseAttributes::entitlements`
    and `metadata` from a verified file (`required_entitlements` does this).
    Entitlements under `included` are unsigned. An absent list is
@@ -332,6 +346,15 @@ println!(
     verified.license.id, verified.claims.exp, verified.claims.jti
 );
 ```
+
+The checks run in this order: signature, encryption requirement,
+decrypt/decode, payload shape, licence-key compare, **product and policy**,
+`iat`/`exp`, licence state, entitlements. Nothing up to and including the
+product and policy check exposes the licence or its claims, so an expired or
+suspended file of another product is `PRODUCT_MISMATCH` and never reaches a
+grace-period handler. `required_entitlements` is exact, case-sensitive byte
+equality on the signed codes (the online server matches case-insensitively;
+do not rely on that offline).
 
 Always on, whatever options you pass: a plain `.lic` is compared with the
 licence key you hold (`LICENSE_KEY_MISMATCH`), a plain `.mach` with the

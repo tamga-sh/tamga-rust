@@ -128,15 +128,15 @@ impl ValidationResult {
     /// Checks the licence this reply describes against the scope it was
     /// requested with, and overrides the verdict on a mismatch.
     ///
-    /// If `scope.product` is set and the licence's `product_id` is present and
+    /// If `scope.product` is set and the licence's `product_id` is absent or
     /// different, the result becomes `valid = false` with
     /// [`ValidationCode::ProductScopeMismatch`]; the same for `scope.policy`
     /// and [`ValidationCode::PolicyScopeMismatch`]. It overrides whatever the
     /// server said, which is the point: a server that predates scoped
     /// validate-key drops the scope and answers `VALID` for any product's key.
-    /// A `product_id` the reply omits cannot be compared and passes; it is the
-    /// server's job to send it.
-    pub(crate) fn assert_scope(&mut self, scope: &ScopeObject) {
+    /// It fails closed: a reply that omits the id cannot prove it matches.
+    /// It is applied to 2xx replies only; a non-2xx reply is a typed error.
+    pub fn assert_scope(&mut self, scope: &ScopeObject) {
         let attrs = &self.license.attributes;
         let mismatch = if differs(scope.product, attrs.product_id) {
             Some((
@@ -159,8 +159,10 @@ impl ValidationResult {
     }
 }
 
+/// Fail-closed: a requested constraint is met only by an identical, present
+/// value. A reply that omits the id cannot prove it matches.
 fn differs(requested: Option<uuid::Uuid>, actual: Option<uuid::Uuid>) -> bool {
-    matches!((requested, actual), (Some(want), Some(have)) if want != have)
+    requested.is_some_and(|want| actual != Some(want))
 }
 
 /// `{ ts, valid, detail, code }` returned alongside a license resource on

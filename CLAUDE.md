@@ -368,7 +368,17 @@ exposed as `Client::check_for_upgrade` — see the first bullet for the trap in 
   `expected_license_id`/`expected_policy_ids` is set, which then fails closed; the pair helper
   always sets both. Revisit once the fixtures are regenerated from the current server encoder.
 - **`activate_machine` fails closed.** Any verdict other than `VALID` deletes the machine it just
-  created and returns `TamgaError::ActivationRefused`; `auto_delete_on_overage` is ignored.
+  created and returns `TamgaError::ActivationRefused` (a failed delete is
+  `ActivationRollbackFailed`); `auto_delete_on_overage` is ignored. `HEARTBEAT_NOT_STARTED` is the
+  one exception (keeps the machine, returns `Ok`): a fresh machine cannot have pinged yet.
+- **Validation replies are bound to the request body (contract A5, 2026-12-01).** A request with a
+  body gets the 5-component `Signature-Input` and a sixth base line `"content-digest";req`,
+  recomputed from the exact bytes sent (`send_validation` serialises once; never compress); a
+  body-less request (quick-validate) gets the 4-component form; the other form is refused. Vectors:
+  `tests/fixtures/security-hardening/response-signature.json` (version 2, 11 cases).
+- **B3 check order:** signature, encryption, decode, shape, key, product/policy, exp/iat, state,
+  entitlements. Entitlements match exactly and case-sensitively. The scope assertion is
+  fail-closed (an absent `product_id`/`policy_id` under a set scope is a mismatch).
 
 ## Critical Dependency Notes
 

@@ -195,7 +195,14 @@ async fn a_failed_rollback_is_reported_with_the_original_refusal() {
     )
     .await;
 
-    let refused = refusal(activate(&client(&server, None)).await.unwrap_err());
+    let err = activate(&client(&server, None)).await.unwrap_err();
+    assert!(
+        matches!(err, TamgaError::ActivationRollbackFailed(_)),
+        "{err:?}"
+    );
+    let TamgaError::ActivationRollbackFailed(refused) = err else {
+        unreachable!()
+    };
     assert_eq!(refused.code, ValidationCode::Expired);
     let rollback = refused
         .rollback_error
@@ -292,11 +299,95 @@ async fn a_failed_rollback_after_an_untrusted_reply_is_reported_with_the_machine
     )
     .await;
     mount_delete(&server, ResponseTemplate::new(500)).await;
-    let refused = refusal(activate(&signing_client(&server)).await.unwrap_err());
+    let err = activate(&signing_client(&server)).await.unwrap_err();
+    let TamgaError::ActivationRollbackFailed(refused) = err else {
+        panic!("expected ActivationRollbackFailed, got {err:?}");
+    };
     assert_eq!(
         refused.code,
         ValidationCode::Unknown("RESPONSE_SIGNATURE_MISSING".to_string())
     );
     assert_eq!(refused.machine_id, Some(MACHINE.parse().unwrap()));
     assert!(refused.rollback_error.is_some());
+}
+
+#[tokio::test]
+async fn heartbeat_not_started_keeps_the_machine() {
+    // A machine created a moment ago cannot have pinged yet, so a policy that
+    // requires heartbeats says this on every fresh activation.
+    let server = MockServer::start().await;
+    mount_create(&server).await;
+    mount_validate(
+        &server,
+        ResponseTemplate::new(200).set_body_json(validation(
+            PRODUCT,
+            false,
+            "HEARTBEAT_NOT_STARTED",
+        )),
+    )
+    .await;
+    mount_delete(&server, ResponseTemplate::new(204)).await;
+    let result = activate(&client(&server, None)).await.unwrap();
+    assert_eq!(result.meta.code, ValidationCode::HeartbeatNotStarted);
+    assert_eq!(deletes(&server).await, 0, "the machine is kept");
+}
+
+#[tokio::test]
+async fn heartbeat_dead_still_rolls_back() {
+    let server = MockServer::start().await;
+    mount_create(&server).await;
+    mount_validate(
+        &server,
+        ResponseTemplate::new(200).set_body_json(validation(PRODUCT, false, "HEARTBEAT_DEAD")),
+    )
+    .await;
+    mount_delete(&server, ResponseTemplate::new(204)).await;
+    let refused = refusal(activate(&client(&server, None)).await.unwrap_err());
+    assert_eq!(refused.code, ValidationCode::HeartbeatDead);
+    assert_eq!(deletes(&server).await, 1);
+}
+
+#[tokio::test]
+async fn a_reply_without_a_product_id_under_a_product_pin_rolls_back() {
+    // Fail-closed scope assertion: the id is absent, so nothing proves a match.
+    let server = MockServer::start().await;
+    mount_create(&server).await;
+    let mut body = validation(PRODUCT, true, "VALID");
+    body["data"]["attributes"]
+        .as_object_mut()
+        .unwrap()
+        .remove("product_id");
+    mount_validate(&server, ResponseTemplate::new(200).set_body_json(body)).await;
+    mount_delete(&server, ResponseTemplate::new(204)).await;
+    let refused = refusal(activate(&client(&server, Some(PRODUCT))).await.unwrap_err());
+    assert_eq!(refused.code, ValidationCode::ProductScopeMismatch);
+    assert_eq!(deletes(&server).await, 1);
+}
+
+#[tokio::test]
+async fn idempotent_activation_also_keeps_a_machine_on_heartbeat_not_started() {
+    let server = MockServer::start().await;
+    mount_create(&server).await;
+    mount_validate(
+        &server,
+        ResponseTemplate::new(200).set_body_json(validation(
+            PRODUCT,
+            false,
+            "HEARTBEAT_NOT_STARTED",
+        )),
+    )
+    .await;
+    mount_delete(&server, ResponseTemplate::new(204)).await;
+    let activation = client(&server, None)
+        .activate_machine_idempotent(
+            LICENSE.parse().unwrap(),
+            "fp-abc123",
+            CreateMachineOptions::default(),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(activation.machine.is_some());
+    assert_eq!(deletes(&server).await, 0);
 }

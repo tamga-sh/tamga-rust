@@ -11,6 +11,7 @@ fn license_resource_json(id: uuid::Uuid) -> serde_json::Value {
         "type": "licenses",
         "id": id.to_string(),
         "attributes": {
+            "policy_id": "00000000-0000-0000-0000-000000000000", "product_id": "00000000-0000-0000-0000-000000000000",
             "name": "Acme Corp",
             "key": "lic-abc123",
             "status": "ACTIVE",

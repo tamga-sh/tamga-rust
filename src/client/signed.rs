@@ -46,11 +46,20 @@ impl Client {
         if enveloped {
             builder = builder.header(reqwest::header::CONTENT_TYPE, "application/vnd.api+json");
         }
-        if let Some(body) = body {
-            builder = builder.json(&body);
+        // Serialised once: these exact bytes are hashed for the reply check and
+        // sent. Nothing re-encodes or compresses them afterwards.
+        let request_body: Option<Vec<u8>> = body.as_ref().map(serde_json::to_vec).transpose()?;
+        if let Some(bytes) = &request_body {
+            builder = builder.body(bytes.clone());
         }
         let signing = match self.config.response_signing.as_ref() {
             Some(signing) => Some((signing, signing.next_nonce()?)),
+            None => None,
+        };
+        // The path the reply will be checked against, fixed before anything is
+        // sent so an unusable URL fails without a round trip.
+        let requested_path = match &signing {
+            Some(_) => Some(self.requested_path(path)?),
             None => None,
         };
         if let Some((_, nonce)) = &signing {
@@ -62,8 +71,7 @@ impl Client {
         let headers = response.headers().clone();
         let body = response.bytes().await?.to_vec();
 
-        if let Some((signing, nonce)) = signing {
-            let requested_path = self.requested_path(path)?;
+        if let (Some((signing, nonce)), Some(requested_path)) = (signing, requested_path) {
             let verify = |require: bool| {
                 verify_reply(
                     signing,
@@ -71,6 +79,7 @@ impl Client {
                     &nonce,
                     method.as_str(),
                     &requested_path,
+                    request_body.as_deref(),
                     status.as_u16(),
                     &headers,
                     &body,
@@ -141,6 +150,7 @@ fn verify_reply(
     nonce: &str,
     method: &str,
     requested_path: &str,
+    request_body: Option<&[u8]>,
     status: u16,
     headers: &reqwest::header::HeaderMap,
     body: &[u8],
@@ -161,6 +171,7 @@ fn verify_reply(
         nonce,
         method,
         requested_path,
+        request_body,
         status,
         SignatureHeaders {
             content_digest: text("content-digest"),
@@ -172,7 +183,10 @@ fn verify_reply(
     .map(|_| ())
 }
 
-/// Whether a verdict lets an activation stand: valid, and `VALID`.
-pub(super) fn verdict_is_valid(meta: &ValidationMeta) -> bool {
-    meta.valid && meta.code == ValidationCode::Valid
+/// Whether a verdict lets an activation stand: `VALID`, or
+/// `HEARTBEAT_NOT_STARTED`, which a freshly created machine under a
+/// heartbeat-requiring policy always reports.
+pub(super) fn verdict_allows_activation(meta: &ValidationMeta) -> bool {
+    (meta.valid && meta.code == ValidationCode::Valid)
+        || meta.code == ValidationCode::HeartbeatNotStarted
 }

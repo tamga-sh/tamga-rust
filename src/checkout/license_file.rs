@@ -302,10 +302,10 @@ pub fn verify_license_file_with_options(
 /// As [`verify_license_file_with_options`], with the current time supplied by
 /// the caller.
 ///
-/// Checks run in this order, and an error from the first five never exposes
-/// the payload: signature, encryption requirement, decrypt/decode, payload
-/// shape, licence-key compare, `iat`/`exp`, product and policy, licence state,
-/// entitlements.
+/// Checks run in this order, and an error from the first six never exposes
+/// the licence or its claims: signature, encryption requirement,
+/// decrypt/decode, payload shape, licence-key compare, product and policy,
+/// then `iat`/`exp`, licence state, entitlements.
 pub fn verify_license_file_with_options_at(
     pem: &str,
     ed25519_pubkey: &[u8; 32],
@@ -598,11 +598,10 @@ fn finish(
         }
     }
 
-    // The signature proves the file is authentic. It does not prove it is
-    // still valid — that is this check, and skipping it is what made v1 files
-    // permanent.
-    check_claims(&payload.meta, now_unix, options.require_expiry)?;
-
+    // Product and policy come before any time or state check, so a file of
+    // another product never reaches a handler that reads the licence it
+    // carries (an expired file of another product is `ProductMismatch`, not
+    // `LicenseExpired`). Errors up to here expose neither licence nor claims.
     if options
         .expected_product_id
         .is_some_and(|expected| expected != product_id)
@@ -610,6 +609,11 @@ fn finish(
         return Err(CheckoutError::ProductMismatch);
     }
     check_policy(policy_id, options.expected_policy_ids.as_deref())?;
+
+    // The signature proves the file is authentic. It does not prove it is
+    // still valid — that is this check, and skipping it is what made v1 files
+    // permanent.
+    check_claims(&payload.meta, now_unix, options.require_expiry)?;
 
     let verified = VerifiedLicenseFile {
         license: payload.data,

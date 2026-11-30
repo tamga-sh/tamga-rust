@@ -1027,10 +1027,17 @@ impl Client {
     /// `PRODUCT_SCOPE_MISMATCH` from [`ClientConfig::product_id`]), or any
     /// code a future server adds — deletes the machine this call just created
     /// and returns [`crate::TamgaError::ActivationRefused`] carrying the code
-    /// and detail. If that delete fails too, the same error carries the
-    /// delete's failure in
-    /// [`ActivationError::rollback_error`](crate::error::ActivationError::rollback_error)
-    /// and names the machine to remove by hand. Nothing is swallowed.
+    /// and detail. If that delete fails too, the error is
+    /// [`crate::TamgaError::ActivationRollbackFailed`]
+    /// (`ACTIVATION_ROLLBACK_FAILED`): it carries the rejection and the
+    /// delete's failure, and names the machine to remove by hand. Nothing is
+    /// swallowed.
+    ///
+    /// The one exception is `HEARTBEAT_NOT_STARTED`: a machine created a
+    /// moment ago cannot have sent its first heartbeat, so a policy that
+    /// requires heartbeats reports it on every fresh activation. That verdict
+    /// keeps the machine and returns `Ok`, with `meta.valid == false` and the
+    /// code intact; the application starts the heartbeat.
     ///
     /// The strict-overage path, where creation itself is refused with a `422`
     /// [`crate::error::LimitExceededCode`], ends the same way, mapped through
@@ -1044,7 +1051,8 @@ impl Client {
     /// ([`Self::find_machine_by_fingerprint`] finds it). A reply whose
     /// response signature does not verify is untrusted, not unknown: the
     /// machine is deleted and the signature error returned (or, if the delete
-    /// fails, an [`ActivationRefused`](crate::TamgaError::ActivationRefused)
+    /// fails, an
+    /// [`ActivationRollbackFailed`](crate::TamgaError::ActivationRollbackFailed)
     /// carrying both).
     ///
     /// `auto_delete_on_overage` is kept for source compatibility and no longer
@@ -1068,7 +1076,7 @@ impl Client {
             Ok(result) => result,
             Err(err) => return Err(self.settle_failed_validate(machine.id, true, err).await),
         };
-        if signed::verdict_is_valid(&result.meta) {
+        if signed::verdict_allows_activation(&result.meta) {
             return Ok(result);
         }
         Err(self
@@ -1099,16 +1107,16 @@ impl Client {
         }
         match self.delete_machine(machine_id).await {
             Ok(()) => err,
-            Err(rollback) => {
-                crate::TamgaError::ActivationRefused(Box::new(crate::error::ActivationError {
+            Err(rollback) => crate::TamgaError::ActivationRollbackFailed(Box::new(
+                crate::error::ActivationError {
                     code: crate::models::validation::ValidationCode::Unknown(
                         sig.code().to_string(),
                     ),
                     detail: sig.to_string(),
                     machine_id: Some(machine_id),
                     rollback_error: Some(Box::new(rollback)),
-                }))
-            }
+                },
+            )),
         }
     }
 
@@ -1143,12 +1151,18 @@ impl Client {
             Some(id) if created => self.delete_machine(id).await.err().map(Box::new),
             _ => None,
         };
-        crate::TamgaError::ActivationRefused(Box::new(crate::error::ActivationError {
+        let failed = rollback_error.is_some();
+        let refusal = Box::new(crate::error::ActivationError {
             code,
             detail,
             machine_id,
             rollback_error,
-        }))
+        });
+        if failed {
+            crate::TamgaError::ActivationRollbackFailed(refusal)
+        } else {
+            crate::TamgaError::ActivationRefused(refusal)
+        }
     }
 
     /// `POST /machines/{machine_id}/actions/ping-heartbeat` — no body, sets
@@ -2008,10 +2022,11 @@ impl Client {
     /// its own `machines_count` stayed at zero, and — carrying no
     /// `license_id` — would have no way to notice.
     ///
-    /// Fails closed, exactly as [`Self::activate_machine`] does: a verdict
-    /// other than `VALID` returns [`crate::TamgaError::ActivationRefused`],
-    /// and a machine this call created is deleted first, with a failed delete
-    /// carried in the error. **An adopted machine is never deleted.** Rolling
+    /// Fails closed, exactly as [`Self::activate_machine`] does (including the
+    /// `HEARTBEAT_NOT_STARTED` exception): a verdict other than `VALID`
+    /// returns [`crate::TamgaError::ActivationRefused`], and a machine this
+    /// call created is deleted first, a failed delete being
+    /// [`crate::TamgaError::ActivationRollbackFailed`]. **An adopted machine is never deleted.** Rolling
     /// back is only meaningful for a row this call created; deleting a
     /// pre-existing machine because the licence now fails validation would
     /// destroy a seat the caller did not create. The error names it in
@@ -2048,7 +2063,7 @@ impl Client {
             Ok(validation) => validation,
             Err(err) => return Err(self.settle_failed_validate(machine.id, !reused, err).await),
         };
-        if !signed::verdict_is_valid(&validation.meta) {
+        if !signed::verdict_allows_activation(&validation.meta) {
             // Only a row this call created is ours to roll back.
             return Err(self
                 .refuse_activation(

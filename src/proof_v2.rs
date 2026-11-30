@@ -150,10 +150,11 @@ pub fn verify_offline_proof_v2(
     if signature.len() != 64 {
         return Err(CryptoError::InvalidSignature.into());
     }
-    match keys.find_verifying_key(payload_segment.as_bytes(), &signature) {
-        Ok(Some(_)) => {}
-        Ok(None) => return Err(CryptoError::VerificationFailed.into()),
-        Err(err) => return Err(err.into()),
+    if keys
+        .find_verifying_key(payload_segment.as_bytes(), &signature)?
+        .is_none()
+    {
+        return Err(CryptoError::VerificationFailed.into());
     }
 
     let payload_bytes = B64URL
@@ -169,7 +170,7 @@ pub fn verify_offline_proof_v2(
     check_time(&payload, max_age, now_unix)?;
     if let Some(dataset) = &expected.dataset {
         if &payload.dataset != dataset {
-            return Err(ProofError::DatasetMismatch);
+            return Err(ProofError::ProofMismatch { field: "dataset" });
         }
     }
 
@@ -186,13 +187,15 @@ pub fn verify_offline_proof_v2(
 
 fn check_binding(payload: &Payload, expected: &ExpectedProofV2) -> Result<(), ProofError> {
     if payload.account.id != expected.account_id {
-        return Err(ProofError::AccountMismatch);
+        return Err(ProofError::ProofMismatch { field: "account" });
     }
     if payload.machine.id != expected.machine_id {
-        return Err(ProofError::MachineMismatch);
+        return Err(ProofError::ProofMismatch { field: "machine" });
     }
     if payload.machine.fingerprint != expected.fingerprint {
-        return Err(ProofError::FingerprintMismatch);
+        return Err(ProofError::ProofMismatch {
+            field: "fingerprint",
+        });
     }
     if expected
         .license_id

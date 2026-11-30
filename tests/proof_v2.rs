@@ -204,23 +204,31 @@ fn the_other_bindings_are_enforced() {
     };
     assert!(matches!(
         check(&|e| e.account_id = uuid::Uuid::nil()),
-        ProofError::AccountMismatch
+        ProofError::ProofMismatch { field: "account" }
     ));
     assert!(matches!(
         check(&|e| e.machine_id = uuid::Uuid::nil()),
-        ProofError::MachineMismatch
+        ProofError::ProofMismatch { field: "machine" }
     ));
     assert!(matches!(
         check(&|e| e.fingerprint = "another".into()),
-        ProofError::FingerprintMismatch
+        ProofError::ProofMismatch {
+            field: "fingerprint"
+        }
     ));
     assert!(matches!(
         check(&|e| e.license_id = Some(uuid::Uuid::nil())),
         ProofError::LicenseMismatch
     ));
+    // Every mismatch in the expected values carries the contract code, and a
+    // wrong product stays PRODUCT_MISMATCH.
+    assert_eq!(
+        check(&|e| e.account_id = uuid::Uuid::nil()).code(),
+        Some("PROOF_MISMATCH")
+    );
     assert!(matches!(
         check(&|e| e.dataset = Some(serde_json::json!({"nonce": "attacker"}))),
-        ProofError::DatasetMismatch
+        ProofError::ProofMismatch { field: "dataset" }
     ));
 }
 

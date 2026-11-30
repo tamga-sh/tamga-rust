@@ -187,9 +187,18 @@ pub enum TamgaError {
     #[error(transparent)]
     ResponseSignature(#[from] crate::response_signature::ResponseSignatureError),
     /// [`crate::Client::activate_machine`] created the machine, but validation
-    /// did not come back `VALID`. See [`ActivationError`].
+    /// did not come back `VALID`, and the machine was rolled back (or, on the
+    /// strict-overage path, never created). See [`ActivationError`].
     #[error(transparent)]
     ActivationRefused(Box<ActivationError>),
+    /// `ACTIVATION_ROLLBACK_FAILED` — as [`TamgaError::ActivationRefused`],
+    /// but deleting the machine the refused activation created failed too, so
+    /// that machine is still on the server and holds a seat. Carries both
+    /// failures: the rejection (`code`, `detail`) and the delete's error
+    /// ([`ActivationError::rollback_error`]); `machine_id` names the machine
+    /// to remove.
+    #[error(transparent)]
+    ActivationRollbackFailed(Box<ActivationError>),
     /// `422 METER_LIMIT_EXCEEDED` — [`crate::Client::increment_entitlement_usage`]
     /// (or [`crate::Client::decrement_entitlement_usage`], though decrement
     /// floors at `0` and cannot itself cross a cap upward) refused a write
@@ -383,24 +392,20 @@ pub enum ProofError {
     /// A v2 proof's payload version is not `2`.
     #[error("unsupported proof payload version {0}")]
     UnsupportedVersion(u64),
-    /// The proof belongs to another account.
-    #[error("proof is for another account")]
-    AccountMismatch,
-    /// The proof is about another machine.
-    #[error("proof is about another machine")]
-    MachineMismatch,
-    /// The proof names another machine fingerprint (`FINGERPRINT_MISMATCH`).
-    #[error("proof carries another machine fingerprint (FINGERPRINT_MISMATCH)")]
-    FingerprintMismatch,
+    /// The proof is not the one the verifier expected (`PROOF_MISMATCH`): its
+    /// account, machine, machine fingerprint or `dataset` differs. `field`
+    /// names which (`"account"`, `"machine"`, `"fingerprint"`, `"dataset"`).
+    #[error("proof does not match the expected {field} (PROOF_MISMATCH)")]
+    ProofMismatch {
+        /// The member that differed.
+        field: &'static str,
+    },
     /// The proof is about another licence (`LICENSE_MISMATCH`).
     #[error("proof is about another license (LICENSE_MISMATCH)")]
     LicenseMismatch,
     /// The proof's licence belongs to another product (`PRODUCT_MISMATCH`).
     #[error("proof is for another product (PRODUCT_MISMATCH)")]
     ProductMismatch,
-    /// The proof's `dataset` is not the one the verifier required.
-    #[error("proof dataset does not match the expected dataset")]
-    DatasetMismatch,
     /// The proof says the licence is suspended (`LICENSE_SUSPENDED`).
     #[error("license is suspended (LICENSE_SUSPENDED)")]
     LicenseSuspended,
@@ -416,7 +421,7 @@ impl ProofError {
     /// The cross-SDK error code, for the variants that have one.
     pub fn code(&self) -> Option<&'static str> {
         match self {
-            ProofError::FingerprintMismatch => Some("FINGERPRINT_MISMATCH"),
+            ProofError::ProofMismatch { .. } => Some("PROOF_MISMATCH"),
             ProofError::LicenseMismatch => Some("LICENSE_MISMATCH"),
             ProofError::ProductMismatch => Some("PRODUCT_MISMATCH"),
             ProofError::LicenseSuspended => Some("LICENSE_SUSPENDED"),
@@ -716,6 +721,7 @@ impl TamgaError {
             | TamgaError::Checkout(_)
             | TamgaError::ResponseSignature(_)
             | TamgaError::ActivationRefused(_)
+            | TamgaError::ActivationRollbackFailed(_)
             | TamgaError::Proof(_) => None,
         }
     }
