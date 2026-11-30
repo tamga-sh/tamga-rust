@@ -36,8 +36,14 @@
 //! `serde_json::Value`'s `BTreeMap`-backed `Map` is deterministic and is
 //! what's actually needed.
 //!
-//! This is a lighter-weight alternative to full checkout for periodic
-//! "prove this machine is still valid" pings in air-gapped environments.
+//! ⚠️ **Deprecated: this `v1x0` proof binds no time and no licence or
+//! product.** It proves only that the server once signed this
+//! `(account, machine, fingerprint, dataset)` tuple; it says nothing about
+//! *when*, and nothing about whether the licence is still in good standing, so
+//! a proof stays valid forever and an old one replays. Use
+//! [`crate::proof_v2`] (`Client::generate_offline_proofs` and
+//! `verify_offline_proof_v2`), whose payload carries an issue time and the
+//! licence's product, policy and state.
 
 /// Parsed/verified offline proof outcome. `verify_offline_proof` returns
 /// `Ok(())` — there is no payload to extract beyond "this proof is valid
@@ -65,7 +71,8 @@ fn build_payload_json(
     serde_json::to_string(&payload).expect("serde_json::Value serialization is infallible")
 }
 
-/// Verifies a `"v1x0.<base64 signature>"` offline proof (from
+/// **Deprecated** — see the module docs and [`crate::proof_v2`]. Verifies a
+/// `"v1x0.<base64 signature>"` offline proof (from
 /// [`crate::Client::generate_offline_proof`]'s returned `proof` string)
 /// against the exact `(account_id, machine_id, fingerprint, dataset)`
 /// tuple it should have been generated for. Always RSA-2048 PKCS#1 v1.5 /

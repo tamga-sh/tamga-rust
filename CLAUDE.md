@@ -48,8 +48,10 @@ tamga-rust/
 │   ├── models/                      # license, validation, machine, entitlement, policy,
 │   │                                #   page (offset), release, health
 │   ├── crypto/                      # ed25519, rsa, ecdsa, aes_gcm, hkdf, naive_key — primitives only
-│   ├── checkout/                    # license_file.rs (.lic), machine_file.rs (.mach) — format + orchestration
-│   └── proof.rs                     # machine offline proof (byte-exact serialization + RSA verify)
+│   ├── checkout/                    # license_file.rs (.lic), machine_file.rs (.mach), options.rs, pair.rs
+│   ├── proof.rs                     # v1x0 machine offline proof (deprecated; RSA verify)
+│   ├── proof_v2.rs                  # v2 proof: Ed25519, signed iat + licence/product binding
+│   └── response_signature.rs        # RFC 9421 subset: signed validation replies
 ├── tests/fixtures/                  # known-good offline files; machine-file-v2/ captured, .lic + proof pending
 └── examples/                        # validate_license.rs, verify_license_file.rs
 ```
@@ -286,9 +288,10 @@ exposed as `Client::check_for_upgrade` — see the first bullet for the trap in 
   `machine.update` *and* `machine.delete` — so a licence key can read, patch and delete any machine
   in the account. That is an extension of the same upstream issue; do not attempt a client-side
   fix, and do not word any doc as if the surface were scoped.
-  A machine resource is no help in narrowing it: `machines/serializer.rs:20-37` emits neither
-  `license_id` nor a `relationships` block, so the only way to establish that a machine belongs to
-  a given licence is to have asked the server with `filter[license]`.
+  A machine resource from a server since 2026-09-06 does carry `license_id`/`policy_id`
+  (`machines/serializer.rs`), and a `.mach` signs them; the older fixtures under
+  `tests/fixtures/machine-file-v2/` predate that. `verify_license_and_machine` is how to prove a
+  `.mach` belongs to a licence; against an older server, `filter[license]` is still the only way.
 - **A licence key cannot call `GET /policies/{id}`.** `PolicyResourcePolicy::can_read` requires
   `policy.read`, and `Role::LicenseToken`'s fixed permission set does not include it. Permissions
   are *intersected* with the token's (`effective_permissions`), so no configuration adds it back.
@@ -303,9 +306,13 @@ exposed as `Client::check_for_upgrade` — see the first bullet for the trap in 
   destroying the one diagnostic the route exists for. `Client::health` therefore sends no
   `Authorization` header and no `?token=` — the single deliberate exception to this crate's
   "always send credentials" rule.
-- **RFC 9421 HTTP response signing is dead server-side.** No response is ever signed today
-  (`sign_response*` has no call sites). Don't build verification for a `Signature` header that will
-  never arrive.
+- **Validation replies can be signed (RFC 9421 subset, Ed25519), on request.** The three
+  validation endpoints sign the reply when the request carries `Tamga-Accept-Signature`;
+  `response_signature.rs` verifies it and `ClientConfig::response_signing` switches it on for every
+  validation call. Whether a given deployment signs yet is a server rollout question: an unsigned
+  reply passes through unless `require` is set. `quick_validate`'s flat body carries `ts` at the top
+  level, not under `meta`. Contract: `docs/plans/2026-11-30-security-hardening/00-common-contract.md`
+  (A5), vectors in `tests/fixtures/security-hardening/`.
 - **`Tamga-Environment` request header is not implemented server-side** (planned EE feature, no
   read path yet). Don't add it to the request builder.
 - **`x-ratelimit-*` IS set — the old "CORS allowlist only" note was wrong.** The rate-limit
@@ -344,6 +351,34 @@ exposed as `Client::check_for_upgrade` — see the first bullet for the trap in 
   permission the role does hold, so an embedded client has to pin the public keys at build time
   (`SigningKeySet::from_public_keys`) or proxy the call. Do not word `Client::signing_key_set` as
   if an embedded client could call it.
+- **Trust anchor: customer-side apps verify only against keys compiled into the build.** A key
+  set fetched at runtime is trustworthy only in a backend the vendor controls; merging fetched keys
+  into an installed application's set lets a rogue host, a TLS-intercepting proxy or an edited
+  config inject the attacker's key and sign any licence. Rotation = ship the new public key in a
+  release *before* rotating, keep retired keys. Never present "pinned in the binary" and "fetched
+  from `/signing-keys`" as equivalent, and never advise "on `UnknownSigningKey`, fetch again" to a
+  client app (vendor backends only). `tests/trust_anchor_docs.rs` guards the wording.
+- **One account, one signing key set, many products.** A licence file of product A verifies in
+  product B unless the caller says which product it expects: `LicenseVerifyOptions::expected_product_id`
+  offline, `ClientConfig::product_id` online. The offline verifiers also enforce, always: plain
+  `.lic` key compare, plain `.mach` fingerprint compare, `iat` not in the future, licence
+  `suspended`/`expiry` (`enforce_license_state`).
+- **`.mach` ids are required only when asked for.** `license_id`/`policy_id` are `Option` and a
+  `.mach` without them verifies (the captured fixtures predate them) unless
+  `expected_license_id`/`expected_policy_ids` is set, which then fails closed; the pair helper
+  always sets both. Revisit once the fixtures are regenerated from the current server encoder.
+- **`activate_machine` fails closed.** Any verdict other than `VALID` deletes the machine it just
+  created and returns `TamgaError::ActivationRefused` (a failed delete is
+  `ActivationRollbackFailed`); `auto_delete_on_overage` is ignored. `HEARTBEAT_NOT_STARTED` is the
+  one exception (keeps the machine, returns `Ok`): a fresh machine cannot have pinged yet.
+- **Validation replies are bound to the request body (contract A5, 2026-12-01).** A request with a
+  body gets the 5-component `Signature-Input` and a sixth base line `"content-digest";req`,
+  recomputed from the exact bytes sent (`send_validation` serialises once; never compress); a
+  body-less request (quick-validate) gets the 4-component form; the other form is refused. Vectors:
+  `tests/fixtures/security-hardening/response-signature.json` (version 2, 11 cases).
+- **B3 check order:** signature, encryption, decode, shape, key, product/policy, exp/iat, state,
+  entitlements. Entitlements match exactly and case-sensitively. The scope assertion is
+  fail-closed (an absent `product_id`/`policy_id` under a set scope is a mismatch).
 
 ## Critical Dependency Notes
 

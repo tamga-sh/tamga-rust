@@ -3,17 +3,19 @@
 //!
 //! ```bash
 //! TAMGA_ACCOUNT_ID=... TAMGA_HOST=api.tamga.sh TAMGA_LICENSE_ID=... \
-//!     TAMGA_LICENSE_KEY=... TAMGA_ED25519_PUBKEY_B64=... \
+//!     TAMGA_LICENSE_KEY=... TAMGA_PRODUCT_ID=... TAMGA_ED25519_PUBKEY_B64=... \
 //!     cargo run --example verify_license_file
 //! ```
 //!
-//! `TAMGA_ED25519_PUBKEY_B64` is your account's public Ed25519 key
-//! (base64), used to verify the checkout signature completely offline —
-//! this is the core value proposition of this SDK over hand-rolling HTTP
-//! calls.
+//! `TAMGA_ED25519_PUBKEY_B64` stands in for the public key you compile into
+//! your application. Do not fetch it at runtime: a key set from the network is
+//! only trustworthy in a backend you control (see
+//! `tamga::checkout::key_set::SigningKeySet`).
 
-use tamga::checkout::license_file::verify_license_file;
-use tamga::crypto::ed25519::public_key_from_base64;
+use tamga::checkout::key_set::SigningKeySet;
+use tamga::checkout::license_file::verify_license_file_with_key_set_options;
+use tamga::checkout::options::LicenseVerifyOptions;
+use tamga::error::CheckoutError;
 use tamga::transport::AuthTransport;
 use tamga::{Client, ClientConfig};
 
@@ -23,34 +25,52 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let host = std::env::var("TAMGA_HOST").unwrap_or_else(|_| "api.tamga.sh".to_string());
     let license_id: uuid::Uuid = std::env::var("TAMGA_LICENSE_ID")?.parse()?;
     let license_key = std::env::var("TAMGA_LICENSE_KEY")?;
-    let pubkey = public_key_from_base64(&std::env::var("TAMGA_ED25519_PUBKEY_B64")?)?;
+    let product_id: uuid::Uuid = std::env::var("TAMGA_PRODUCT_ID")?.parse()?;
+    let keys = SigningKeySet::from_public_keys([std::env::var("TAMGA_ED25519_PUBKEY_B64")?])?;
 
     let config = ClientConfig::builder(account_id, host)
         .auth(AuthTransport::License(license_key.clone()))
         .build();
     let client = Client::new(config)?;
 
-    // Check out an encrypted, 1-hour-metadata-TTL license file.
+    // A 1-hour file. `encrypt` is `None`, which means encrypted under
+    // licence-key auth: the server refuses a plain file to this credential.
     let pem = client
-        .check_out_license(license_id, /* encrypt */ true, Some(3600))
+        .check_out_license(license_id, None, Some(3600))
         .await?;
 
     // --- Everything below this point requires no network access at all. ---
 
-    let license = verify_license_file(&pem, &pubkey, Some(&license_key))?;
-    println!(
-        "verified offline: license {} (key: {:?}, status: {})",
-        license.id, license.attributes.key, license.attributes.status
-    );
+    // One account's signing key signs every product's licences, so the
+    // product is part of what "verified" means.
+    let options = LicenseVerifyOptions {
+        expected_product_id: Some(product_id),
+        require_encrypted: true,
+        // The file this checkout produced has a signed `exp` (the `ttl`
+        // above, capped at the licence's own expiry). Requiring one means a
+        // file that never expires is refused. Drop this line only if the
+        // application deliberately supports perpetual licences offline.
+        require_expiry: true,
+        ..Default::default()
+    };
 
-    // The `ttl`/`expiry` fields on the JSON:API checkout envelope are
-    // metadata only and must not be trusted — whoever holds the file can
-    // edit them. The authoritative expiry is the signed `meta.exp` claim
-    // inside the certificate, which `verify_license_file` enforces (60s
-    // clock-skew tolerance); an expired file fails with
-    // `CheckoutError::Expired`. Use `verify_license_file_at` to supply a
-    // server-derived timestamp instead of trusting the local clock.
-    println!("expiry was enforced from the file's signed `exp` claim");
+    match verify_license_file_with_key_set_options(&pem, &keys, Some(&license_key), &options) {
+        Ok(verified) => println!(
+            "verified offline: license {} for product {:?}, file valid until unix {:?}",
+            verified.license.id, verified.license.attributes.product_id, verified.claims.exp
+        ),
+        // The file is authentic but the licence is out of standing. The error
+        // carries the verified file, so a grace period can still read the
+        // signed limits.
+        Err(CheckoutError::LicenseExpired(file)) => println!(
+            "license {} expired (max machines {:?})",
+            file.license.id, file.license.attributes.max_machines
+        ),
+        Err(err) => return Err(err.into()),
+    }
 
+    // `meta.exp` is the signed expiry of this *file*; the envelope's
+    // `ttl`/`expiry` are metadata anyone holding the file can edit. Use the
+    // `_at` variants to pass a trusted clock instead of the local one.
     Ok(())
 }

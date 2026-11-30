@@ -71,6 +71,8 @@
 //! [`verify_machine_file_with_claims`] additionally returns the signed claims,
 //! and [`verify_machine_file_at`] takes the current time from the caller.
 
+use crate::checkout::options::MachineVerifyOptions;
+
 const PEM_HEADER: &str = "-----BEGIN MACHINE FILE-----";
 const PEM_FOOTER: &str = "-----END MACHINE FILE-----";
 
@@ -155,12 +157,25 @@ pub type MachineFileClaims = crate::checkout::license_file::LicenseFileClaims;
 
 /// A verified machine file: the resource plus the claims that were signed
 /// alongside it.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct VerifiedMachineFile {
     /// The machine the file describes.
     pub machine: crate::models::machine::MachineResource,
     /// The claims that were covered by the signature.
     pub claims: MachineFileClaims,
+    /// The complete verified payload, `{"data": ..., "meta": ...}`, so a field
+    /// the server signs later is never lost to a typed model.
+    pub raw: serde_json::Value,
+}
+
+impl std::fmt::Debug for VerifiedMachineFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifiedMachineFile")
+            .field("machine", &self.machine)
+            .field("claims", &self.claims)
+            .field("raw", &"<verified payload omitted>")
+            .finish()
+    }
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -328,6 +343,54 @@ pub fn verify_machine_file_at(
     fingerprint: Option<&str>,
     now_unix: i64,
 ) -> Result<VerifiedMachineFile, crate::error::CheckoutError> {
+    verify_machine_file_with_options_at(
+        pem,
+        scheme,
+        pubkey,
+        license_key,
+        fingerprint,
+        &MachineVerifyOptions::default(),
+        now_unix,
+    )
+}
+
+/// As [`verify_machine_file_with_claims`], applying `options` against the
+/// system clock.
+pub fn verify_machine_file_with_options(
+    pem: &str,
+    scheme: crate::models::policy::LicenseScheme,
+    pubkey: &[u8],
+    license_key: Option<&str>,
+    fingerprint: Option<&str>,
+    options: &MachineVerifyOptions,
+) -> Result<VerifiedMachineFile, crate::error::CheckoutError> {
+    verify_machine_file_with_options_at(
+        pem,
+        scheme,
+        pubkey,
+        license_key,
+        fingerprint,
+        options,
+        crate::checkout::license_file::unix_now(),
+    )
+}
+
+/// As [`verify_machine_file_at`], applying `options` (see
+/// [`MachineVerifyOptions`]).
+///
+/// When `fingerprint` is supplied it is compared with the file's signed
+/// `fingerprint` whether the file is encrypted or not
+/// ([`crate::error::CheckoutError::FingerprintMismatch`]); a plain `.mach`
+/// would otherwise verify on every machine it is copied to.
+pub fn verify_machine_file_with_options_at(
+    pem: &str,
+    scheme: crate::models::policy::LicenseScheme,
+    pubkey: &[u8],
+    license_key: Option<&str>,
+    fingerprint: Option<&str>,
+    options: &MachineVerifyOptions,
+    now_unix: i64,
+) -> Result<VerifiedMachineFile, crate::error::CheckoutError> {
     use crate::models::policy::LicenseScheme;
 
     // ⚠️ Reject up front — before any parsing — rather than let a
@@ -379,8 +442,8 @@ pub fn verify_machine_file_at(
         }
     }
 
-    let plaintext = decode_plaintext(&cert, encoding, license_key, fingerprint)?;
-    finish(&plaintext, now_unix)
+    let plaintext = open_verified(&cert, encoding, license_key, fingerprint, options)?;
+    finish(&plaintext, fingerprint, now_unix, options)
 }
 
 /// As [`verify_machine_file`], verifying against a set of keys the caller
@@ -390,7 +453,7 @@ pub fn verify_machine_file_at(
 /// Same rotation problem, same two distinct outcomes as
 /// [`crate::checkout::license_file::verify_license_file_with_key_set`]: no
 /// held key verifies and the `kid` is unknown →
-/// [`crate::error::CheckoutError::UnknownSigningKey`] (a stale key set); no
+/// [`crate::error::CheckoutError::UnknownSigningKey`] (a key set that predates the rotation); no
 /// held key verifies and the `kid` is held →
 /// [`crate::error::CryptoError::VerificationFailed`] (a forgery). Every held
 /// key is tried before either half of `enc` is decoded; after a verified
@@ -438,6 +501,44 @@ pub fn verify_machine_file_with_key_set_at(
     fingerprint: Option<&str>,
     now_unix: i64,
 ) -> Result<VerifiedMachineFile, crate::error::CheckoutError> {
+    verify_machine_file_with_key_set_options_at(
+        pem,
+        keys,
+        license_key,
+        fingerprint,
+        &MachineVerifyOptions::default(),
+        now_unix,
+    )
+}
+
+/// As [`verify_machine_file_with_key_set`], applying `options` against the
+/// system clock.
+pub fn verify_machine_file_with_key_set_options(
+    pem: &str,
+    keys: &crate::checkout::key_set::SigningKeySet,
+    license_key: Option<&str>,
+    fingerprint: Option<&str>,
+    options: &MachineVerifyOptions,
+) -> Result<VerifiedMachineFile, crate::error::CheckoutError> {
+    verify_machine_file_with_key_set_options_at(
+        pem,
+        keys,
+        license_key,
+        fingerprint,
+        options,
+        crate::checkout::license_file::unix_now(),
+    )
+}
+
+/// As [`verify_machine_file_with_key_set_at`], applying `options`.
+pub fn verify_machine_file_with_key_set_options_at(
+    pem: &str,
+    keys: &crate::checkout::key_set::SigningKeySet,
+    license_key: Option<&str>,
+    fingerprint: Option<&str>,
+    options: &MachineVerifyOptions,
+    now_unix: i64,
+) -> Result<VerifiedMachineFile, crate::error::CheckoutError> {
     use crate::models::policy::LicenseScheme;
 
     let cert = parse_envelope(pem)?;
@@ -459,8 +560,8 @@ pub fn verify_machine_file_with_key_set_at(
     // half of the payload is decoded — same order as `verify_machine_file_at`.
     match keys.find_verifying_key(cert.enc.as_bytes(), &sig_bytes)? {
         Some(_verified_key) => {
-            let plaintext = decode_plaintext(&cert, encoding, license_key, fingerprint)?;
-            finish(&plaintext, now_unix)
+            let plaintext = open_verified(&cert, encoding, license_key, fingerprint, options)?;
+            finish(&plaintext, fingerprint, now_unix, options)
         }
         // No held key signed this: opened only so the `kid` can label it.
         None => {
@@ -546,28 +647,63 @@ fn decode_plaintext(
     Ok(plaintext)
 }
 
-/// Parses the verified payload and enforces its signed `exp` claim.
+/// Applies the encryption requirement, then decodes/decrypts `enc`. Runs only
+/// after the signature has verified.
+fn open_verified(
+    cert: &CertPayload,
+    encoding: EncEncoding,
+    license_key: Option<&str>,
+    fingerprint: Option<&str>,
+    options: &MachineVerifyOptions,
+) -> Result<Vec<u8>, crate::error::CheckoutError> {
+    if options.require_encrypted && encoding == EncEncoding::Plain {
+        return Err(crate::error::CheckoutError::EncryptionRequired);
+    }
+    decode_plaintext(cert, encoding, license_key, fingerprint)
+}
+
+/// Parses the verified payload, then: signed identifiers present, fingerprint
+/// compare, `iat`/`exp`, licence and policy.
 fn finish(
     plaintext: &[u8],
+    fingerprint: Option<&str>,
     now_unix: i64,
+    options: &MachineVerifyOptions,
 ) -> Result<VerifiedMachineFile, crate::error::CheckoutError> {
-    let payload: DataPayload = serde_json::from_slice(plaintext)?;
+    use crate::checkout::options::{check_claims, check_policy, require_signed};
+    use crate::error::CheckoutError;
 
-    // The signature proves the file is authentic. It does not prove it is
-    // still valid — that is this check. `exp` is absent for a checkout made
-    // without a `ttl`, which genuinely never expires, so absence is not an
-    // error. Same constant as the licence-file path, deliberately.
-    if let Some(exp) = payload.meta.exp {
-        // `saturating_sub`, not `-`: `now_unix` comes from the caller, and an
-        // absurd one must not panic in a debug build or wrap in a release one.
-        if now_unix.saturating_sub(crate::checkout::license_file::CLOCK_SKEW_TOLERANCE_SECS) > exp {
-            return Err(crate::error::CheckoutError::Expired { exp });
+    let raw: serde_json::Value = serde_json::from_slice(plaintext)?;
+    let payload: DataPayload = serde_json::from_value(raw.clone())?;
+    let attrs = &payload.data.attributes;
+
+    if fingerprint.is_some_and(|supplied| supplied != attrs.fingerprint) {
+        return Err(CheckoutError::FingerprintMismatch);
+    }
+    // `exp` is absent for a checkout made without a `ttl`, which genuinely
+    // never expires, so absence is not an error unless the caller says so.
+    check_claims(&payload.meta, now_unix, options.require_expiry)?;
+    // TODO-MACH-IDS (contract B1, owner decision 2026-12-01): require both ids
+    // on every verified `.mach` once the server-produced fixtures under
+    // `tests/fixtures/machine-file-v2` are regenerated with them; a later
+    // contract revision announces it.
+    // A requirement the file cannot answer fails closed: a payload without the
+    // identifier is malformed, not "matching". Without a requirement a missing
+    // identifier is tolerated, because the machine files captured from servers
+    // that predate the ids carry none (see `tests/fixtures/machine-file-v2`).
+    if let Some(expected) = options.expected_license_id {
+        if require_signed(attrs.license_id, "license_id")? != expected {
+            return Err(CheckoutError::LicenseMismatch);
         }
+    }
+    if let Some(allowed) = options.expected_policy_ids.as_deref() {
+        check_policy(require_signed(attrs.policy_id, "policy_id")?, Some(allowed))?;
     }
 
     Ok(VerifiedMachineFile {
         machine: payload.data,
         claims: payload.meta,
+        raw,
     })
 }
 
@@ -580,6 +716,8 @@ mod tests {
 
     /// Fixed instant used as `iat` throughout, so nothing here reads a clock.
     const ISSUED_AT: i64 = 1_767_225_600;
+    const LICENSE_ID: &str = "01936f3e-0000-7000-8000-00000000b001";
+    const POLICY_ID: &str = "01936f3e-0000-7000-8000-00000000c001";
 
     /// These build their own certificates, which is only sound for coverage of
     /// branches a captured artefact cannot reach (missing key, malformed PEM,
@@ -599,6 +737,7 @@ mod tests {
                 "type": "machines",
                 "id": "01926b3e-2222-7000-8000-000000000000",
                 "attributes": {
+                    "license_id": LICENSE_ID, "policy_id": POLICY_ID,
                     "fingerprint": "fp-abc123", "cores": 4, "memory": null, "disk": null,
                     "ip": null, "hostname": "host1", "platform": "linux", "name": null,
                     "heartbeat_status": "NOT_STARTED", "last_heartbeat_at": null,

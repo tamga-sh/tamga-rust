@@ -30,22 +30,37 @@
 //! [`checkout::machine_file::verify_machine_file_at`] rather than trusting a
 //! local clock the user can wind back.
 //!
-//! ## Signing-key rotation
+//! ## Signing-key rotation and the trust anchor
 //!
 //! Verifying against one embedded public key cannot distinguish a file signed
 //! before the account rotated its key from a forged one — both fail
 //! identically. Verify through a [`checkout::key_set::SigningKeySet`] instead
 //! and the two become distinct outcomes:
-//! [`error::CheckoutError::UnknownSigningKey`] (refresh the keys) versus
-//! [`error::CryptoError::VerificationFailed`] (refuse the file). Build the set
-//! from the account's published key history with [`Client::signing_key_set`],
-//! or with no network at all from keys pinned in the binary via
-//! [`checkout::key_set::SigningKeySet::from_public_keys`] — the `kid` a file
-//! names is computable locally with [`crypto::ed25519::key_id`].
+//! [`error::CheckoutError::UnknownSigningKey`] (this build predates the
+//! rotation) versus [`error::CryptoError::VerificationFailed`] (refuse the
+//! file). The `kid` a file names is computable locally with
+//! [`crypto::ed25519::key_id`].
 //!
-//! Two limits: a raw licence key gets `403` from `GET /signing-keys` (the
-//! route needs `account.read`, which `Role::LicenseToken` does not hold), and
-//! only Ed25519-signed files are covered.
+//! **Trust anchor.** A key set fetched at runtime is only trustworthy in a
+//! backend the vendor controls. An application installed on a customer's
+//! machine or site must verify only against keys compiled into its build
+//! ([`checkout::key_set::SigningKeySet::from_public_keys`]) and must never
+//! merge fetched keys into that set: a rogue host, a TLS-intercepting proxy
+//! or an edited config could then inject the attacker's own key and sign any
+//! licence. Rotation is handled by shipping the new public key in a release
+//! *before* rotating, and keeping retired keys in the set. A licence key
+//! cannot call `GET /signing-keys` in any case (it needs `account.read`);
+//! [`Client::signing_key_set`] is for vendor tooling and backends.
+//!
+//! Only Ed25519-signed files are covered.
+//!
+//! ## Secure integration
+//!
+//! The README's "Secure integration checklist" is the minimal correct setup:
+//! embedded keys, [`checkout::pair::verify_license_and_machine`] with
+//! [`checkout::options::LicenseVerifyOptions`], a product-pinned client,
+//! [`response_signature::ResponseSigning`] with `require`, entitlement gating
+//! through the signed file, and [`proof_v2::verify_offline_proof_v2`].
 //!
 //! ## Rate limiting
 //!
@@ -170,6 +185,8 @@ pub mod error;
 pub mod fingerprint;
 pub mod models;
 pub mod proof;
+pub mod proof_v2;
+pub mod response_signature;
 pub mod transport;
 
 // Re-exports of the crate's most commonly used public API surface.

@@ -53,6 +53,8 @@ fn build_lic(signing_key: &SigningKey, kid: &str) -> String {
             "type": "licenses",
             "id": "01926b3e-0000-7000-8000-000000000000",
             "attributes": {
+                "policy_id": "01936f3e-0000-7000-8000-00000000c001",
+                "product_id": "01936f3e-0000-7000-8000-00000000d001",
                 "name": "Acme Corp", "key": "lic-abc123", "status": "ACTIVE",
                 "expiry": null, "suspended": false, "protected": false,
                 "scheme": null, "encrypted": false, "strict": false, "floating": false,

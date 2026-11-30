@@ -84,6 +84,8 @@
 //! untrusted, a whole fleet can share one bucket per route — so a throttled
 //! heartbeat is a routine event, not an edge case.
 
+mod signed;
+
 /// Configuration for a [`Client`].
 ///
 /// Build via [`ClientConfig::builder`]. `account_id` and `host` are always
@@ -101,8 +103,25 @@ pub struct ClientConfig {
     pub api_version: String,
     /// Request timeout for the underlying HTTP client.
     pub timeout: std::time::Duration,
-    /// Auth transport used to authenticate every request.
+    /// Auth transport used to authenticate every request. Redacted in `Debug`.
     pub auth: crate::transport::AuthTransport,
+    /// Pins the client to one product.
+    ///
+    /// When set, [`Client::validate_by_key`], [`Client::validate_by_id`] and
+    /// [`Client::activate_machine`] send `scope.product` (an explicit
+    /// `scope.product` argument wins), and every validation reply is checked
+    /// client-side against it: a licence whose `product_id` differs is
+    /// reported as `valid = false` with
+    /// [`crate::models::validation::ValidationCode::ProductScopeMismatch`]
+    /// whatever the server said. One account serves every product of a
+    /// vendor, so a licence key for product B otherwise validates in product A.
+    ///
+    /// [`Client::quick_validate`] cannot carry a scope and returns no licence,
+    /// so a pin does not constrain it; use [`Client::validate_by_id`].
+    pub product_id: Option<uuid::Uuid>,
+    /// Verify signed validation replies. See
+    /// [`crate::response_signature::ResponseSigning`].
+    pub response_signing: Option<crate::response_signature::ResponseSigning>,
     /// How many times to retry a rate-limited (`429`) request before giving
     /// up. Zero disables automatic retries entirely.
     ///
@@ -167,6 +186,8 @@ impl ClientConfig {
             timeout: DEFAULT_TIMEOUT,
             auth: None,
             max_retries: DEFAULT_MAX_RETRIES,
+            product_id: None,
+            response_signing: None,
         }
     }
 
@@ -215,9 +236,24 @@ pub struct ClientConfigBuilder {
     timeout: std::time::Duration,
     auth: Option<crate::transport::AuthTransport>,
     max_retries: u32,
+    product_id: Option<uuid::Uuid>,
+    response_signing: Option<crate::response_signature::ResponseSigning>,
 }
 
 impl ClientConfigBuilder {
+    /// Pins the client to one product — see [`ClientConfig::product_id`].
+    pub fn product_id(mut self, product_id: uuid::Uuid) -> Self {
+        self.product_id = Some(product_id);
+        self
+    }
+
+    /// Verifies signed validation replies — see
+    /// [`crate::response_signature::ResponseSigning`].
+    pub fn response_signing(mut self, signing: crate::response_signature::ResponseSigning) -> Self {
+        self.response_signing = Some(signing);
+        self
+    }
+
     /// Overrides the default `Tamga-Version` (`"1.8"`).
     pub fn api_version(mut self, version: impl Into<String>) -> Self {
         self.api_version = version.into();
@@ -268,6 +304,8 @@ impl ClientConfigBuilder {
                 .auth
                 .expect("ClientConfigBuilder::auth must be called before build()"),
             max_retries: self.max_retries,
+            product_id: self.product_id,
+            response_signing: self.response_signing,
         }
     }
 
@@ -315,13 +353,13 @@ impl Client {
             .timeout(config.timeout)
             .user_agent(concat!("tamga-rust/", env!("CARGO_PKG_VERSION")))
             .build()
-            .map_err(crate::TamgaError::Http)?;
+            .map_err(crate::TamgaError::http)?;
         let no_redirect_http = reqwest::Client::builder()
             .timeout(config.timeout)
             .user_agent(concat!("tamga-rust/", env!("CARGO_PKG_VERSION")))
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .map_err(crate::TamgaError::Http)?;
+            .map_err(crate::TamgaError::http)?;
         Ok(Client {
             http,
             no_redirect_http,
@@ -434,8 +472,11 @@ impl Client {
     /// server sends seconds, and misreading a date as a duration would be far
     /// worse than falling back to backoff.
     fn parse_retry_after(response: &reqwest::Response) -> Option<u64> {
-        response
-            .headers()
+        Self::parse_retry_after_header(response.headers())
+    }
+
+    fn parse_retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+        headers
             .get(reqwest::header::RETRY_AFTER)?
             .to_str()
             .ok()?
@@ -472,7 +513,7 @@ impl Client {
             // never sends; if it ever did, not retrying is the safe answer.
             let this_try = match builder.try_clone() {
                 Some(b) => b,
-                None => return builder.send().await.map_err(crate::TamgaError::Http),
+                None => return builder.send().await.map_err(crate::TamgaError::http),
             };
 
             let response = this_try.send().await?;
@@ -554,23 +595,6 @@ impl Client {
         Ok((envelope.data, envelope.meta))
     }
 
-    /// Sends a request expecting a flat (non-enveloped) JSON body — used
-    /// only by quick-validate today, which returns plain
-    /// `application/json` with no `data` key.
-    async fn send_flat<T: serde::de::DeserializeOwned>(
-        &self,
-        method: reqwest::Method,
-        path: &str,
-        otp: Option<&str>,
-    ) -> Result<T, crate::TamgaError> {
-        let builder = self.request(method.clone(), path, otp);
-        let response = self.send_with_retry(builder, &method, path).await?;
-        if !response.status().is_success() {
-            return Err(Self::api_error(response).await);
-        }
-        Ok(response.json().await?)
-    }
-
     /// Parses a non-2xx response body as a JSON:API error document and
     /// maps its first error to the most specific [`crate::TamgaError`]
     /// variant via [`crate::TamgaError::from_json_api_error`]. Falls back to
@@ -580,74 +604,111 @@ impl Client {
     /// swallow the failure.
     async fn api_error(response: reqwest::Response) -> crate::TamgaError {
         let status = response.status();
+        let headers = response.headers().clone();
+        let body = response.bytes().await.unwrap_or_default();
+        Self::api_error_from_parts(status, &headers, &body)
+    }
 
+    /// [`Self::api_error`] over an already-read response.
+    fn api_error_from_parts(
+        status: reqwest::StatusCode,
+        headers: &reqwest::header::HeaderMap,
+        body: &[u8],
+    ) -> crate::TamgaError {
         // Surfaced as its own variant rather than folded into the generic API
         // error: a caller that cannot tell "you are going too fast, wait N
         // seconds" from "your credential is wrong" will retry the second one
         // forever and give up on the first.
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            let retry_after = Self::parse_retry_after(&response);
+            let retry_after = Self::parse_retry_after_header(headers);
             // Read the headers off the throttled response itself: the
             // middleware sets `x-ratelimit-*` on the `429` as well as on the
             // requests it lets through, and `x-ratelimit-reset` is the only
             // one of the two wait signals that survives a proxy stripping
             // `Retry-After`.
-            let response_info = Box::new(crate::transport::ResponseInfo::from_headers(
-                response.headers(),
-            ));
+            let response_info = Box::new(crate::transport::ResponseInfo::from_headers(headers));
             return crate::TamgaError::RateLimited {
                 retry_after,
                 response_info,
             };
         }
 
-        let json_api_error = match response.json::<crate::error::JsonApiErrorDocument>().await {
-            Ok(doc) => {
-                doc.errors
-                    .into_iter()
-                    .next()
-                    .unwrap_or_else(|| crate::error::JsonApiError {
-                        id: String::new(),
-                        status: status.as_u16().to_string(),
-                        code: "UNKNOWN".to_string(),
-                        title: "Unknown Error".to_string(),
-                        detail: "server returned an empty errors array".to_string(),
-                        source: None,
-                        meta: None,
-                    })
-            }
-            Err(_) => crate::error::JsonApiError {
-                id: String::new(),
-                status: status.as_u16().to_string(),
-                code: "UNKNOWN".to_string(),
-                title: "Unknown Error".to_string(),
-                detail: format!("server returned {status} with a non-JSON:API body"),
-                source: None,
-                meta: None,
-            },
-        };
+        let json_api_error =
+            match serde_json::from_slice::<crate::error::JsonApiErrorDocument>(body) {
+                Ok(doc) => {
+                    doc.errors
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| crate::error::JsonApiError {
+                            id: String::new(),
+                            status: status.as_u16().to_string(),
+                            code: "UNKNOWN".to_string(),
+                            title: "Unknown Error".to_string(),
+                            detail: "server returned an empty errors array".to_string(),
+                            source: None,
+                            meta: None,
+                        })
+                }
+                Err(_) => crate::error::JsonApiError {
+                    id: String::new(),
+                    status: status.as_u16().to_string(),
+                    code: "UNKNOWN".to_string(),
+                    title: "Unknown Error".to_string(),
+                    detail: format!("server returned {status} with a non-JSON:API body"),
+                    source: None,
+                    meta: None,
+                },
+            };
         crate::TamgaError::from_json_api_error(json_api_error)
     }
 
     /// `POST /licenses/actions/validate-key` — validates a license by its
-    /// raw key. No scope support on this endpoint (use
-    /// [`Self::validate_by_id`] for scoped validation). `otp` sends
-    /// `Tamga-OTP` if the bearer's account has 2FA enabled.
+    /// raw key. `otp` sends `Tamga-OTP` if the bearer's account has 2FA
+    /// enabled.
+    ///
+    /// Equivalent to [`Self::validate_by_key_scoped`] with no scope, so a
+    /// client built with [`ClientConfig::product_id`] still scopes the call to
+    /// that product.
     pub async fn validate_by_key(
         &self,
         key: &str,
         otp: Option<&str>,
     ) -> Result<crate::models::validation::ValidationResult, crate::TamgaError> {
-        let body = serde_json::json!({ "key": key });
-        let (license, meta) = self
-            .send_json_api_with_meta(
-                reqwest::Method::POST,
-                "/licenses/actions/validate-key",
-                Some(body),
-                otp,
-            )
-            .await?;
-        Ok(crate::models::validation::ValidationResult { license, meta })
+        self.validate_by_key_scoped(key, None, otp).await
+    }
+
+    /// As [`Self::validate_by_key`], constrained by `scope`.
+    ///
+    /// The scope travels as a top-level `scope` member next to `key`. A server
+    /// that predates scoped validate-key drops it silently, so the reply is
+    /// also checked client-side: a licence whose `product_id` or `policy_id`
+    /// differs from `scope.product` / `scope.policy` comes back as
+    /// `valid = false` with
+    /// [`ValidationCode::ProductScopeMismatch`](crate::models::validation::ValidationCode::ProductScopeMismatch)
+    /// or `PolicyScopeMismatch`, whatever the server said. A client with
+    /// [`ClientConfig::product_id`] merges the pin into `scope`.
+    pub async fn validate_by_key_scoped(
+        &self,
+        key: &str,
+        scope: Option<crate::models::validation::ScopeObject>,
+        otp: Option<&str>,
+    ) -> Result<crate::models::validation::ValidationResult, crate::TamgaError> {
+        let scope = self.effective_scope(scope);
+        let mut body = serde_json::json!({ "key": key });
+        if let Some(scope) = &scope {
+            let scope_json = serde_json::to_value(scope)?;
+            if scope_json.as_object().is_some_and(|o| !o.is_empty()) {
+                body["scope"] = scope_json;
+            }
+        }
+        self.send_validation_result(
+            reqwest::Method::POST,
+            "/licenses/actions/validate-key",
+            body,
+            otp,
+            scope.as_ref(),
+        )
+        .await
     }
 
     /// `POST /licenses/{license_id}/actions/validate` — validates a license
@@ -673,23 +734,20 @@ impl Client {
         skip_touch: bool,
         otp: Option<&str>,
     ) -> Result<crate::models::validation::ValidationResult, crate::TamgaError> {
+        let scope = self.effective_scope(scope);
         let mut meta = serde_json::json!({ "skip_touch": skip_touch });
-        if let Some(scope) = scope {
+        if let Some(scope) = &scope {
             meta["scope"] = serde_json::to_value(scope)?;
         }
         let body = serde_json::json!({ "meta": meta });
-        let (license, validation_meta) = self
-            .send_json_api_with_meta(
-                reqwest::Method::POST,
-                &format!("/licenses/{license_id}/actions/validate"),
-                Some(body),
-                otp,
-            )
-            .await?;
-        Ok(crate::models::validation::ValidationResult {
-            license,
-            meta: validation_meta,
-        })
+        self.send_validation_result(
+            reqwest::Method::POST,
+            &format!("/licenses/{license_id}/actions/validate"),
+            body,
+            otp,
+            scope.as_ref(),
+        )
+        .await
     }
 
     /// `GET /licenses/{license_id}/actions/validate` — quick-validate.
@@ -697,6 +755,11 @@ impl Client {
     /// resource) — cheaper than [`Self::validate_by_id`] when the caller
     /// only needs the outcome, not the license's current attributes. `otp`
     /// sends `Tamga-OTP` if the bearer's account has 2FA enabled.
+    ///
+    /// **Not product-bound.** The route takes no scope and its flat reply
+    /// carries no licence, so neither the server nor the client-side check can
+    /// tie the verdict to a product: [`ClientConfig::product_id`] does not
+    /// constrain it. Use [`Self::validate_by_id`] for a product-safe check.
     ///
     /// This route **does** write `last_validated_at`, and there is no
     /// `skip_touch` on it — but the server skips that write entirely
@@ -719,12 +782,16 @@ impl Client {
         license_id: uuid::Uuid,
         otp: Option<&str>,
     ) -> Result<crate::models::validation::ValidationMeta, crate::TamgaError> {
-        self.send_flat(
-            reqwest::Method::GET,
-            &format!("/licenses/{license_id}/actions/validate"),
-            otp,
-        )
-        .await
+        let bytes = self
+            .send_validation(
+                reqwest::Method::GET,
+                &format!("/licenses/{license_id}/actions/validate"),
+                None,
+                otp,
+                false,
+            )
+            .await?;
+        Ok(serde_json::from_slice(&bytes)?)
     }
 
     /// `POST /licenses/{license_id}/actions/check-in` — no body. Returns
@@ -749,18 +816,38 @@ impl Client {
         .await
     }
 
+    /// Whether a checkout asks for an encrypted file when the caller left
+    /// `encrypt` unset: yes under licence-key auth, no otherwise.
+    ///
+    /// The server refuses a plain file to a licence-key bearer
+    /// (`422 ENCRYPTION_REQUIRED`), and a plain `.lic` carries the licence key
+    /// in the clear; so the safe answer is the default the bearer can have.
+    fn resolve_encrypt(&self, encrypt: Option<bool>) -> bool {
+        use crate::transport::{AuthTransport, BasicAuth};
+        encrypt.unwrap_or(matches!(
+            self.config.auth,
+            AuthTransport::License(_) | AuthTransport::Basic(BasicAuth::LicenseKey(_))
+        ))
+    }
+
     /// `GET /licenses/{license_id}/actions/check-out` — raw
     /// `application/octet-stream` `.lic` file body. Returns the PEM string
     /// verbatim; pass it to
     /// [`crate::checkout::license_file::verify_license_file`] to verify and
     /// decode it. Non-idempotent — a fresh UUIDv7 backs each call, so
     /// calling this twice yields two different certificates.
+    ///
+    /// `encrypt` takes a `bool` or `None`. `None` means encrypted under
+    /// licence-key auth and plain under any other credential. A licence-key
+    /// bearer (or a policy with `encrypted = true`) asking for a plain file is
+    /// refused with [`crate::TamgaError::EncryptionRequired`].
     pub async fn check_out_license(
         &self,
         license_id: uuid::Uuid,
-        encrypt: bool,
+        encrypt: impl Into<Option<bool>>,
         ttl: Option<u64>,
     ) -> Result<String, crate::TamgaError> {
+        let encrypt = self.resolve_encrypt(encrypt.into());
         let path = format!("/licenses/{license_id}/actions/check-out");
         let mut builder = self.request(reqwest::Method::GET, &path, None);
         builder = builder.query(&[("encrypt", encrypt.to_string())]);
@@ -783,12 +870,18 @@ impl Client {
     ///
     /// Fails with a `LICENSE_NOT_ENCRYPTED` API error if `encrypt: true` is
     /// requested for a license with no `key` set.
+    ///
+    /// `encrypt` takes a `bool` or `None`. `None` means encrypted under
+    /// licence-key auth and plain under any other credential. A licence-key
+    /// bearer (or a policy with `encrypted = true`) asking for a plain file is
+    /// refused with [`crate::TamgaError::EncryptionRequired`].
     pub async fn check_out_license_json(
         &self,
         license_id: uuid::Uuid,
-        encrypt: bool,
+        encrypt: impl Into<Option<bool>>,
         ttl: Option<u64>,
     ) -> Result<crate::checkout::license_file::LicenseFileResource, crate::TamgaError> {
+        let encrypt = self.resolve_encrypt(encrypt.into());
         let body = serde_json::json!({ "meta": { "encrypt": encrypt, "ttl": ttl } });
         self.send_json_api(
             reqwest::Method::POST,
@@ -808,12 +901,18 @@ impl Client {
     /// If `ttl` is set, it's pre-checked client-side via
     /// [`crate::checkout::machine_file::check_ttl`] before the round trip
     /// — see that function's doc comment.
+    ///
+    /// `encrypt` takes a `bool` or `None`. `None` means encrypted under
+    /// licence-key auth and plain under any other credential. A licence-key
+    /// bearer (or a policy with `encrypted = true`) asking for a plain file is
+    /// refused with [`crate::TamgaError::EncryptionRequired`].
     pub async fn check_out_machine(
         &self,
         machine_id: uuid::Uuid,
-        encrypt: bool,
+        encrypt: impl Into<Option<bool>>,
         ttl: Option<u64>,
     ) -> Result<String, crate::TamgaError> {
+        let encrypt = self.resolve_encrypt(encrypt.into());
         if let Some(ttl) = ttl {
             crate::checkout::machine_file::check_ttl(ttl)?;
         }
@@ -841,12 +940,18 @@ impl Client {
     /// requested for a machine whose license has no `key` set, or
     /// `SCHEME_NOT_SUPPORTED` if the license's scheme is
     /// `RSA_2048_JWT_RS256`.
+    ///
+    /// `encrypt` takes a `bool` or `None`. `None` means encrypted under
+    /// licence-key auth and plain under any other credential. A licence-key
+    /// bearer (or a policy with `encrypted = true`) asking for a plain file is
+    /// refused with [`crate::TamgaError::EncryptionRequired`].
     pub async fn check_out_machine_json(
         &self,
         machine_id: uuid::Uuid,
-        encrypt: bool,
+        encrypt: impl Into<Option<bool>>,
         ttl: Option<u64>,
     ) -> Result<crate::checkout::machine_file::MachineFileResource, crate::TamgaError> {
+        let encrypt = self.resolve_encrypt(encrypt.into());
         if let Some(ttl) = ttl {
             crate::checkout::machine_file::check_ttl(ttl)?;
         }
@@ -916,35 +1021,42 @@ impl Client {
     /// doc comment for why creation enforces limits under some policies and
     /// not others).
     ///
-    /// Over-limit activation has **two** shapes and this method flattens
-    /// both into one outcome — an `Ok` whose
-    /// [`crate::models::validation::ValidationMeta`] has `valid: false` and
-    /// the matching over-limit code:
+    /// **Fails closed.** The machine counts as activated only when validation
+    /// answers `valid` with code `VALID`. Anything else — an over-limit code,
+    /// `SUSPENDED`, `EXPIRED`, a scope mismatch (including the client-side
+    /// `PRODUCT_SCOPE_MISMATCH` from [`ClientConfig::product_id`]), or any
+    /// code a future server adds — deletes the machine this call just created
+    /// and returns [`crate::TamgaError::ActivationRefused`] carrying the code
+    /// and detail. If that delete fails too, the error is
+    /// [`crate::TamgaError::ActivationRollbackFailed`]
+    /// (`ACTIVATION_ROLLBACK_FAILED`): it carries the rejection and the
+    /// delete's failure, and names the machine to remove by hand. Nothing is
+    /// swallowed.
     ///
-    /// - *Permissive overage strategy.* Creation succeeds, validation comes
-    ///   back over-limit (`TooManyMachines`, `TooManyCores`,
-    ///   `TooMuchMemory`, `TooMuchDisk`, `TooManyProcesses`). With
-    ///   `auto_delete_on_overage` the just-created machine is deleted
-    ///   before returning, implementing "reject over-limit activation"
-    ///   instead of leaving an orphaned row behind. Deletion failures are
-    ///   not surfaced (the validation result is what the caller asked for);
-    ///   a machine left behind after a failed auto-delete is still visible
-    ///   to normal machine-management calls for manual cleanup.
-    /// - *Strict overage strategy.* Creation itself is refused with a `422`
-    ///   [`crate::error::LimitExceededCode`], which short-circuits the flow
-    ///   before validation ever runs. That is normalized onto the
-    ///   equivalent validation code
-    ///   ([`crate::error::LimitExceededCode::as_validation_code`]) and
-    ///   returned in the same shape, so one caller-side branch covers both
-    ///   policies. **No delete is issued** on this path — no row was
-    ///   created, and deleting the machine that already occupies the seat
-    ///   would be exactly wrong.
+    /// The one exception is `HEARTBEAT_NOT_STARTED`: a machine created a
+    /// moment ago cannot have sent its first heartbeat, so a policy that
+    /// requires heartbeats reports it on every fresh activation. That verdict
+    /// keeps the machine and returns `Ok`, with `meta.valid == false` and the
+    /// code intact; the application starts the heartbeat.
     ///
-    /// On that second path the licence resource is still fetched (via a
-    /// `skip_touch` validate, so a refused activation records no
-    /// `last_validated_at`) to fill out the result; only the returned
-    /// `meta` is replaced. If that fetch also fails, the original create
-    /// error propagates rather than being masked.
+    /// The strict-overage path, where creation itself is refused with a `422`
+    /// [`crate::error::LimitExceededCode`], ends the same way, mapped through
+    /// [`crate::error::LimitExceededCode::as_validation_code`]. **No delete is
+    /// issued** there: no row was created, and deleting the machine that
+    /// already holds the seat would be exactly wrong.
+    ///
+    /// A *transport* failure during the validate step is returned as is and
+    /// the machine is left in place, because the verdict is unknown; retry
+    /// the validation, or delete the machine
+    /// ([`Self::find_machine_by_fingerprint`] finds it). A reply whose
+    /// response signature does not verify is untrusted, not unknown: the
+    /// machine is deleted and the signature error returned (or, if the delete
+    /// fails, an
+    /// [`ActivationRollbackFailed`](crate::TamgaError::ActivationRollbackFailed)
+    /// carrying both).
+    ///
+    /// `auto_delete_on_overage` is kept for source compatibility and no longer
+    /// has any effect: rollback is unconditional.
     ///
     /// Any other creation failure — `409 FINGERPRINT_TAKEN`, `401`, `403` —
     /// propagates unchanged.
@@ -954,72 +1066,103 @@ impl Client {
         fingerprint: &str,
         opts: CreateMachineOptions,
         scope: Option<crate::models::validation::ScopeObject>,
-        auto_delete_on_overage: bool,
+        _auto_delete_on_overage: bool,
     ) -> Result<crate::models::validation::ValidationResult, crate::TamgaError> {
         let machine = match self.create_machine(license_id, fingerprint, opts).await {
             Ok(machine) => machine,
-            Err(err) => match err.limit_exceeded() {
-                Some(limit) => {
-                    return self
-                        .over_limit_result_without_machine(license_id, scope, limit, err)
-                        .await
-                }
-                None => return Err(err),
-            },
+            Err(err) => return Err(self.refuse_create_time_limit(err)),
         };
-
-        let result = self.validate_by_id(license_id, scope, false, None).await;
-
-        if auto_delete_on_overage {
-            let is_overage = matches!(
-                &result,
-                Ok(r) if is_overage_code(&r.meta.code)
-            );
-            if is_overage {
-                let _ = self.delete_machine(machine.id).await;
-            }
+        let result = match self.validate_by_id(license_id, scope, false, None).await {
+            Ok(result) => result,
+            Err(err) => return Err(self.settle_failed_validate(machine.id, true, err).await),
+        };
+        if signed::verdict_allows_activation(&result.meta) {
+            return Ok(result);
         }
-
-        result
+        Err(self
+            .refuse_activation(Some(machine.id), true, result.meta.code, result.meta.detail)
+            .await)
     }
 
-    /// Builds the over-limit [`crate::models::validation::ValidationResult`]
-    /// for a machine the server refused to create.
+    /// What to do with a machine whose validate call failed outright.
     ///
-    /// The licence resource comes from a `skip_touch` validate — the flow
-    /// needs a `LicenseResource` to return and this is the only read that
-    /// yields one without recording a successful validation for an
-    /// activation that did not happen. Its `meta` is discarded: it would
-    /// describe the licence *without* the refused machine, which is the one
-    /// question the caller did not ask. `create_err` is returned untouched
-    /// if the licence cannot be read at all, so a second failure never
-    /// masks the first.
-    async fn over_limit_result_without_machine(
+    /// A transport or server failure leaves the verdict unknown, so the machine
+    /// stays and the error is returned as is (look it up with
+    /// [`Self::find_machine_by_fingerprint`]). A reply whose signature does
+    /// not verify is different: it is untrusted rather than unknown, and
+    /// leaving the seat behind would let anyone who can strip a header use up
+    /// seats. That machine is rolled back (when this call created it); if the
+    /// delete fails too, both failures are returned together.
+    async fn settle_failed_validate(
         &self,
-        license_id: uuid::Uuid,
-        scope: Option<crate::models::validation::ScopeObject>,
-        limit: crate::error::LimitExceededCode,
-        create_err: crate::TamgaError,
-    ) -> Result<crate::models::validation::ValidationResult, crate::TamgaError> {
-        let detail = create_err
-            .json_api_error()
-            .map(|err| err.detail.clone())
-            .unwrap_or_default();
-
-        let probe = match self.validate_by_id(license_id, scope, true, None).await {
-            Ok(probe) => probe,
-            Err(_) => return Err(create_err),
+        machine_id: uuid::Uuid,
+        created: bool,
+        err: crate::TamgaError,
+    ) -> crate::TamgaError {
+        let crate::TamgaError::ResponseSignature(sig) = &err else {
+            return err;
         };
+        if !created {
+            return err;
+        }
+        match self.delete_machine(machine_id).await {
+            Ok(()) => err,
+            Err(rollback) => crate::TamgaError::ActivationRollbackFailed(Box::new(
+                crate::error::ActivationError {
+                    code: crate::models::validation::ValidationCode::Unknown(
+                        sig.code().to_string(),
+                    ),
+                    detail: sig.to_string(),
+                    machine_id: Some(machine_id),
+                    rollback_error: Some(Box::new(rollback)),
+                },
+            )),
+        }
+    }
 
-        Ok(crate::models::validation::ValidationResult {
-            license: probe.license,
-            meta: crate::models::validation::ValidationMeta {
-                ts: probe.meta.ts,
-                valid: false,
-                detail,
-                code: limit.as_validation_code(),
-            },
-        })
+    /// Maps a create-time limit `422` onto the activation refusal; any other
+    /// creation error passes through.
+    fn refuse_create_time_limit(&self, err: crate::TamgaError) -> crate::TamgaError {
+        let Some(limit) = err.limit_exceeded() else {
+            return err;
+        };
+        let detail = err
+            .json_api_error()
+            .map(|e| e.detail.clone())
+            .unwrap_or_default();
+        crate::TamgaError::ActivationRefused(Box::new(crate::error::ActivationError {
+            code: limit.as_validation_code(),
+            detail,
+            machine_id: None,
+            rollback_error: None,
+        }))
+    }
+
+    /// Builds the activation refusal, first deleting `machine_id` when this
+    /// call created it (`created`). A failed delete rides along in the error.
+    async fn refuse_activation(
+        &self,
+        machine_id: Option<uuid::Uuid>,
+        created: bool,
+        code: crate::models::validation::ValidationCode,
+        detail: String,
+    ) -> crate::TamgaError {
+        let rollback_error = match machine_id {
+            Some(id) if created => self.delete_machine(id).await.err().map(Box::new),
+            _ => None,
+        };
+        let failed = rollback_error.is_some();
+        let refusal = Box::new(crate::error::ActivationError {
+            code,
+            detail,
+            machine_id,
+            rollback_error,
+        });
+        if failed {
+            crate::TamgaError::ActivationRollbackFailed(refusal)
+        } else {
+            crate::TamgaError::ActivationRefused(refusal)
+        }
     }
 
     /// `POST /machines/{machine_id}/actions/ping-heartbeat` — no body, sets
@@ -1117,27 +1260,44 @@ impl Client {
     /// `dataset` defaults to `{}` if `None` (must be a JSON object; a
     /// non-object fails server-side with `422 DATASET_INVALID`). Returns
     /// the updated machine resource plus the `"v1x0.<base64>"` proof
-    /// string — pass the proof, plus the exact `account_id`/`machine_id`/
-    /// `fingerprint`/`dataset` tuple used here, to
-    /// [`crate::proof::verify_offline_proof`] to verify it fully offline.
+    /// string.
+    ///
+    /// The `v1x0` proof is deprecated: it binds no time and no licence or
+    /// product, so a proof stays valid forever and is replayable. Use
+    /// [`Self::generate_offline_proofs`] and
+    /// [`crate::proof_v2::verify_offline_proof_v2`] instead.
     ///
     /// ⚠️ **Never callable with a licence key**, same as
     /// [`Self::reset_heartbeat`]: this route is role-gated and a
     /// `LicenseToken` is not among the accepted roles, so it answers `403`
     /// even though the licence-key role does hold the
     /// `machine.proofs.generate` permission. Generating a proof requires a
-    /// back-office credential; *verifying* one
-    /// ([`crate::proof::verify_offline_proof`]) needs no credential and no
-    /// network at all, which is the half an embedded client actually
-    /// wants.
+    /// back-office credential; *verifying* one needs no credential and no
+    /// network at all, which is the half an embedded client actually wants.
     pub async fn generate_offline_proof(
         &self,
         machine_id: uuid::Uuid,
         dataset: Option<serde_json::Value>,
     ) -> Result<(crate::models::machine::MachineResource, String), crate::TamgaError> {
+        let proofs = self.generate_offline_proofs(machine_id, dataset).await?;
+        Ok((proofs.machine, proofs.proof))
+    }
+
+    /// As [`Self::generate_offline_proof`], also returning the v2 proof.
+    ///
+    /// `proof_v2` is `None` against a server that predates it. Put a fresh
+    /// verifier nonce in `dataset` and check it with
+    /// [`crate::proof_v2::verify_offline_proof_v2`].
+    pub async fn generate_offline_proofs(
+        &self,
+        machine_id: uuid::Uuid,
+        dataset: Option<serde_json::Value>,
+    ) -> Result<OfflineProofs, crate::TamgaError> {
         #[derive(serde::Deserialize)]
         struct ProofMeta {
             proof: String,
+            #[serde(default)]
+            proof_v2: Option<String>,
         }
 
         let body = serde_json::json!({
@@ -1151,7 +1311,11 @@ impl Client {
                 None,
             )
             .await?;
-        Ok((machine, meta.proof))
+        Ok(OfflineProofs {
+            machine,
+            proof: meta.proof,
+            proof_v2: meta.proof_v2,
+        })
     }
 
     /// `POST /components` — registers a component against `machine_id`.
@@ -1649,11 +1813,12 @@ impl Client {
     ///
     /// **`license_id` is not optional, and widening it would be a seat-sharing
     /// hole rather than a convenience.** It is sent as `filter[license]`, so
-    /// every row the server returns is on that licence — and that filter is
-    /// the *only* way to establish it, because
-    /// [`crate::models::machine::MachineAttributes`] carries no `license_id`
-    /// and no `relationships`; the server's machine serializer emits neither.
-    /// A machine found without it cannot be attributed to a licence at all.
+    /// every row the server returns is on that licence. Current servers also
+    /// put `license_id` on the machine
+    /// ([`crate::models::machine::MachineAttributes::license_id`]), but an
+    /// older server does not, and the filter is what makes the answer
+    /// independent of that. A machine found without it cannot be attributed
+    /// to a licence on such a server at all.
     ///
     /// A licence-scoped search never misses a genuine re-activation. All three
     /// `machine_uniqueness_strategy` `EXISTS` checks include the caller's own
@@ -1845,11 +2010,10 @@ impl Client {
     /// held elsewhere and the original `409` propagates untouched.
     ///
     /// The scoping is not a preference, it is the only thing that makes the
-    /// answer checkable. A [`crate::models::machine::MachineResource`] carries
-    /// no `license_id` and no `relationships` — the server's serializer emits
-    /// neither — so a machine found by an account-wide search cannot be
-    /// attributed to a licence by inspecting it. `filter[license]` is where
-    /// that guarantee comes from, and it costs nothing: all three uniqueness
+    /// answer checkable: a [`crate::models::machine::MachineResource`] from a
+    /// server that predates `license_id` cannot be attributed to a licence by
+    /// inspecting it, so `filter[license]` is where the guarantee comes from.
+    /// It costs nothing: all three uniqueness
     /// strategies raise the conflict for the caller's own rows too, so a
     /// genuine re-activation is always inside the scoped search.
     ///
@@ -1858,83 +2022,61 @@ impl Client {
     /// its own `machines_count` stayed at zero, and — carrying no
     /// `license_id` — would have no way to notice.
     ///
-    /// ⚠️ `auto_delete_on_overage` **never deletes an adopted machine.**
-    /// Rolling back is only meaningful for a row this call created; deleting
-    /// a pre-existing machine because the licence is over its limit would
-    /// destroy a seat the caller did not create and cannot get back. On the
-    /// adopted path an over-limit verdict is returned as-is, with the machine
-    /// still in place.
+    /// Fails closed, exactly as [`Self::activate_machine`] does (including the
+    /// `HEARTBEAT_NOT_STARTED` exception): a verdict other than `VALID`
+    /// returns [`crate::TamgaError::ActivationRefused`], and a machine this
+    /// call created is deleted first, a failed delete being
+    /// [`crate::TamgaError::ActivationRollbackFailed`]. **An adopted machine is never deleted.** Rolling
+    /// back is only meaningful for a row this call created; deleting a
+    /// pre-existing machine because the licence now fails validation would
+    /// destroy a seat the caller did not create. The error names it in
+    /// `machine_id` so the caller can decide.
     ///
-    /// Over-limit **creation** behaves exactly as in
-    /// [`Self::activate_machine`], including the strict-policy path where no
-    /// row is created and [`MachineActivation::machine`] is `None`.
-    ///
-    /// On the *created* path, an over-limit verdict with
-    /// `auto_delete_on_overage` rolls the new row back, and
-    /// [`MachineActivation::machine`] is then `None`. So `None` means *no
-    /// machine survives this call* on both routes that produce it — the
-    /// strict-policy refusal, where nothing was created, and the rollback,
-    /// where this call deletes the row it just created. That delete's
-    /// `Result` is discarded (the same swallow this method already uses on
-    /// the create-time rollback path above), so the SDK never confirms the
-    /// rollback DELETE itself succeeded; if that DELETE failed — a network
-    /// error, a `429`, and so on — the row may still exist server-side
-    /// despite `machine: None` being reported. `validation.meta.code`
-    /// carries the limit either way, and there is still no machine id worth
-    /// storing — the caller has nothing to clean up by id even when the
-    /// delete did not land.
+    /// `auto_delete_on_overage` is kept for source compatibility and has no
+    /// effect.
     pub async fn activate_machine_idempotent(
         &self,
         license_id: uuid::Uuid,
         fingerprint: &str,
         opts: CreateMachineOptions,
         scope: Option<crate::models::validation::ScopeObject>,
-        auto_delete_on_overage: bool,
+        _auto_delete_on_overage: bool,
     ) -> Result<MachineActivation, crate::TamgaError> {
         let (machine, reused) = match self.create_machine(license_id, fingerprint, opts).await {
-            Ok(machine) => (Some(machine), false),
+            Ok(machine) => (machine, false),
             Err(err) if matches!(err, crate::TamgaError::FingerprintTaken(_)) => {
                 match self
                     .find_machine_by_fingerprint(license_id, fingerprint)
                     .await?
                 {
-                    Some(existing) => (Some(existing), true),
+                    Some(existing) => (existing, true),
                     // The fingerprint is taken, but not on this licence —
                     // a wider `machine_uniqueness_strategy` is refusing a
                     // second seat for it. That is not a re-activation.
                     None => return Err(err),
                 }
             }
-            Err(err) => match err.limit_exceeded() {
-                Some(limit) => {
-                    let validation = self
-                        .over_limit_result_without_machine(license_id, scope, limit, err)
-                        .await?;
-                    return Ok(MachineActivation {
-                        machine: None,
-                        validation,
-                        reused: false,
-                    });
-                }
-                None => return Err(err),
-            },
+            Err(err) => return Err(self.refuse_create_time_limit(err)),
         };
 
-        let validation = self.validate_by_id(license_id, scope, false, None).await?;
-
-        // Only a row this call created is ours to roll back — and once rolled
-        // back it must not be reported, because its resource would name a
-        // machine that no longer exists.
-        let rolled_back =
-            auto_delete_on_overage && !reused && is_overage_code(&validation.meta.code);
-        if rolled_back {
-            if let Some(ref created) = machine {
-                let _ = self.delete_machine(created.id).await;
-            }
+        let validation = match self.validate_by_id(license_id, scope, false, None).await {
+            Ok(validation) => validation,
+            Err(err) => return Err(self.settle_failed_validate(machine.id, !reused, err).await),
+        };
+        if !signed::verdict_allows_activation(&validation.meta) {
+            // Only a row this call created is ours to roll back.
+            return Err(self
+                .refuse_activation(
+                    Some(machine.id),
+                    !reused,
+                    validation.meta.code,
+                    validation.meta.detail,
+                )
+                .await);
         }
 
         Ok(MachineActivation {
-            machine: if rolled_back { None } else { machine },
+            machine: Some(machine),
             validation,
             reused,
         })
@@ -2154,26 +2296,28 @@ impl Client {
     /// `GET /signing-keys` — every Ed25519 signing key the account has held,
     /// retired ones included.
     ///
-    /// Retired keys are the point. An offline file names its signer with a
-    /// `kid` claim, and a file signed before the last rotation needs the key
-    /// that signed it, not the current one; without this route a client's only
-    /// options are to fail verification or to accept any key, and the second
-    /// defeats signing entirely. Feed the result to
+    /// **Trust anchor.** A key set fetched at runtime is only trustworthy in a
+    /// backend the vendor controls. An application installed on a customer's
+    /// machine or site must verify only against keys compiled into its build,
+    /// and must never merge fetched keys into that set: a rogue host, a
+    /// TLS-intercepting proxy or an edited config could then inject the
+    /// attacker's own key and sign any licence. Rotation is handled by
+    /// shipping the new public key in a release *before* rotating, and by
+    /// keeping retired keys in the set
+    /// ([`crate::checkout::key_set::SigningKeySet::from_public_keys`]).
+    ///
+    /// This route is for vendor tooling: pull the key history, review it, and
+    /// bake the public keys into the next build. Retired keys matter because a
+    /// file signed before the last rotation names the key that signed it in
+    /// its `kid` claim. Feed the result to
     /// [`crate::checkout::key_set::SigningKeySet::from_resources`], or use
     /// [`Self::signing_key_set`] to do both in one call.
     ///
-    /// ⚠️ **A raw licence key cannot call this route.** It is gated on
+    /// A raw licence key cannot call this route in any case. It is gated on
     /// `account.read`, and `Role::LicenseToken` — what
     /// [`crate::transport::AuthTransport::License`] resolves to — holds a
-    /// fixed permission set that does not include it, so an embedded
-    /// licence-key client gets [`crate::TamgaError::Forbidden`] here no matter
-    /// how the account is configured. Same shape as
-    /// `GET /policies/{id}`, and unlike that one there is no equivalent route
-    /// reachable through a permission the role does hold. Two ways round it:
-    /// fetch the key set with a back-office token and ship the public keys
-    /// with the application
-    /// ([`crate::checkout::key_set::SigningKeySet::from_public_keys`] takes
-    /// them directly), or have the application's own backend proxy this call.
+    /// fixed permission set that does not include it, so a licence-key client
+    /// gets [`crate::TamgaError::Forbidden`] here.
     ///
     /// The resource `id` **is** the `kid` — not a UUID like every other
     /// resource this crate returns. See [`crate::models::signing_key`].
@@ -2187,12 +2331,21 @@ impl Client {
     /// [`Self::list_signing_keys`], returned as a ready-to-verify
     /// [`crate::checkout::key_set::SigningKeySet`].
     ///
-    /// One call, and the result is worth holding for the life of the process:
-    /// a rotation adds a key rather than invalidating the ones already there,
-    /// so a cached set only ever goes stale for files signed *after* it was
-    /// fetched — which is exactly the case
-    /// [`crate::error::CheckoutError::UnknownSigningKey`] names, and the
-    /// signal to fetch again.
+    /// **Trust anchor.** A key set fetched at runtime is only trustworthy in a
+    /// backend the vendor controls. An application installed on a customer's
+    /// machine or site must verify only against keys compiled into its build,
+    /// and must never merge fetched keys into that set: a rogue host, a
+    /// TLS-intercepting proxy or an edited config could then inject the
+    /// attacker's own key and sign any licence. Rotation is handled by
+    /// shipping the new public key in a release *before* rotating, and by
+    /// keeping retired keys in the set.
+    ///
+    /// In a vendor backend this is one call, worth holding for the life of the
+    /// process: a rotation adds a key rather than invalidating the ones already
+    /// there, and
+    /// [`crate::error::CheckoutError::UnknownSigningKey`] means the set predates
+    /// a rotation, so the backend fetches again. That remedy is for backends
+    /// only; a customer-side application ships a release instead.
     ///
     /// Carries the same licence-key restriction as
     /// [`Self::list_signing_keys`].
@@ -2568,7 +2721,12 @@ impl Client {
         // `self.http` carries the timeout and User-Agent but no credential:
         // auth is applied per-request in `Self::request`, which this
         // deliberately bypasses.
-        let response = self.http.get(parsed).send().await.map_err(E::Fetch)?;
+        let response = self
+            .http
+            .get(parsed)
+            .send()
+            .await
+            .map_err(|err| E::Fetch(crate::error::scrub_url(err)))?;
 
         if !response.status().is_success() {
             return Err(E::StorageStatus {
@@ -2595,7 +2753,11 @@ impl Client {
 
         let mut body = Vec::new();
         let mut response = response;
-        while let Some(chunk) = response.chunk().await.map_err(E::Fetch)? {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|err| E::Fetch(crate::error::scrub_url(err)))?
+        {
             // Re-checked per chunk: `Content-Length` is the storage host's
             // claim, and it can be absent (chunked transfer) or wrong.
             if body.len() as u64 + chunk.len() as u64 > max_bytes {
@@ -2711,36 +2873,32 @@ pub struct UpdateMachineOptions {
     pub metadata: Option<serde_json::Value>,
 }
 
-/// The outcome of [`Client::activate_machine_idempotent`].
+/// The reply to [`Client::generate_offline_proofs`].
+#[derive(Debug, Clone)]
+pub struct OfflineProofs {
+    /// The machine, as the server read it when it signed the proof.
+    pub machine: crate::models::machine::MachineResource,
+    /// The deprecated `v1x0.<RSA signature>` proof.
+    pub proof: String,
+    /// The `v2.<payload>.<signature>` proof; `None` from an older server.
+    pub proof_v2: Option<String>,
+}
+
+/// The successful outcome of [`Client::activate_machine_idempotent`].
 #[derive(Debug, Clone)]
 pub struct MachineActivation {
     /// The machine this activation resolved to — created by this call, or
-    /// adopted (see `reused`) — or `None` when no machine survives the call:
-    ///
-    /// - the server refused to create it under a strict overage strategy, so
-    ///   no row was ever created; or
-    /// - this call created it, the validation came back over-limit, and
-    ///   `auto_delete_on_overage` rolled it back. The rollback DELETE's
-    ///   `Result` is discarded, matching this method's error-handling
-    ///   elsewhere, so the SDK does not confirm that DELETE actually
-    ///   succeeded — in the rare case it failed, the row may still exist
-    ///   server-side even though `machine` is `None` here.
-    ///
-    /// On both, `validation` carries the limit that blocked it, and `None`
-    /// is still the right thing reported: there is no machine id here worth
-    /// handing back for manual cleanup, whether or not the rollback delete
-    /// actually landed. An adopted machine is never rolled back, so
-    /// `reused == true` implies `Some`.
+    /// adopted (see `reused`). Always `Some` on success: an activation that
+    /// does not end with a `VALID` verdict is an error, not a `None` here.
+    /// (The type stays `Option` so existing callers keep compiling.)
     pub machine: Option<crate::models::machine::MachineResource>,
-    /// The validation performed after activation. Its
-    /// [`crate::models::validation::ValidationMeta::code`] is what tells a
-    /// caller whether the licence actually permits this machine.
+    /// The validation performed after activation; its verdict is `VALID`.
     pub validation: crate::models::validation::ValidationResult,
     /// `true` when the machine already existed on this licence and was
     /// adopted rather than created — a re-activation.
     ///
     /// The distinction is not cosmetic: an adopted machine is never rolled
-    /// back by `auto_delete_on_overage`, because this call did not create it.
+    /// back, because this call did not create it.
     pub reused: bool,
 }
 
@@ -2823,21 +2981,6 @@ pub struct CreateMachineOptions {
     pub disk: Option<i64>,
     /// Arbitrary caller-set metadata; defaults to `{}` if `None`.
     pub metadata: Option<serde_json::Value>,
-}
-
-/// Whether a [`crate::models::validation::ValidationCode`] represents one
-/// of the over-limit outcomes [`Client::activate_machine`]'s auto-delete
-/// path reacts to.
-fn is_overage_code(code: &crate::models::validation::ValidationCode) -> bool {
-    use crate::models::validation::ValidationCode;
-    matches!(
-        code,
-        ValidationCode::TooManyMachines
-            | ValidationCode::TooManyCores
-            | ValidationCode::TooMuchMemory
-            | ValidationCode::TooMuchDisk
-            | ValidationCode::TooManyProcesses
-    )
 }
 
 #[cfg(test)]

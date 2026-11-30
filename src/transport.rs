@@ -50,7 +50,9 @@
 
 /// Auth transport variants matching the server's try-order — see the module
 /// doc comment for which header or query parameter each one produces.
-#[derive(Debug, Clone)]
+///
+/// `Debug` prints every credential as `***`.
+#[derive(Clone)]
 pub enum AuthTransport {
     /// `Authorization: Bearer <token>` — default/preferred transport.
     Bearer(String),
@@ -64,7 +66,9 @@ pub enum AuthTransport {
 
 /// Sub-forms of HTTP Basic auth accepted by the server. All three are
 /// base64-encoded into a single `Authorization: Basic <base64>` header.
-#[derive(Debug, Clone)]
+///
+/// `Debug` prints the password, token and licence key as `***`.
+#[derive(Clone)]
 pub enum BasicAuth {
     /// `base64(email:password)`.
     EmailPassword {
@@ -77,6 +81,33 @@ pub enum BasicAuth {
     Token(String),
     /// `base64(license:<key>)`.
     LicenseKey(String),
+}
+
+const REDACTED: &str = "***";
+
+impl std::fmt::Debug for AuthTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AuthTransport::Bearer(_) => f.debug_tuple("Bearer").field(&REDACTED).finish(),
+            AuthTransport::Basic(basic) => f.debug_tuple("Basic").field(basic).finish(),
+            AuthTransport::License(_) => f.debug_tuple("License").field(&REDACTED).finish(),
+            AuthTransport::Query(_) => f.debug_tuple("Query").field(&REDACTED).finish(),
+        }
+    }
+}
+
+impl std::fmt::Debug for BasicAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BasicAuth::EmailPassword { email, .. } => f
+                .debug_struct("EmailPassword")
+                .field("email", email)
+                .field("password", &REDACTED)
+                .finish(),
+            BasicAuth::Token(_) => f.debug_tuple("Token").field(&REDACTED).finish(),
+            BasicAuth::LicenseKey(_) => f.debug_tuple("LicenseKey").field(&REDACTED).finish(),
+        }
+    }
 }
 
 impl BasicAuth {

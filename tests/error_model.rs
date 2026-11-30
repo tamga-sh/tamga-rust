@@ -303,6 +303,7 @@ fn license_resource_json(license_id: uuid::Uuid) -> serde_json::Value {
         "type": "licenses",
         "id": license_id.to_string(),
         "attributes": {
+            "policy_id": "00000000-0000-0000-0000-000000000000", "product_id": "00000000-0000-0000-0000-000000000000",
             "name": null, "key": "lic-abc123", "status": "ACTIVE", "expiry": null,
             "suspended": false, "protected": false, "scheme": null,
             "encrypted": false, "strict": false, "floating": false,

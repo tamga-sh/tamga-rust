@@ -155,7 +155,7 @@ async fn delete_machine_happy_path() {
 }
 
 #[tokio::test]
-async fn activate_machine_deletes_on_overage_when_requested() {
+async fn activate_machine_rolls_back_an_over_limit_verdict() {
     let mock_server = MockServer::start().await;
     let license_id = uuid::Uuid::nil();
     let machine_id = uuid::Uuid::nil();
@@ -201,11 +201,7 @@ async fn activate_machine_deletes_on_overage_when_requested() {
         .await;
 
     let client = test_client(&mock_server);
-    // If delete_machine were never called, wiremock would still respond
-    // 404 to an unmatched DELETE rather than fail this test directly — the
-    // real assertion is that activate_machine still returns the (failed)
-    // validation result to the caller even after auto-deleting.
-    let result = client
+    let err = client
         .activate_machine(
             license_id,
             "fp-abc123",
@@ -214,12 +210,31 @@ async fn activate_machine_deletes_on_overage_when_requested() {
             true,
         )
         .await
-        .unwrap();
-    assert!(!result.meta.valid);
+        .unwrap_err();
+    let TamgaError::ActivationRefused(refusal) = err else {
+        panic!("expected ActivationRefused, got {err:?}");
+    };
     assert_eq!(
-        result.meta.code,
+        refusal.code,
         tamga::models::validation::ValidationCode::TooManyMachines
     );
+    assert_eq!(refusal.detail, "has too many machines");
+    assert!(refusal.rollback_error.is_none());
+    assert_eq!(
+        delete_count(&mock_server).await,
+        1,
+        "the machine is rolled back"
+    );
+}
+
+async fn delete_count(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .expect("wiremock records requests")
+        .into_iter()
+        .filter(|req| req.method == wiremock::http::Method::DELETE)
+        .count()
 }
 
 fn license_resource_json(license_id: uuid::Uuid, machines_count: u32) -> serde_json::Value {
@@ -272,29 +287,8 @@ async fn activate_machine_normalizes_a_create_time_limit_refusal_without_deletin
         .mount(&mock_server)
         .await;
 
-    // The licence resource still has to come from somewhere. `skip_touch` is
-    // true: no activation happened, so nothing should be recorded as a
-    // successful validation.
-    Mock::given(method("POST"))
-        .and(path(format!(
-            "/v1/accounts/acc-123/licenses/{license_id}/actions/validate"
-        )))
-        .and(body_json(serde_json::json!({
-            "meta": { "skip_touch": true }
-        })))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "data": license_resource_json(license_id, 1),
-            "meta": {
-                "ts": "2026-01-01T00:00:00Z", "valid": true,
-                "detail": "is valid", "code": "VALID",
-            }
-        })))
-        .expect(1)
-        .mount(&mock_server)
-        .await;
-
     let client = test_client(&mock_server);
-    let result = client
+    let err = client
         .activate_machine(
             license_id,
             "fp-abc123",
@@ -303,32 +297,25 @@ async fn activate_machine_normalizes_a_create_time_limit_refusal_without_deletin
             true,
         )
         .await
-        .expect("a create-time limit refusal is an over-limit outcome, not a transport failure");
+        .expect_err("a create-time limit refusal is a refused activation");
 
-    // Same shape the validate-time overage produces, so one caller branch
-    // covers both policies — even though the probe validate itself said VALID
-    // (it describes the licence *without* the refused machine).
-    assert!(!result.meta.valid);
+    // The same typed error the validate-time overage produces, so one caller
+    // branch covers both policies. No probe validate is issued any more.
+    let TamgaError::ActivationRefused(refusal) = err else {
+        panic!("expected ActivationRefused, got {err:?}");
+    };
     assert_eq!(
-        result.meta.code,
+        refusal.code,
         tamga::models::validation::ValidationCode::TooManyMachines
     );
+    assert_eq!(refusal.detail, "the license has reached its machine limit");
+    assert!(refusal.machine_id.is_none());
+    assert!(refusal.rollback_error.is_none());
     assert_eq!(
-        result.meta.detail,
-        "the license has reached its machine limit"
+        delete_count(&mock_server).await,
+        0,
+        "nothing was created, so nothing may be deleted"
     );
-    assert_eq!(result.license.id, license_id);
-
-    // No DELETE was issued: every mounted expectation is verified on drop,
-    // and an unmatched DELETE would have been recorded here.
-    let deletes = mock_server
-        .received_requests()
-        .await
-        .expect("wiremock records requests")
-        .into_iter()
-        .filter(|req| req.method == wiremock::http::Method::DELETE)
-        .count();
-    assert_eq!(deletes, 0, "nothing was created, so nothing may be deleted");
 }
 
 #[tokio::test]
@@ -386,11 +373,12 @@ async fn activate_machine_still_rolls_back_when_overage_is_only_reported_at_vali
             true,
         )
         .await
-        .unwrap();
-
-    assert!(!result.meta.valid);
+        .unwrap_err();
+    let TamgaError::ActivationRefused(refusal) = result else {
+        panic!("expected ActivationRefused, got {result:?}");
+    };
     assert_eq!(
-        result.meta.code,
+        refusal.code,
         tamga::models::validation::ValidationCode::TooManyMachines
     );
 
@@ -508,67 +496,4 @@ async fn ping_heartbeat_404_is_the_only_row_is_gone_signal() {
     let client = test_client(&mock_server);
     let result = client.ping_heartbeat(machine_id).await;
     assert!(matches!(result, Err(TamgaError::NotFound(_))));
-}
-
-#[tokio::test]
-async fn activate_machine_surfaces_the_create_error_when_the_probe_also_fails() {
-    // The create-time limit path needs a second call to describe the licence:
-    // after `POST /machines` is refused it re-validates to build the
-    // over-limit `ValidationResult` the caller gets back. When that probe
-    // fails too there is nothing left to build, so the original create
-    // refusal propagates — surfacing the probe's error instead would hide
-    // why the activation actually failed and would misreport a policy
-    // decision as a server fault.
-    let mock_server = MockServer::start().await;
-    let license_id = uuid::Uuid::nil();
-
-    Mock::given(method("POST"))
-        .and(path("/v1/accounts/acc-123/machines"))
-        .respond_with(
-            ResponseTemplate::new(422)
-                .set_body_json(validation_error_body("MACHINE_LIMIT_EXCEEDED")),
-        )
-        .expect(1)
-        .mount(&mock_server)
-        .await;
-
-    // The probe fails. 500 is not retryable (only 429 is), so this is asked
-    // exactly once.
-    Mock::given(method("POST"))
-        .and(path(format!(
-            "/v1/accounts/acc-123/licenses/{license_id}/actions/validate"
-        )))
-        .respond_with(ResponseTemplate::new(500).set_body_json(serde_json::json!({
-            "errors": [{
-                "id": "01926b3e-0000-7000-8000-000000000000",
-                "status": "500",
-                "code": "INTERNAL_SERVER_ERROR",
-                "title": "Internal Server Error",
-                "detail": "probe failed",
-                "source": null,
-            }]
-        })))
-        .expect(1)
-        .mount(&mock_server)
-        .await;
-
-    let client = test_client(&mock_server);
-    let err = client
-        .activate_machine(
-            license_id,
-            "fp-abc123",
-            CreateMachineOptions::default(),
-            None,
-            true,
-        )
-        .await
-        .expect_err("both calls failed, so this cannot be an over-limit result");
-
-    // The create refusal, not the probe's 500: still classifiable as the
-    // policy-limit outcome it really was.
-    assert_eq!(
-        err.limit_exceeded(),
-        Some(tamga::error::LimitExceededCode::MachineLimitExceeded),
-        "the original create refusal must survive a failed probe"
-    );
 }

@@ -39,8 +39,8 @@
 //!     fields that would produce them are refused with
 //!     `422 SCOPE_NOT_SUPPORTED` first).
 
-/// Scope constraints for `validate_by_id`, sent as `meta.scope` in the
-/// request body. Every field is optional — `None` means "no constraint,
+/// Scope constraints for `validate_by_id` (sent as `meta.scope`) and
+/// `validate_by_key_scoped` (sent as a top-level `scope`). Every field is optional — `None` means "no constraint,
 /// skip this check" (mirrors the server's `ValidationScope`).
 ///
 /// Six of the eight are enforced server-side: `product`, `policy`, `user`,
@@ -122,6 +122,47 @@ pub struct ValidationResult {
     pub license: crate::models::license::LicenseResource,
     /// The validation outcome.
     pub meta: ValidationMeta,
+}
+
+impl ValidationResult {
+    /// Checks the licence this reply describes against the scope it was
+    /// requested with, and overrides the verdict on a mismatch.
+    ///
+    /// If `scope.product` is set and the licence's `product_id` is absent or
+    /// different, the result becomes `valid = false` with
+    /// [`ValidationCode::ProductScopeMismatch`]; the same for `scope.policy`
+    /// and [`ValidationCode::PolicyScopeMismatch`]. It overrides whatever the
+    /// server said, which is the point: a server that predates scoped
+    /// validate-key drops the scope and answers `VALID` for any product's key.
+    /// It fails closed: a reply that omits the id cannot prove it matches.
+    /// It is applied to 2xx replies only; a non-2xx reply is a typed error.
+    pub fn assert_scope(&mut self, scope: &ScopeObject) {
+        let attrs = &self.license.attributes;
+        let mismatch = if differs(scope.product, attrs.product_id) {
+            Some((
+                ValidationCode::ProductScopeMismatch,
+                "license product_id differs from the requested scope.product (checked client-side)",
+            ))
+        } else if differs(scope.policy, attrs.policy_id) {
+            Some((
+                ValidationCode::PolicyScopeMismatch,
+                "license policy_id differs from the requested scope.policy (checked client-side)",
+            ))
+        } else {
+            None
+        };
+        if let Some((code, detail)) = mismatch {
+            self.meta.valid = false;
+            self.meta.code = code;
+            self.meta.detail = detail.to_string();
+        }
+    }
+}
+
+/// Fail-closed: a requested constraint is met only by an identical, present
+/// value. A reply that omits the id cannot prove it matches.
+fn differs(requested: Option<uuid::Uuid>, actual: Option<uuid::Uuid>) -> bool {
+    requested.is_some_and(|want| actual != Some(want))
 }
 
 /// `{ ts, valid, detail, code }` returned alongside a license resource on

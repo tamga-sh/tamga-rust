@@ -26,10 +26,12 @@ use tamga::models::policy::LicenseScheme;
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 
-/// The earliest representable instant. Evaluating a file here proves it is
-/// authentic and parseable without any expiry verdict getting in the way —
-/// every captured fixture's `exp` is far in this timestamp's future.
-const BEFORE_ANY_FIXTURE_WAS_ISSUED: i64 = 0;
+/// The `iat` every captured fixture carries. The verifier refuses a file whose
+/// `iat` is more than 60 s ahead of the clock (`FILE_NOT_YET_VALID`), so the
+/// fixtures are evaluated at their own issue time. At that instant the live
+/// fixtures are in date and the `*_expired` ones — whose `exp` is an hour
+/// *before* their `iat` — are expired, which is the verdict they exist for.
+const BEFORE_ANY_FIXTURE_WAS_ISSUED: i64 = 1_787_279_069;
 
 /// Mirrors `CLOCK_SKEW_TOLERANCE_SECS` in `src/checkout/license_file.rs`,
 /// which the machine-file path reuses. Kept as a literal here on purpose: if
@@ -213,15 +215,26 @@ fn an_encrypted_enc_is_two_separately_base64_encoded_halves() {
 #[test]
 fn every_fixture_verifies_under_its_own_scheme_and_key() {
     for (name, fx) in manifest() {
-        let verified = verify_machine_file_at(
+        let outcome = verify_machine_file_at(
             &fx.pem(&name),
             fx.scheme(),
             &fx.pubkey(),
             fx.license_key(),
             Some(&fx.fingerprint),
             BEFORE_ANY_FIXTURE_WAS_ISSUED,
-        )
-        .unwrap_or_else(|e| panic!("{name}: a genuine server-issued file failed to verify: {e}"));
+        );
+        if fx.expired {
+            // The signature, `alg`, decryption and payload parse all passed to
+            // get here: the only thing wrong with the file is its date.
+            assert!(
+                matches!(outcome, Err(CheckoutError::Expired { .. })),
+                "{name}: an authentic expired file must report Expired, got {outcome:?}"
+            );
+            continue;
+        }
+        let verified = outcome.unwrap_or_else(|e| {
+            panic!("{name}: a genuine server-issued file failed to verify: {e}")
+        });
 
         assert_eq!(
             verified.machine.attributes.fingerprint, fx.fingerprint,
@@ -270,17 +283,7 @@ fn the_system_clock_entry_point_refuses_a_long_expired_fixture() {
 fn the_signed_exp_claim_decides_the_verdict_at_the_files_own_issue_time() {
     for (name, fx) in manifest() {
         let pem = fx.pem(&name);
-        let issued = verify_machine_file_at(
-            &pem,
-            fx.scheme(),
-            &fx.pubkey(),
-            fx.license_key(),
-            Some(&fx.fingerprint),
-            BEFORE_ANY_FIXTURE_WAS_ISSUED,
-        )
-        .unwrap_or_else(|e| panic!("{name}: {e}"))
-        .claims
-        .iat;
+        let issued = BEFORE_ANY_FIXTURE_WAS_ISSUED;
 
         let at_issue_time = verify_machine_file_at(
             &pem,
@@ -300,7 +303,12 @@ fn the_signed_exp_claim_decides_the_verdict_at_the_files_own_issue_time() {
                 "{name}: expiry must be distinguishable from a forged file, got {err:?}"
             );
         } else {
-            at_issue_time.unwrap_or_else(|e| panic!("{name}: a live file was rejected: {e}"));
+            let live =
+                at_issue_time.unwrap_or_else(|e| panic!("{name}: a live file was rejected: {e}"));
+            assert_eq!(
+                live.claims.iat, issued,
+                "{name}: the constant is not this file's iat"
+            );
         }
     }
 }
@@ -309,6 +317,11 @@ fn the_signed_exp_claim_decides_the_verdict_at_the_files_own_issue_time() {
 fn exp_is_enforced_with_a_sixty_second_skew_tolerance() {
     let mut checked = 0usize;
     for (name, fx) in manifest() {
+        if fx.expired {
+            // `exp` precedes `iat` in these, so no clock reading is both
+            // "issued" and "in date"; their verdict is pinned above.
+            continue;
+        }
         let pem = fx.pem(&name);
         let verify_at = |now: i64| {
             verify_machine_file_at(
@@ -450,6 +463,9 @@ fn rsa_sha256_cannot_identify_the_scheme_so_the_caller_stays_authoritative() {
     let mut seen = 0usize;
     for (name, fx) in manifest() {
         if fx.scheme() != LicenseScheme::Rsa2048Pkcs1Sign {
+            continue;
+        }
+        if fx.expired {
             continue;
         }
         seen += 1;

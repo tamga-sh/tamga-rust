@@ -609,9 +609,16 @@ async fn idempotent_activation_never_rolls_back_a_machine_it_adopted() {
             true,
         )
         .await
-        .unwrap();
-    assert!(activation.reused);
-    assert!(activation.machine.is_some(), "the adopted machine survives");
+        .unwrap_err();
+    let TamgaError::ActivationRefused(refusal) = activation else {
+        panic!("expected ActivationRefused, got {activation:?}");
+    };
+    assert_eq!(
+        refusal.machine_id,
+        Some(existing_id),
+        "names the adopted machine"
+    );
+    assert!(refusal.rollback_error.is_none());
 
     let deletes = mock_server
         .received_requests()
@@ -624,7 +631,7 @@ async fn idempotent_activation_never_rolls_back_a_machine_it_adopted() {
 }
 
 #[tokio::test]
-async fn idempotent_activation_reports_a_strict_policy_refusal_with_no_machine() {
+async fn idempotent_activation_refuses_a_strict_policy_refusal_with_no_machine() {
     let mock_server = MockServer::start().await;
     let license_id = uuid::Uuid::nil();
 
@@ -650,7 +657,7 @@ async fn idempotent_activation_reports_a_strict_policy_refusal_with_no_machine()
         .mount(&mock_server)
         .await;
 
-    let activation = test_client(&mock_server)
+    let err = test_client(&mock_server)
         .activate_machine_idempotent(
             license_id,
             "fp-abc123",
@@ -659,14 +666,15 @@ async fn idempotent_activation_reports_a_strict_policy_refusal_with_no_machine()
             true,
         )
         .await
-        .unwrap();
-    assert!(activation.machine.is_none(), "no row was created");
-    assert!(!activation.reused);
-    assert!(!activation.validation.meta.valid);
+        .unwrap_err();
+    let TamgaError::ActivationRefused(refusal) = err else {
+        panic!("expected ActivationRefused, got {err:?}");
+    };
+    assert!(refusal.machine_id.is_none(), "no row was created");
 }
 
 #[tokio::test]
-async fn idempotent_activation_reports_no_machine_after_rolling_back_the_one_it_created() {
+async fn idempotent_activation_rolls_back_the_machine_it_created_and_refuses() {
     // D15. After the rollback DELETE the row is gone; returning it as
     // `machine: Some(..)` names a machine the caller must not act on.
     let mock_server = MockServer::start().await;
@@ -704,7 +712,7 @@ async fn idempotent_activation_reports_no_machine_after_rolling_back_the_one_it_
         .mount(&mock_server)
         .await;
 
-    let activation = test_client(&mock_server)
+    let err = test_client(&mock_server)
         .activate_machine_idempotent(
             license_id,
             "fp-abc123",
@@ -713,12 +721,10 @@ async fn idempotent_activation_reports_no_machine_after_rolling_back_the_one_it_
             true,
         )
         .await
-        .unwrap();
-
-    assert!(!activation.reused);
-    assert!(!activation.validation.meta.valid);
-    assert!(
-        activation.machine.is_none(),
-        "the rolled-back machine no longer exists and must not be reported"
-    );
+        .unwrap_err();
+    let TamgaError::ActivationRefused(refusal) = err else {
+        panic!("expected ActivationRefused, got {err:?}");
+    };
+    assert_eq!(refusal.machine_id, Some(machine_id));
+    assert!(refusal.rollback_error.is_none());
 }

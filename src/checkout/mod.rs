@@ -9,9 +9,16 @@
 //!   derivation when encrypted, and enforcement of the signed `exp` claim.
 //! - [`key_set`] — [`key_set::SigningKeySet`], the trusted Ed25519 keys a
 //!   file may have been signed by, indexed by `kid`. Verifying through one
-//!   separates "signed by a key I do not have" (a stale key set after a
-//!   rotation) from "signature does not verify" (a forgery); verifying against
-//!   a single embedded key cannot tell the two apart.
+//!   separates "signed by a key I do not have" (a key set that predates a
+//!   rotation) from "signature does not verify" (a forgery); verifying
+//!   against a single embedded key cannot tell the two apart. An application
+//!   on a customer's machine builds it from keys compiled into the binary and
+//!   never from keys fetched at runtime — see its trust-anchor rule.
+//! - [`options`] — [`options::LicenseVerifyOptions`] and
+//!   [`options::MachineVerifyOptions`]: product, policy, encryption, expiry,
+//!   licence-state and entitlement requirements.
+//! - [`pair`] — [`pair::verify_license_and_machine`], the recommended single
+//!   entry point: both files, cross-checked against each other.
 //! - [`machine_file`] — `.mach` parse + verify (format v2 only). Signature
 //!   scheme taken from the license's `scheme` field
 //!   (Ed25519/RSA-PKCS1/RSA-PSS/ECDSA-P256; `RSA_2048_JWT_RS256` explicitly
@@ -32,3 +39,5 @@
 pub mod key_set;
 pub mod license_file;
 pub mod machine_file;
+pub mod options;
+pub mod pair;

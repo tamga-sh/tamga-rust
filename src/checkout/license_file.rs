@@ -53,8 +53,8 @@
 //! **Key rotation.** The three functions above take one public key, which
 //! means a file signed before the account rotated its signing key fails with
 //! exactly the error a forged file produces. Where that distinction matters —
-//! and it usually does, since one calls for refreshing keys and the other for
-//! refusing the customer — verify through a
+//! and it usually does, since one calls for shipping a build with the new
+//! public key and the other for refusing the customer — verify through a
 //! [`crate::checkout::key_set::SigningKeySet`] instead: every held key is
 //! tried against the signature, and a failure is labelled by the `kid`: not
 //! held is [`crate::error::CheckoutError::UnknownSigningKey`], held is
@@ -65,6 +65,8 @@
 //! and [`verify_license_file_at`] takes the current time from the caller.
 //! [`verify_license_file_with_key_set`] and
 //! [`verify_license_file_with_key_set_at`] are the rotation-aware equivalents.
+
+use crate::checkout::options::LicenseVerifyOptions;
 
 const PEM_HEADER: &str = "-----BEGIN LICENSE FILE-----";
 const PEM_FOOTER: &str = "-----END LICENSE FILE-----";
@@ -86,7 +88,10 @@ pub struct LicenseFileResource {
 
 /// `{ certificate, algorithm, includes, ttl, expiry, issued }` — the
 /// checkout response attributes.
-#[derive(Debug, Clone, serde::Deserialize)]
+///
+/// `Debug` omits `certificate`: a plain (`base64+...`) file carries the
+/// licence key, only base64-encoded.
+#[derive(Clone, serde::Deserialize)]
 pub struct LicenseFile {
     /// The PEM-wrapped `.lic` certificate string — pass to
     /// [`verify_license_file`].
@@ -108,6 +113,19 @@ pub struct LicenseFile {
     pub expiry: Option<jiff::Timestamp>,
     /// When this checkout call was issued.
     pub issued: jiff::Timestamp,
+}
+
+impl std::fmt::Debug for LicenseFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LicenseFile")
+            .field("certificate", &"<omitted>")
+            .field("algorithm", &self.algorithm)
+            .field("includes", &self.includes)
+            .field("ttl", &self.ttl)
+            .field("expiry", &self.expiry)
+            .field("issued", &self.issued)
+            .finish()
+    }
 }
 
 /// The inner `{ enc, sig, alg }` JSON payload wrapped by the PEM envelope.
@@ -152,12 +170,28 @@ pub struct LicenseFileClaims {
 
 /// A verified licence file: the resource plus the claims that were signed
 /// alongside it.
-#[derive(Debug, Clone)]
+///
+/// `Debug` omits the raw payload, which contains the licence key of a plain
+/// file.
+#[derive(Clone)]
 pub struct VerifiedLicenseFile {
     /// The licence the file describes.
     pub license: crate::models::license::LicenseResource,
     /// The claims that were covered by the signature.
     pub claims: LicenseFileClaims,
+    /// The complete verified payload, `{"data": ..., "meta": ...}`, so a field
+    /// the server signs later is never lost to a typed model.
+    pub raw: serde_json::Value,
+}
+
+impl std::fmt::Debug for VerifiedLicenseFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifiedLicenseFile")
+            .field("license", &self.license)
+            .field("claims", &self.claims)
+            .field("raw", &"<verified payload omitted>")
+            .finish()
+    }
 }
 
 /// How much clock skew to tolerate when checking `exp`.
@@ -236,10 +270,47 @@ pub(crate) fn unix_now() -> i64 {
 /// server-supplied timestamp — the recommended defence against a user winding
 /// the system clock back to revive an expired file — can pass that instead of
 /// trusting the local clock.
+///
+/// Runs with [`LicenseVerifyOptions::default`]; see
+/// [`verify_license_file_with_options_at`] to require more.
 pub fn verify_license_file_at(
     pem: &str,
     ed25519_pubkey: &[u8; 32],
     license_key: Option<&str>,
+    now_unix: i64,
+) -> Result<VerifiedLicenseFile, crate::error::CheckoutError> {
+    verify_license_file_with_options_at(
+        pem,
+        ed25519_pubkey,
+        license_key,
+        &LicenseVerifyOptions::default(),
+        now_unix,
+    )
+}
+
+/// As [`verify_license_file_with_claims`], applying `options` (see
+/// [`LicenseVerifyOptions`]) against the system clock.
+pub fn verify_license_file_with_options(
+    pem: &str,
+    ed25519_pubkey: &[u8; 32],
+    license_key: Option<&str>,
+    options: &LicenseVerifyOptions,
+) -> Result<VerifiedLicenseFile, crate::error::CheckoutError> {
+    verify_license_file_with_options_at(pem, ed25519_pubkey, license_key, options, unix_now())
+}
+
+/// As [`verify_license_file_with_options`], with the current time supplied by
+/// the caller.
+///
+/// Checks run in this order, and an error from the first six never exposes
+/// the licence or its claims: signature, encryption requirement,
+/// decrypt/decode, payload shape, licence-key compare, product and policy,
+/// then `iat`/`exp`, licence state, entitlements.
+pub fn verify_license_file_with_options_at(
+    pem: &str,
+    ed25519_pubkey: &[u8; 32],
+    license_key: Option<&str>,
+    options: &LicenseVerifyOptions,
     now_unix: i64,
 ) -> Result<VerifiedLicenseFile, crate::error::CheckoutError> {
     let cert = parse_envelope(pem)?;
@@ -249,8 +320,8 @@ pub fn verify_license_file_at(
     // Nothing is decoded or decrypted until the signature over `enc` has
     // passed.
     verify_signature(ed25519_pubkey, &cert)?;
-    let plaintext = decode_plaintext(&cert, encoding, license_key)?;
-    finish(&plaintext, now_unix)
+    let plaintext = open_verified(&cert, encoding, license_key, options)?;
+    finish(&plaintext, encoding, license_key, now_unix, options)
 }
 
 /// As [`verify_license_file`], verifying against a set of keys the caller
@@ -262,15 +333,18 @@ pub fn verify_license_file_at(
 /// error a forged file produces; through a key set the two are distinct:
 ///
 /// - no held key verifies the signature and the `kid` is not in the set →
-///   [`crate::error::CheckoutError::UnknownSigningKey`] — fetch the
-///   account's key set, or ship an application update, and try again;
+///   [`crate::error::CheckoutError::UnknownSigningKey`] — the key set in this
+///   build predates the rotation. In an application on a customer's machine
+///   the remedy is a release carrying the new public key; do **not** fetch
+///   keys at runtime to repair it (see
+///   [`crate::checkout::key_set::SigningKeySet`]);
 /// - no held key verifies and the `kid` *is* in the set →
 ///   [`crate::error::CryptoError::VerificationFailed`] — refuse the file.
 ///
-/// Build the set with [`crate::Client::signing_key_set`] (one call, cacheable
-/// for the life of the process) or, with no network at all, from public keys
-/// pinned in the binary via
-/// [`crate::checkout::key_set::SigningKeySet::from_public_keys`].
+/// Build the set from public keys compiled into the binary with
+/// [`crate::checkout::key_set::SigningKeySet::from_public_keys`]. A set built
+/// from [`crate::Client::signing_key_set`] belongs in a backend you control
+/// only.
 ///
 /// `license_key` is required only for an encrypted file, exactly as in
 /// [`verify_license_file`]. The signed `exp` claim is enforced the same way
@@ -302,6 +376,35 @@ pub fn verify_license_file_with_key_set_at(
     license_key: Option<&str>,
     now_unix: i64,
 ) -> Result<VerifiedLicenseFile, crate::error::CheckoutError> {
+    verify_license_file_with_key_set_options_at(
+        pem,
+        keys,
+        license_key,
+        &LicenseVerifyOptions::default(),
+        now_unix,
+    )
+}
+
+/// As [`verify_license_file_with_key_set`], applying `options` against the
+/// system clock.
+pub fn verify_license_file_with_key_set_options(
+    pem: &str,
+    keys: &crate::checkout::key_set::SigningKeySet,
+    license_key: Option<&str>,
+    options: &LicenseVerifyOptions,
+) -> Result<VerifiedLicenseFile, crate::error::CheckoutError> {
+    verify_license_file_with_key_set_options_at(pem, keys, license_key, options, unix_now())
+}
+
+/// As [`verify_license_file_with_key_set_options`], with the current time
+/// supplied by the caller. This is the entry point to build on.
+pub fn verify_license_file_with_key_set_options_at(
+    pem: &str,
+    keys: &crate::checkout::key_set::SigningKeySet,
+    license_key: Option<&str>,
+    options: &LicenseVerifyOptions,
+    now_unix: i64,
+) -> Result<VerifiedLicenseFile, crate::error::CheckoutError> {
     let cert = parse_envelope(pem)?;
     let encoding = validate_alg(&cert.alg)?;
     let sig_bytes = decode_signature(&cert)?;
@@ -310,13 +413,27 @@ pub fn verify_license_file_with_key_set_at(
     // a byte of `enc` is decoded — the same order as the single-key path.
     match keys.find_verifying_key(cert.enc.as_bytes(), &sig_bytes)? {
         Some(_verified_key) => {
-            let plaintext = decode_plaintext(&cert, encoding, license_key)?;
-            finish(&plaintext, now_unix)
+            let plaintext = open_verified(&cert, encoding, license_key, options)?;
+            finish(&plaintext, encoding, license_key, now_unix, options)
         }
         // No held key signed this. `enc` is opened now, and only now, and
         // only so the `kid` it names can label the failure.
         None => Err(keys.label_failure(decode_plaintext(&cert, encoding, license_key))),
     }
+}
+
+/// Applies the encryption requirement, then decodes/decrypts `enc`. Runs only
+/// after the signature has verified.
+fn open_verified(
+    cert: &CertPayload,
+    encoding: EncEncoding,
+    license_key: Option<&str>,
+    options: &LicenseVerifyOptions,
+) -> Result<Vec<u8>, crate::error::CheckoutError> {
+    if options.require_encrypted && encoding == EncEncoding::Plain {
+        return Err(crate::error::CheckoutError::EncryptionRequired);
+    }
+    decode_plaintext(cert, encoding, license_key)
 }
 
 /// Strips the PEM markers and parses the inner `{ enc, sig, alg }` JSON.
@@ -450,28 +567,101 @@ pub(crate) fn probe_kid(plaintext: &[u8]) -> Result<String, crate::error::Checko
     Ok(probe.meta.kid)
 }
 
-/// Parses the verified payload and enforces its signed `exp` claim.
+/// Parses the verified payload and applies the checks the options and the
+/// always-on rules call for. See [`verify_license_file_with_options_at`] for
+/// the order.
 fn finish(
     plaintext: &[u8],
+    encoding: EncEncoding,
+    license_key: Option<&str>,
     now_unix: i64,
+    options: &LicenseVerifyOptions,
 ) -> Result<VerifiedLicenseFile, crate::error::CheckoutError> {
-    let payload: DataPayload = serde_json::from_slice(plaintext)?;
+    use crate::checkout::options::{check_claims, check_policy, require_signed, secrets_equal};
+    use crate::error::CheckoutError;
+
+    let raw: serde_json::Value = serde_json::from_slice(plaintext)?;
+    let payload: DataPayload = serde_json::from_value(raw.clone())?;
+    let attrs = &payload.data.attributes;
+    // The server always signs these; their absence is a malformed payload,
+    // not an older file.
+    let policy_id = require_signed(attrs.policy_id, "policy_id")?;
+    let product_id = require_signed(attrs.product_id, "product_id")?;
+
+    // A plain file is not bound to the licence key by decryption, so the key
+    // is compared. An encrypted one already is: it opened under this key.
+    if encoding == EncEncoding::Plain {
+        if let (Some(supplied), Some(signed)) = (license_key, attrs.key.as_deref()) {
+            if !secrets_equal(supplied, signed) {
+                return Err(CheckoutError::LicenseKeyMismatch);
+            }
+        }
+    }
+
+    // Product and policy come before any time or state check, so a file of
+    // another product never reaches a handler that reads the licence it
+    // carries (an expired file of another product is `ProductMismatch`, not
+    // `LicenseExpired`). Errors up to here expose neither licence nor claims.
+    if options
+        .expected_product_id
+        .is_some_and(|expected| expected != product_id)
+    {
+        return Err(CheckoutError::ProductMismatch);
+    }
+    check_policy(policy_id, options.expected_policy_ids.as_deref())?;
 
     // The signature proves the file is authentic. It does not prove it is
     // still valid — that is this check, and skipping it is what made v1 files
     // permanent.
-    if let Some(exp) = payload.meta.exp {
-        // `saturating_sub`, not `-`: `now_unix` comes from the caller, and an
-        // absurd one must not panic in a debug build or wrap in a release one.
-        if now_unix.saturating_sub(CLOCK_SKEW_TOLERANCE_SECS) > exp {
-            return Err(crate::error::CheckoutError::Expired { exp });
-        }
-    }
+    check_claims(&payload.meta, now_unix, options.require_expiry)?;
 
-    Ok(VerifiedLicenseFile {
+    let verified = VerifiedLicenseFile {
         license: payload.data,
         claims: payload.meta,
-    })
+        raw,
+    };
+    if options.enforce_license_state {
+        let attrs = &verified.license.attributes;
+        if attrs.suspended {
+            return Err(CheckoutError::LicenseSuspended(Box::new(verified)));
+        }
+        let lapsed = attrs.expiry.is_some_and(|expiry| {
+            expiry.as_second().saturating_add(CLOCK_SKEW_TOLERANCE_SECS) < now_unix
+        });
+        if lapsed {
+            return Err(CheckoutError::LicenseExpired(Box::new(verified)));
+        }
+    }
+    check_entitlements(&verified, options)?;
+    Ok(verified)
+}
+
+fn check_entitlements(
+    verified: &VerifiedLicenseFile,
+    options: &LicenseVerifyOptions,
+) -> Result<(), crate::error::CheckoutError> {
+    let Some(required) = options.required_entitlements.as_deref() else {
+        return Ok(());
+    };
+    if required.is_empty() {
+        return Ok(());
+    }
+    let held = verified
+        .license
+        .attributes
+        .entitlements
+        .as_deref()
+        .ok_or(crate::error::CheckoutError::EntitlementsUnavailable)?;
+    let missing: Vec<String> = required
+        .iter()
+        .filter(|code| !held.contains(code))
+        .cloned()
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(crate::error::CheckoutError::EntitlementsMissing { missing })
+    }
 }
 
 #[cfg(test)]
@@ -482,6 +672,8 @@ mod tests {
     use rand::RngCore;
 
     const B64_TEST: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
+    const POLICY_ID: &str = "01936f3e-0000-7000-8000-00000000c001";
+    const PRODUCT_ID: &str = "01936f3e-0000-7000-8000-00000000d001";
 
     fn gen_keypair() -> ([u8; 32], SigningKey) {
         let mut secret = [0u8; 32];
@@ -559,6 +751,7 @@ mod tests {
                 "type": "licenses",
                 "id": "01926b3e-0000-7000-8000-000000000000",
                 "attributes": {
+                    "policy_id": POLICY_ID, "product_id": PRODUCT_ID,
                     "name": "Acme Corp", "key": "lic-abc123", "status": "ACTIVE",
                     "expiry": null, "suspended": false, "protected": false,
                     "scheme": null, "encrypted": false, "strict": false, "floating": false,
@@ -600,7 +793,7 @@ mod tests {
     #[test]
     fn a_file_within_its_ttl_verifies() {
         let (pubkey, signing_key) = gen_keypair();
-        let exp = 1_767_225_600;
+        let exp = 1_767_225_600 + 7200;
         let pem = build_pem(&payload_json_expiring_at(exp), &signing_key, None);
 
         let verified = verify_license_file_at(&pem, &pubkey, None, exp - 3600).unwrap();
@@ -937,7 +1130,7 @@ mod tests {
 
         let license_key = "lic-abc123";
         let enc_key = crate::crypto::hkdf::derive_license_file_key(license_key);
-        let exp = 1_767_225_600;
+        let exp = 1_767_225_600 + 7200;
         let mut payload: serde_json::Value =
             serde_json::from_str(&payload_json_with_kid(&kid)).unwrap();
         payload["meta"]["exp"] = serde_json::json!(exp);
