@@ -108,10 +108,10 @@ pub struct ArtifactAttributes {
     pub metadata: serde_json::Value,
     /// Creation timestamp — wire name `created`, **not** `createdAt`.
     #[serde(rename = "created")]
-    pub created: chrono::DateTime<chrono::Utc>,
+    pub created: jiff::Timestamp,
     /// Last-updated timestamp — wire name `updated`, **not** `updatedAt`.
     #[serde(rename = "updated")]
-    pub updated: chrono::DateTime<chrono::Utc>,
+    pub updated: jiff::Timestamp,
 }
 
 #[cfg(test)]
@@ -145,14 +145,8 @@ mod tests {
         // expects `createdAt`/`updatedAt` gets two nulls — or, with
         // non-Option fields like these, a hard decode error.
         let r: ArtifactResource = serde_json::from_value(full_attributes_json()).unwrap();
-        assert_eq!(
-            r.attributes.created.to_rfc3339(),
-            "2026-01-01T00:00:00+00:00"
-        );
-        assert_eq!(
-            r.attributes.updated.to_rfc3339(),
-            "2026-01-02T00:00:00+00:00"
-        );
+        assert_eq!(r.attributes.created.to_string(), "2026-01-01T00:00:00Z");
+        assert_eq!(r.attributes.updated.to_string(), "2026-01-02T00:00:00Z");
     }
 
     #[test]

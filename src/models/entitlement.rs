@@ -67,9 +67,9 @@ pub struct EntitlementAttributes {
     /// Arbitrary caller-set metadata.
     pub metadata: serde_json::Value,
     /// Creation timestamp.
-    pub created: chrono::DateTime<chrono::Utc>,
+    pub created: jiff::Timestamp,
     /// Last-updated timestamp.
-    pub updated: chrono::DateTime<chrono::Utc>,
+    pub updated: jiff::Timestamp,
 }
 
 /// Whether an [`EntitlementResource`] is a boolean grant or a named,
@@ -169,9 +169,9 @@ pub struct LicenseEntitlementAttributes {
     /// Arbitrary caller-set metadata.
     pub metadata: serde_json::Value,
     /// Creation timestamp.
-    pub created: chrono::DateTime<chrono::Utc>,
+    pub created: jiff::Timestamp,
     /// Last-updated timestamp.
-    pub updated: chrono::DateTime<chrono::Utc>,
+    pub updated: jiff::Timestamp,
     /// `true` when the licence holds this through its **policy** rather
     /// than through a direct attachment.
     ///

@@ -31,7 +31,7 @@ pub struct LicenseAttributes {
     /// license's own state, e.g. `"ACTIVE"`/`"EXPIRED"`/`"SUSPENDED"`).
     pub status: String,
     /// Absolute expiry timestamp, if the license expires.
-    pub expiry: Option<chrono::DateTime<chrono::Utc>>,
+    pub expiry: Option<jiff::Timestamp>,
     /// Manually suspended by an account admin.
     pub suspended: bool,
     /// Whether checkout/download of this license's key is protected.
@@ -52,19 +52,19 @@ pub struct LicenseAttributes {
     pub max_users: Option<i32>,
     /// Timestamp of the last successful validation, unless suppressed via
     /// `skip_touch`.
-    pub last_validated_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_validated_at: Option<jiff::Timestamp>,
     /// Timestamp of the last successful check-in.
-    pub last_check_in_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_check_in_at: Option<jiff::Timestamp>,
     /// Timestamp of the last license-file checkout.
-    pub last_check_out_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_check_out_at: Option<jiff::Timestamp>,
     /// Current count of activated machines.
     pub machines_count: i32,
     /// Arbitrary caller-set metadata.
     pub metadata: serde_json::Value,
     /// Creation timestamp.
-    pub created: chrono::DateTime<chrono::Utc>,
+    pub created: jiff::Timestamp,
     /// Last-updated timestamp.
-    pub updated: chrono::DateTime<chrono::Utc>,
+    pub updated: jiff::Timestamp,
 }
 
 #[cfg(test)]

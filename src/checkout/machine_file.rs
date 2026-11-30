@@ -116,9 +116,9 @@ pub struct MachineFile {
     pub ttl: Option<i64>,
     /// Absolute expiry timestamp, if `ttl` was set. Same "metadata only"
     /// caveat as `ttl`.
-    pub expiry: Option<chrono::DateTime<chrono::Utc>>,
+    pub expiry: Option<jiff::Timestamp>,
     /// When this checkout call was issued.
-    pub issued: chrono::DateTime<chrono::Utc>,
+    pub issued: jiff::Timestamp,
 }
 
 /// Maximum `ttl` seconds the server accepts (365 days) — see

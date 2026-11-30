@@ -82,8 +82,8 @@ async fn lists_a_releases_artifacts() {
     assert_eq!(artifacts[0].attributes.platform.as_deref(), Some("linux"));
     // `created`/`updated`, not `createdAt`/`updatedAt`.
     assert_eq!(
-        artifacts[0].attributes.created.to_rfc3339(),
-        "2026-01-01T00:00:00+00:00"
+        artifacts[0].attributes.created.to_string(),
+        "2026-01-01T00:00:00Z"
     );
     // Absent on a listing.
     assert!(artifacts[0].attributes.redirect_url.is_none());

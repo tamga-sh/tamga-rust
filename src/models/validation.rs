@@ -130,7 +130,7 @@ pub struct ValidationResult {
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct ValidationMeta {
     /// Server timestamp the validation ran at.
-    pub ts: chrono::DateTime<chrono::Utc>,
+    pub ts: jiff::Timestamp,
     /// Whether the license passed all checks.
     pub valid: bool,
     /// Human-readable explanation — may change wording; match on `code`

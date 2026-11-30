@@ -65,12 +65,12 @@ pub struct SigningKeyAttributes {
     /// reason as `algorithm`.
     pub status: String,
     /// When the key was created (wire name `created`).
-    pub created: chrono::DateTime<chrono::Utc>,
+    pub created: jiff::Timestamp,
     /// When the key was retired. **Absent, not `null`**, while the key is
     /// still active — the server skips the field entirely
     /// (`skip_serializing_if = "Option::is_none"`).
     #[serde(default)]
-    pub retired: Option<chrono::DateTime<chrono::Utc>>,
+    pub retired: Option<jiff::Timestamp>,
 }
 
 #[cfg(test)]
