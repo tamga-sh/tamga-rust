@@ -472,8 +472,11 @@ impl Client {
     /// server sends seconds, and misreading a date as a duration would be far
     /// worse than falling back to backoff.
     fn parse_retry_after(response: &reqwest::Response) -> Option<u64> {
-        response
-            .headers()
+        Self::parse_retry_after_header(response.headers())
+    }
+
+    fn parse_retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+        headers
             .get(reqwest::header::RETRY_AFTER)?
             .to_str()
             .ok()?
@@ -601,52 +604,61 @@ impl Client {
     /// swallow the failure.
     async fn api_error(response: reqwest::Response) -> crate::TamgaError {
         let status = response.status();
+        let headers = response.headers().clone();
+        let body = response.bytes().await.unwrap_or_default();
+        Self::api_error_from_parts(status, &headers, &body)
+    }
 
+    /// [`Self::api_error`] over an already-read response.
+    fn api_error_from_parts(
+        status: reqwest::StatusCode,
+        headers: &reqwest::header::HeaderMap,
+        body: &[u8],
+    ) -> crate::TamgaError {
         // Surfaced as its own variant rather than folded into the generic API
         // error: a caller that cannot tell "you are going too fast, wait N
         // seconds" from "your credential is wrong" will retry the second one
         // forever and give up on the first.
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            let retry_after = Self::parse_retry_after(&response);
+            let retry_after = Self::parse_retry_after_header(headers);
             // Read the headers off the throttled response itself: the
             // middleware sets `x-ratelimit-*` on the `429` as well as on the
             // requests it lets through, and `x-ratelimit-reset` is the only
             // one of the two wait signals that survives a proxy stripping
             // `Retry-After`.
-            let response_info = Box::new(crate::transport::ResponseInfo::from_headers(
-                response.headers(),
-            ));
+            let response_info = Box::new(crate::transport::ResponseInfo::from_headers(headers));
             return crate::TamgaError::RateLimited {
                 retry_after,
                 response_info,
             };
         }
 
-        let json_api_error = match response.json::<crate::error::JsonApiErrorDocument>().await {
-            Ok(doc) => {
-                doc.errors
-                    .into_iter()
-                    .next()
-                    .unwrap_or_else(|| crate::error::JsonApiError {
-                        id: String::new(),
-                        status: status.as_u16().to_string(),
-                        code: "UNKNOWN".to_string(),
-                        title: "Unknown Error".to_string(),
-                        detail: "server returned an empty errors array".to_string(),
-                        source: None,
-                        meta: None,
-                    })
-            }
-            Err(_) => crate::error::JsonApiError {
-                id: String::new(),
-                status: status.as_u16().to_string(),
-                code: "UNKNOWN".to_string(),
-                title: "Unknown Error".to_string(),
-                detail: format!("server returned {status} with a non-JSON:API body"),
-                source: None,
-                meta: None,
-            },
-        };
+        let json_api_error =
+            match serde_json::from_slice::<crate::error::JsonApiErrorDocument>(body) {
+                Ok(doc) => {
+                    doc.errors
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| crate::error::JsonApiError {
+                            id: String::new(),
+                            status: status.as_u16().to_string(),
+                            code: "UNKNOWN".to_string(),
+                            title: "Unknown Error".to_string(),
+                            detail: "server returned an empty errors array".to_string(),
+                            source: None,
+                            meta: None,
+                        })
+                }
+                Err(_) => crate::error::JsonApiError {
+                    id: String::new(),
+                    status: status.as_u16().to_string(),
+                    code: "UNKNOWN".to_string(),
+                    title: "Unknown Error".to_string(),
+                    detail: format!("server returned {status} with a non-JSON:API body"),
+                    source: None,
+                    meta: None,
+                },
+            };
         crate::TamgaError::from_json_api_error(json_api_error)
     }
 
@@ -743,6 +755,11 @@ impl Client {
     /// resource) — cheaper than [`Self::validate_by_id`] when the caller
     /// only needs the outcome, not the license's current attributes. `otp`
     /// sends `Tamga-OTP` if the bearer's account has 2FA enabled.
+    ///
+    /// **Not product-bound.** The route takes no scope and its flat reply
+    /// carries no licence, so neither the server nor the client-side check can
+    /// tie the verdict to a product: [`ClientConfig::product_id`] does not
+    /// constrain it. Use [`Self::validate_by_id`] for a product-safe check.
     ///
     /// This route **does** write `last_validated_at`, and there is no
     /// `skip_touch` on it — but the server skips that write entirely
@@ -1023,7 +1040,12 @@ impl Client {
     ///
     /// A *transport* failure during the validate step is returned as is and
     /// the machine is left in place, because the verdict is unknown; retry
-    /// the validation or delete the machine.
+    /// the validation, or delete the machine
+    /// ([`Self::find_machine_by_fingerprint`] finds it). A reply whose
+    /// response signature does not verify is untrusted, not unknown: the
+    /// machine is deleted and the signature error returned (or, if the delete
+    /// fails, an [`ActivationRefused`](crate::TamgaError::ActivationRefused)
+    /// carrying both).
     ///
     /// `auto_delete_on_overage` is kept for source compatibility and no longer
     /// has any effect: rollback is unconditional.
@@ -1042,13 +1064,52 @@ impl Client {
             Ok(machine) => machine,
             Err(err) => return Err(self.refuse_create_time_limit(err)),
         };
-        let result = self.validate_by_id(license_id, scope, false, None).await?;
+        let result = match self.validate_by_id(license_id, scope, false, None).await {
+            Ok(result) => result,
+            Err(err) => return Err(self.settle_failed_validate(machine.id, true, err).await),
+        };
         if signed::verdict_is_valid(&result.meta) {
             return Ok(result);
         }
         Err(self
             .refuse_activation(Some(machine.id), true, result.meta.code, result.meta.detail)
             .await)
+    }
+
+    /// What to do with a machine whose validate call failed outright.
+    ///
+    /// A transport or server failure leaves the verdict unknown, so the machine
+    /// stays and the error is returned as is (look it up with
+    /// [`Self::find_machine_by_fingerprint`]). A reply whose signature does
+    /// not verify is different: it is untrusted rather than unknown, and
+    /// leaving the seat behind would let anyone who can strip a header use up
+    /// seats. That machine is rolled back (when this call created it); if the
+    /// delete fails too, both failures are returned together.
+    async fn settle_failed_validate(
+        &self,
+        machine_id: uuid::Uuid,
+        created: bool,
+        err: crate::TamgaError,
+    ) -> crate::TamgaError {
+        let crate::TamgaError::ResponseSignature(sig) = &err else {
+            return err;
+        };
+        if !created {
+            return err;
+        }
+        match self.delete_machine(machine_id).await {
+            Ok(()) => err,
+            Err(rollback) => {
+                crate::TamgaError::ActivationRefused(Box::new(crate::error::ActivationError {
+                    code: crate::models::validation::ValidationCode::Unknown(
+                        sig.code().to_string(),
+                    ),
+                    detail: sig.to_string(),
+                    machine_id: Some(machine_id),
+                    rollback_error: Some(Box::new(rollback)),
+                }))
+            }
+        }
     }
 
     /// Maps a create-time limit `422` onto the activation refusal; any other
@@ -1983,7 +2044,10 @@ impl Client {
             Err(err) => return Err(self.refuse_create_time_limit(err)),
         };
 
-        let validation = self.validate_by_id(license_id, scope, false, None).await?;
+        let validation = match self.validate_by_id(license_id, scope, false, None).await {
+            Ok(validation) => validation,
+            Err(err) => return Err(self.settle_failed_validate(machine.id, !reused, err).await),
+        };
         if !signed::verdict_is_valid(&validation.meta) {
             // Only a row this call created is ours to roll back.
             return Err(self

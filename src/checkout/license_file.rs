@@ -88,7 +88,10 @@ pub struct LicenseFileResource {
 
 /// `{ certificate, algorithm, includes, ttl, expiry, issued }` — the
 /// checkout response attributes.
-#[derive(Debug, Clone, serde::Deserialize)]
+///
+/// `Debug` omits `certificate`: a plain (`base64+...`) file carries the
+/// licence key, only base64-encoded.
+#[derive(Clone, serde::Deserialize)]
 pub struct LicenseFile {
     /// The PEM-wrapped `.lic` certificate string — pass to
     /// [`verify_license_file`].
@@ -110,6 +113,19 @@ pub struct LicenseFile {
     pub expiry: Option<jiff::Timestamp>,
     /// When this checkout call was issued.
     pub issued: jiff::Timestamp,
+}
+
+impl std::fmt::Debug for LicenseFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LicenseFile")
+            .field("certificate", &"<omitted>")
+            .field("algorithm", &self.algorithm)
+            .field("includes", &self.includes)
+            .field("ttl", &self.ttl)
+            .field("expiry", &self.expiry)
+            .field("issued", &self.issued)
+            .finish()
+    }
 }
 
 /// The inner `{ enc, sig, alg }` JSON payload wrapped by the PEM envelope.

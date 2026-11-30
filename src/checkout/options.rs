@@ -33,8 +33,10 @@ pub struct LicenseVerifyOptions {
     pub expected_policy_ids: Option<Vec<uuid::Uuid>>,
     /// Refuse a plain (`base64+...`) file ([`CheckoutError::EncryptionRequired`]).
     /// Default `false`; set it to `true`. A plain file is readable by anyone
-    /// holding it, and the key compare is the only thing binding it to the
-    /// licence key you hold.
+    /// holding it, and the key compare (which runs only when you pass a
+    /// licence key and the file carries one) is the only thing binding it to
+    /// the licence key you hold, so without this option a plain file is not
+    /// tied to any holder.
     pub require_encrypted: bool,
     /// Refuse a file with no signed `exp` ([`CheckoutError::ExpiryRequired`]).
     /// Default `false`; set it to `true` unless the application deliberately

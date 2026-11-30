@@ -692,3 +692,54 @@ async fn a_matching_product_is_left_alone() {
     assert!(result.meta.valid);
     assert_eq!(result.meta.code, ValidationCode::Valid);
 }
+
+// ── non-2xx replies ──────────────────────────────────────────────────────────
+
+fn error_body() -> serde_json::Value {
+    serde_json::json!({ "errors": [{
+        "id": "e1", "status": "422", "code": "LICENSE_EXPIRED", "title": "t", "detail": "d"
+    }]})
+}
+
+#[tokio::test]
+async fn an_unsigned_error_reply_is_a_normal_error_even_when_signing_is_required() {
+    // The server guarantees a signature on 2xx only; `require` does not apply.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(VALIDATE_KEY))
+        .respond_with(ResponseTemplate::new(422).set_body_json(error_body()))
+        .mount(&server)
+        .await;
+    let err = client(&server, Some(signing(true)), None)
+        .validate_by_key("lic-abc123", None)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, TamgaError::LicenseExpired(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn an_error_reply_that_carries_a_bad_signature_is_refused_as_forged() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(VALIDATE_KEY))
+        .respond_with(
+            ResponseTemplate::new(422)
+                .insert_header("Content-Digest", "sha-256=:AAAA:")
+                .insert_header("Signature-Input", "sig1=(garbage)")
+                .insert_header("Signature", "sig1=:AAAA:")
+                .set_body_json(error_body()),
+        )
+        .mount(&server)
+        .await;
+    let err = client(&server, Some(signing(false)), None)
+        .validate_by_key("lic-abc123", None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            TamgaError::ResponseSignature(ResponseSignatureError::Invalid { .. })
+        ),
+        "{err:?}"
+    );
+}

@@ -12,6 +12,11 @@
 //! time and the licence's product, policy and state, so a verifier can bound
 //! its age and bind it to a product.
 //!
+//! A verified proof says the licence was not suspended when it was issued. It
+//! does not judge `license.expiry` or `license.status`: both are on
+//! [`VerifiedProofV2::license`] for the caller to check against a trusted clock
+//! if the application cares.
+//!
 //! The age bound comes from the proof's own `iat` and the `now` you pass, so
 //! supply a clock you trust. Put a fresh verifier nonce in `dataset` and
 //! require it back through [`ExpectedProofV2::dataset`]; otherwise a proof is

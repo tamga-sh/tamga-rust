@@ -245,3 +245,58 @@ async fn a_non_limit_create_failure_propagates_unchanged() {
     let err = activate(&client(&server, None)).await.unwrap_err();
     assert!(matches!(err, TamgaError::FingerprintTaken(_)));
 }
+
+// ── an untrusted validate reply ──────────────────────────────────────────────
+
+fn signing_client(server: &MockServer) -> Client {
+    let keys = tamga::checkout::key_set::SigningKeySet::from_public_keys([
+        "AQAg/HkMCKUVnpDfZAVDWheJo2UmA6fiBHTUDgCFC0g=",
+    ])
+    .unwrap();
+    Client::new(
+        ClientConfig::builder("acc-123", server.uri())
+            .auth(AuthTransport::License("lic-abc123".to_string()))
+            .response_signing(tamga::response_signature::ResponseSigning::new(keys, true))
+            .max_retries(0)
+            .build(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn an_unsigned_reply_under_required_signing_rolls_the_machine_back() {
+    let server = MockServer::start().await;
+    mount_create(&server).await;
+    mount_validate(
+        &server,
+        ResponseTemplate::new(200).set_body_json(validation(PRODUCT, true, "VALID")),
+    )
+    .await;
+    mount_delete(&server, ResponseTemplate::new(204)).await;
+    let err = activate(&signing_client(&server)).await.unwrap_err();
+    assert!(matches!(err, TamgaError::ResponseSignature(_)), "{err:?}");
+    assert_eq!(
+        deletes(&server).await,
+        1,
+        "the seat must not be left behind"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_rollback_after_an_untrusted_reply_is_reported_with_the_machine_id() {
+    let server = MockServer::start().await;
+    mount_create(&server).await;
+    mount_validate(
+        &server,
+        ResponseTemplate::new(200).set_body_json(validation(PRODUCT, true, "VALID")),
+    )
+    .await;
+    mount_delete(&server, ResponseTemplate::new(500)).await;
+    let refused = refusal(activate(&signing_client(&server)).await.unwrap_err());
+    assert_eq!(
+        refused.code,
+        ValidationCode::Unknown("RESPONSE_SIGNATURE_MISSING".to_string())
+    );
+    assert_eq!(refused.machine_id, Some(MACHINE.parse().unwrap()));
+    assert!(refused.rollback_error.is_some());
+}

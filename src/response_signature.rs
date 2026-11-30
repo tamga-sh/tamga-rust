@@ -126,18 +126,20 @@ impl ResponseSigning {
     }
 
     /// A fresh nonce: 24 CSPRNG bytes, base64url without padding.
-    pub(crate) fn next_nonce(&self) -> String {
+    pub(crate) fn next_nonce(&self) -> Result<String, ResponseSignatureError> {
         match &self.nonce_source {
-            Some(source) => source(),
+            Some(source) => Ok(source()),
             None => generate_nonce(),
         }
     }
 }
 
-fn generate_nonce() -> String {
+fn generate_nonce() -> Result<String, ResponseSignatureError> {
     let mut bytes = [0u8; NONCE_BYTES];
-    aws_lc_rs::rand::fill(&mut bytes).expect("the operating system CSPRNG is unavailable");
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    aws_lc_rs::rand::fill(&mut bytes).map_err(|_| ResponseSignatureError::Invalid {
+        reason: "the operating system random number generator failed",
+    })?;
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
 }
 
 /// The `Tamga-Accept-Signature` header value for `nonce`.
@@ -317,8 +319,8 @@ mod tests {
     #[test]
     fn nonces_are_32_unpadded_base64url_characters_and_fresh() {
         let signing = ResponseSigning::new(SigningKeySet::default(), true);
-        let a = signing.next_nonce();
-        let b = signing.next_nonce();
+        let a = signing.next_nonce().unwrap();
+        let b = signing.next_nonce().unwrap();
         assert_eq!(a.len(), 32);
         assert!(a
             .bytes()

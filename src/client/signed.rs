@@ -49,34 +49,44 @@ impl Client {
         if let Some(body) = body {
             builder = builder.json(&body);
         }
-        let signing = self
-            .config
-            .response_signing
-            .as_ref()
-            .map(|signing| (signing, signing.next_nonce()));
+        let signing = match self.config.response_signing.as_ref() {
+            Some(signing) => Some((signing, signing.next_nonce()?)),
+            None => None,
+        };
         if let Some((_, nonce)) = &signing {
             builder = builder.header(ACCEPT_SIGNATURE_HEADER, accept_signature_value(nonce));
         }
 
         let response = self.send_with_retry(builder, &method, path).await?;
-        if !response.status().is_success() {
-            return Err(Self::api_error(response).await);
-        }
-        let status = response.status().as_u16();
+        let status = response.status();
         let headers = response.headers().clone();
         let body = response.bytes().await?.to_vec();
 
         if let Some((signing, nonce)) = signing {
             let requested_path = self.requested_path(path)?;
-            verify_reply(
-                signing,
-                &nonce,
-                method.as_str(),
-                &requested_path,
-                status,
-                &headers,
-                &body,
-            )?;
+            let verify = |require: bool| {
+                verify_reply(
+                    signing,
+                    require,
+                    &nonce,
+                    method.as_str(),
+                    &requested_path,
+                    status.as_u16(),
+                    &headers,
+                    &body,
+                )
+            };
+            if status.is_success() {
+                verify(signing.require)?;
+            } else {
+                // The server only guarantees a signature on 2xx, so `require`
+                // does not apply here; but an error reply that does carry
+                // signature headers has to verify, or it is a forgery.
+                verify(false)?;
+            }
+        }
+        if !status.is_success() {
+            return Err(Self::api_error_from_parts(status, &headers, &body));
         }
         Ok(body)
     }
@@ -124,8 +134,10 @@ impl Client {
 }
 
 /// Applies the `require` policy, then verifies whatever the reply carries.
+#[allow(clippy::too_many_arguments)]
 fn verify_reply(
     signing: &crate::response_signature::ResponseSigning,
+    require: bool,
     nonce: &str,
     method: &str,
     requested_path: &str,
@@ -138,7 +150,7 @@ fn verify_reply(
     let any_present =
         present("content-digest") || present("signature-input") || present("signature");
     if !any_present {
-        return if signing.require {
+        return if require {
             Err(ResponseSignatureError::Missing)
         } else {
             Ok(())
