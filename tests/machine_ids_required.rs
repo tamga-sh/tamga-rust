@@ -2,10 +2,9 @@
 //! every entry point (contract B1, second revision of 2026-12-01).
 //!
 //! Files here are fully formed ones made with this crate's own test signer,
-//! mirroring the attribute set the server serialises. The server-minted
-//! fixtures predate the ids and are exercised only at the crypto stage
-//! (`src/checkout/legacy_fixtures_tests.rs`).
-//! TODO(server fixtures): add the server-regenerated set here when it is supplied.
+//! mirroring the attribute set the server serialises, with one id removed or
+//! broken at a time. The server-minted fixtures (which carry the ids) are in
+//! `tests/machine_file_v2_fixtures.rs`.
 
 mod common;
 

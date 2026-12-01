@@ -660,11 +660,8 @@ verified before.
   that failure from a host-header misconfiguration.
 - `tests/fixtures/machine-file-v2/` holds server-produced `.mach` files; there
   is no server-produced `.lic` fixture yet, so licence-file coverage uses files
-  built in-process. The `.mach` fixtures predate the `license_id`/`policy_id`
-  fields (the server started signing them on 2026-09-06), so they are used only
-  for the signature and decryption stages, through a crate-private test seam;
-  every public verifier refuses them. TODO: swap in server-regenerated
-  fixtures when the API team supplies them.
+  built in-process. The `.mach` fixtures are the server's own files, including
+  the `license_id`/`policy_id` it has signed since 2026-09-06.
 
 ## Documentation
 
