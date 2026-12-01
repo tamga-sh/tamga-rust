@@ -16,7 +16,7 @@ happened to the machine-file path.
   `tamga-api`'s `encode_machine_file`: four signing schemes
   (Ed25519, ECDSA P-256, RSA PKCS#1, RSA-PSS) × plain / encrypted / expired,
   plus a `manifest.json` the tests iterate. Exercised by
-  `src/checkout/legacy_fixtures_tests.rs`.
+  `tests/machine_file_v2_fixtures.rs`.
 
 ## Still to capture
 

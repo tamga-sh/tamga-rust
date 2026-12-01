@@ -3,7 +3,7 @@
 //! These exist to exercise the verifier's *new checks* (identifiers, options,
 //! cross-checks), which a captured server fixture cannot reach. Interop with
 //! the bytes the server really emits stays pinned by
-//! `legacy_fixtures_tests.rs` (crypto stages only); nothing here replaces it.
+//! `machine_file_v2_fixtures.rs`; nothing here replaces it.
 #![allow(dead_code)]
 
 use base64::Engine as _;
