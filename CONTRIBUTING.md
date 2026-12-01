@@ -26,12 +26,23 @@ cargo doc --no-deps --open                           # build + view docs locally
 
 ## MSRV Policy
 
-Minimum Supported Rust Version is **1.75**, pinned in three places that must
+Minimum Supported Rust Version is **1.85**, pinned in three places that must
 stay in sync:
 
-- `Cargo.toml` → `rust-version = "1.75"`
-- `clippy.toml` → `msrv = "1.75"`
-- `.github/workflows/ci.yml` → dedicated MSRV job pinned to `1.75.0`
+- `Cargo.toml` → `rust-version = "1.85"`
+- `clippy.toml` → `msrv = "1.85"`
+- `.github/workflows/ci.yml` → dedicated MSRV job using `1.85.0`
+
+1.85 was measured, not assumed: `cargo +1.85.0 check --lib --all-features`
+succeeds on a lockfile resolved with the MSRV-aware resolver, and 1.84.0 fails
+(`block-buffer 0.12` needs the `edition2024` Cargo feature, pulled in by
+`aes-gcm 0.11`). The committed `Cargo.lock` tracks the latest dependencies and
+needs a newer compiler than that, so the MSRV job deliberately regenerates the
+lockfile with `CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback` and checks
+with an explicit `cargo +1.85.0`. An explicit `+toolchain` is required:
+`rust-toolchain.toml` (`channel = "stable"`) takes precedence over the default
+toolchain the setup action installs, which is how the old job (pinned `1.75.0`)
+kept passing while actually running on stable.
 
 Bumping the MSRV requires updating all three in the same PR, plus a note in
 `CHANGELOG.md` (MSRV bumps are a breaking change per SemVer convention for

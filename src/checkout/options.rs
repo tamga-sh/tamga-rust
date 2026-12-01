@@ -78,7 +78,8 @@ impl Default for LicenseVerifyOptions {
 #[derive(Debug, Clone, Default)]
 pub struct MachineVerifyOptions {
     /// The licence the machine must belong to
-    /// ([`CheckoutError::LicenseMismatch`]).
+    /// ([`CheckoutError::LicenseMismatch`]). The ids themselves are required
+    /// of every verified `.mach` whether or not this is set.
     pub expected_license_id: Option<uuid::Uuid>,
     /// Policies the machine may belong to ([`CheckoutError::PolicyMismatch`]).
     pub expected_policy_ids: Option<Vec<uuid::Uuid>>,

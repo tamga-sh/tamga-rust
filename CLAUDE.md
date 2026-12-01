@@ -33,9 +33,9 @@ automation exercised end-to-end.
 
 ```
 tamga-rust/
-├── Cargo.toml                       # edition = "2021", rust-version = "1.75"
+├── Cargo.toml                       # edition = "2021", rust-version = "1.85"
 ├── rust-toolchain.toml              # channel = "stable", components = [rustfmt, clippy]
-├── clippy.toml                      # msrv = "1.75"
+├── clippy.toml                      # msrv = "1.85"
 ├── deny.toml                        # advisories/licenses/bans — rsa crate banned (RUSTSEC-2023-0071)
 ├── rustfmt.toml
 ├── release-plz.toml
@@ -288,8 +288,8 @@ exposed as `Client::check_for_upgrade` — see the first bullet for the trap in 
   `machine.update` *and* `machine.delete` — so a licence key can read, patch and delete any machine
   in the account. That is an extension of the same upstream issue; do not attempt a client-side
   fix, and do not word any doc as if the surface were scoped.
-  A machine resource from a server since 2026-09-06 does carry `license_id`/`policy_id`
-  (`machines/serializer.rs`), and a `.mach` signs them; the older fixtures under
+  A machine resource carries `license_id`/`policy_id` since 2026-09-06
+  (`machines/serializer.rs`), and a `.mach` signs them; the fixtures under
   `tests/fixtures/machine-file-v2/` predate that. `verify_license_and_machine` is how to prove a
   `.mach` belongs to a licence; against an older server, `filter[license]` is still the only way.
 - **A licence key cannot call `GET /policies/{id}`.** `PolicyResourcePolicy::can_read` requires
@@ -363,10 +363,12 @@ exposed as `Client::check_for_upgrade` — see the first bullet for the trap in 
   offline, `ClientConfig::product_id` online. The offline verifiers also enforce, always: plain
   `.lic` key compare, plain `.mach` fingerprint compare, `iat` not in the future, licence
   `suspended`/`expiry` (`enforce_license_state`).
-- **`.mach` ids are required only when asked for.** `license_id`/`policy_id` are `Option` and a
-  `.mach` without them verifies (the captured fixtures predate them) unless
-  `expected_license_id`/`expected_policy_ids` is set, which then fails closed; the pair helper
-  always sets both. Revisit once the fixtures are regenerated from the current server encoder.
+- **`.mach` ids are required on every verified file.** `license_id`/`policy_id` stay `Option` on
+  the model (online replies) but every public verifier refuses a `.mach` without them (payload
+  error). The 12 server-minted fixtures predate the ids (server, 2026-09-06): they run only through
+  the `#[cfg(test)]` seam `verify_legacy_machine_file_at` in `src/checkout/legacy_fixtures_tests.rs`.
+  TODO: swap in server-regenerated fixtures and delete the seam. Fully formed test-signer files
+  (`tests/common`) cover the id handling.
 - **`activate_machine` fails closed.** Any verdict other than `VALID` deletes the machine it just
   created and returns `TamgaError::ActivationRefused` (a failed delete is
   `ActivationRollbackFailed`); `auto_delete_on_overage` is ignored. `HEARTBEAT_NOT_STARTED` is the
@@ -477,7 +479,7 @@ acts as a drift canary if a future dependency bump ever flips `preserve_order` o
   (notably the base64-string-vs-decoded-bytes gotcha above), which a hand-built fixture matching this
   SDK's own assumptions cannot catch. `tests/fixtures/machine-file-v2/` is the first set that
   actually exists: 12 files from the server's `encode_machine_file`, driven by a `manifest.json` that
-  `tests/machine_file_v2_fixtures.rs` **iterates** rather than naming files, so new schemes and
+  `src/checkout/legacy_fixtures_tests.rs` **iterates** rather than naming files, so new schemes and
   variants extend coverage by being dropped in. Never add a fixture this crate generated — a
   self-built machine-file fixture is precisely how three verification defects survived two years of
   green CI in all eight SDKs at once.

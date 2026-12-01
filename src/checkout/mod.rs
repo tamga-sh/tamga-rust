@@ -41,3 +41,6 @@ pub mod license_file;
 pub mod machine_file;
 pub mod options;
 pub mod pair;
+
+#[cfg(test)]
+mod legacy_fixtures_tests;

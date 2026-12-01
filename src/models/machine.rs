@@ -53,11 +53,11 @@ pub struct MachineResource {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MachineAttributes {
     /// The licence this machine is activated against. The server signs it
-    /// into a `.mach`; `None` only when the server predates it (the machine
-    /// foreign keys were exposed on 2026-09-06). To prove a `.mach` belongs to
-    /// a licence you hold, use
-    /// [`crate::checkout::pair::verify_license_and_machine`], which refuses a
-    /// file that does not carry it.
+    /// into every `.mach` it has issued since 2026-09-06, and every verifier
+    /// refuses a file without it, so it is always `Some` on a verified file;
+    /// `None` only on an online reply from a server that predates it. To prove
+    /// a `.mach` belongs to a licence you hold, use
+    /// [`crate::checkout::pair::verify_license_and_machine`].
     #[serde(default)]
     pub license_id: Option<uuid::Uuid>,
     /// The licence's policy. Same availability as `license_id`.

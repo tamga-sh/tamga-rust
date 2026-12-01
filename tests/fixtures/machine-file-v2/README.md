@@ -1,5 +1,14 @@
 # Machine-file (`.mach`) format v2 fixtures
 
+> **Legacy: no `license_id` / `policy_id`.** These files predate the ids (the
+> server started signing them on 2026-09-06), so every public verifier refuses
+> them. They are used only for the crypto stages (alg, signature, decryption,
+> `exp`) through a crate-private `#[cfg(test)]` seam, in
+> `src/checkout/legacy_fixtures_tests.rs`. TODO: replace them with the set the API
+> team regenerates (see `docs/plans/2026-11-30-security-hardening/vectors/machine-files`)
+> and delete the seam. Fully formed files made with this crate's test signer
+> (`tests/common`) cover the id handling.
+
 ## Provenance
 
 **Every file here was produced by the Tamga API's own encoder**, not by this
@@ -30,7 +39,7 @@ missing, it has to come from the server's encoder.
 ## `manifest.json`
 
 A JSON object keyed by fixture name. The tests in
-`tests/machine_file_v2_fixtures.rs` **iterate this manifest** rather than naming
+`src/checkout/legacy_fixtures_tests.rs` **iterate this manifest** rather than naming
 files, so dropping in new fixtures plus their manifest entries extends coverage
 with no test edit.
 
