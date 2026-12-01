@@ -64,6 +64,11 @@ impl Client {
         };
         if let Some((_, nonce)) = &signing {
             builder = builder.header(ACCEPT_SIGNATURE_HEADER, accept_signature_value(nonce));
+            // A signed reply carries no content-coding, so its digest covers the
+            // bytes received. Ask for exactly that, so a build in which another
+            // crate has switched on reqwest's gzip/brotli/deflate does not
+            // advertise them (reqwest would then decode before this check).
+            builder = builder.header(reqwest::header::ACCEPT_ENCODING, "identity");
         }
 
         let response = self.send_with_retry(builder, &method, path).await?;
