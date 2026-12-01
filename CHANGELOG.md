@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.6.0](https://github.com/tamga-sh/tamga-rust/compare/v0.5.0...v0.6.0) - 2026-12-01
+
+### Features
+
+- Require license_id and policy_id on every verified .mach; set the real MSRV to 1.85 ([#65](https://github.com/tamga-sh/tamga-rust/pull/65)) (0bd1b7a)
+
+
+### Miscellaneous
+
+- Make a feat commit bump the minor in release-plz ([#67](https://github.com/tamga-sh/tamga-rust/pull/67)) (9c11007)
+
+
+
 ## [0.5.0](https://github.com/tamga-sh/tamga-rust/compare/v0.4.0...v0.5.0) - 2026-11-30
 
 ### Features
