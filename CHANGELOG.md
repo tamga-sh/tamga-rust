@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.6.2](https://github.com/tamga-sh/tamga-rust/compare/v0.6.1...v0.6.2) - 2026-12-01
+
+### CI/CD
+
+- Give the CI workflow a read-only GITHUB_TOKEN ([#71](https://github.com/tamga-sh/tamga-rust/pull/71)) (5aff700)
+
+
+
 ## [0.6.1](https://github.com/tamga-sh/tamga-rust/compare/v0.6.0...v0.6.1) - 2026-12-01
 
 ### Bug Fixes
