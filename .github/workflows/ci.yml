@@ -11,6 +11,11 @@ on:
   # for this reason; this brings tamga-rust in line.
   pull_request:
 
+# Read-only token for every job; nothing in this workflow writes to the repository
+# (CodeQL: actions/missing-workflow-permissions).
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
