@@ -47,6 +47,15 @@
 //!   [`TamgaError::code`]/[`TamgaError::json_api_error`] accessors. No new
 //!   `TamgaError` variant is added for them — the enum is exhaustive and
 //!   public, so growing it is a breaking change.
+//! - Everything is classified by `code`, never by status number. The same
+//!   `LICENSE_SUSPENDED` / `LICENSE_EXPIRED` arrive as `401` (licence-key
+//!   bearers, at authentication) and as `422` (vendor tokens) and map to the
+//!   same [`TamgaError::LicenseSuspended`] / [`TamgaError::LicenseExpired`].
+//!   `422 BODY_INVALID` (a rejected validate-key body) and
+//!   `422 SIGNING_KEY_MISSING` (a signature was requested of an account that
+//!   cannot sign) stay on [`TamgaError::Api`] with their code intact; classify
+//!   them with [`TamgaError::is_body_invalid`] and
+//!   [`TamgaError::is_signing_key_missing`].
 //! - `429 TOO_MANY_REQUESTS` is live. Credential-accepting endpoints (session
 //!   creation, password reset, licence-key validation, token minting) run on a
 //!   tight per-IP budget — 5 requests/second by default — which a heartbeat
@@ -747,6 +756,30 @@ impl TamgaError {
     /// See [`LicenseAuthCode`].
     pub fn license_auth_failure(&self) -> Option<LicenseAuthCode> {
         self.code().and_then(LicenseAuthCode::parse)
+    }
+
+    /// Whether this is the server's `422 SIGNING_KEY_MISSING`: a signature was
+    /// requested (or a signed file asked for) and the account has no usable
+    /// Ed25519 signing key.
+    ///
+    /// The server answers this instead of an unsigned success, so it is a
+    /// visible server-side fault and never a silent downgrade: it surfaces the
+    /// same way whether or not
+    /// [`crate::response_signature::ResponseSigning::require`] is set. It
+    /// arrives on [`TamgaError::Api`] with the code intact (the enum cannot
+    /// grow without a breaking release); this is its classifier. Fix it by
+    /// provisioning the account's signing key, not by retrying.
+    pub fn is_signing_key_missing(&self) -> bool {
+        self.code() == Some("SIGNING_KEY_MISSING")
+    }
+
+    /// Whether this is the server's `422 BODY_INVALID`: a validate-key request
+    /// body was rejected (unknown member, wrong type, invalid JSON, or a
+    /// missing JSON content type). Classified by the code, not the status: the
+    /// server uses `422`, and an SDK must not assume `400`. The detail is fixed
+    /// text that never quotes the body, which carries the licence key.
+    pub fn is_body_invalid(&self) -> bool {
+        self.code() == Some("BODY_INVALID")
     }
 
     /// The `meta.entitlement_id` on a [`TamgaError::MeterLimitExceeded`], if
