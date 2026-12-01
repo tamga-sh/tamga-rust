@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.6.1](https://github.com/tamga-sh/tamga-rust/compare/v0.6.0...v0.6.1) - 2026-12-01
+
+### Bug Fixes
+
+- Classify BODY_INVALID and SIGNING_KEY_MISSING by code; ask for an unencoded body on signed requests ([#69](https://github.com/tamga-sh/tamga-rust/pull/69)) (0b8b638)
+
+
+### Testing
+
+- Use the server-regenerated .mach fixtures and drop the legacy no-ids seam ([#68](https://github.com/tamga-sh/tamga-rust/pull/68)) (847c59d)
+
+
+
 ## [0.6.0](https://github.com/tamga-sh/tamga-rust/compare/v0.5.0...v0.6.0) - 2026-12-01
 
 ### Features
