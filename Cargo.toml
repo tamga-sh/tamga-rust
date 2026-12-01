@@ -2,7 +2,7 @@
 name = "tamga"
 version = "0.5.0"
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.85"
 license = "MIT OR Apache-2.0"
 description = "Official Rust SDK for Tamga. Integrate license activation, offline verification, and machine management into your Rust applications."
 repository = "https://github.com/tamga-sh/tamga-rust"

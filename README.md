@@ -14,8 +14,11 @@ verification, and machine management into your Rust applications.
 cargo add tamga
 ```
 
-The crate is published under the bare name `tamga`. It targets Rust 1.75 or
-later (`rust-version` in `Cargo.toml`, pinned by a dedicated MSRV job in CI).
+The crate is published under the bare name `tamga`. It targets Rust 1.85 or
+later (`rust-version` in `Cargo.toml`, enforced by a dedicated MSRV job in CI).
+1.85 is the measured floor, not a round number: the RustCrypto 0.11 crates
+(`aes-gcm`, via `block-buffer`) are edition 2024, which Cargo 1.84 cannot even
+download.
 
 TLS backend is selectable: `rustls-tls` is on by default, `native-tls` is
 available instead.
@@ -372,6 +375,13 @@ default options and a single embedded key; `*_at` variants take the current
 time from the caller — pass a server-derived timestamp rather than a local
 clock a user can wind back. These run the always-on checks too.
 
+**Machine files issued before 2026-09-06 are refused.** `license_id` and
+`policy_id` are required on every verified `.mach`, at every entry point
+(stand-alone, with-claims, key-set, `verify_license_and_machine`): the server has
+signed both since 2026-09-06, and an absent, null or non-uuid id is a payload
+error (`CheckoutError::InvalidJson`), never a pass. A cached file from before
+that date has to be checked out again.
+
 Machine files verify the same way through
 `tamga::checkout::machine_file::verify_machine_file`, with three differences:
 the signature scheme comes from the licence's own `scheme` field rather than
@@ -605,11 +615,10 @@ verified before.
   it either, and the licence-key role holds `machine.read`, `machine.update`
   and `machine.delete` — so a licence key can read, patch and delete any
   machine in the account. Reported upstream; the SDK cannot narrow what the
-  server allows. A machine resource carries `license_id` and `policy_id` on
-  servers since 2026-09-06 (older ones omit them), and a verified `.mach`
-  signs them; `verify_license_and_machine` is how to prove a machine file
-  belongs to a licence you hold. `ListMachinesOptions::license_id` remains the
-  way to ask the server.
+  server allows. A machine resource carries `license_id` and `policy_id`, and
+  a `.mach` signs them; `verify_license_and_machine` is how to prove a
+  machine file belongs to a licence you hold.
+  `ListMachinesOptions::license_id` remains the way to ask the server.
 - The server does not reap process rows. The 30-second process heartbeat window
   and its delete-on-expiry sweep exist in a worker that has no call site and no
   scheduler tick, so no process is ever marked dead and no row is ever removed.
@@ -652,9 +661,10 @@ verified before.
 - `tests/fixtures/machine-file-v2/` holds server-produced `.mach` files; there
   is no server-produced `.lic` fixture yet, so licence-file coverage uses files
   built in-process. The `.mach` fixtures predate the `license_id`/`policy_id`
-  fields, so a `.mach` is only required to carry them when you ask for the
-  cross-check (`expected_license_id` / `expected_policy_ids`, which
-  `verify_license_and_machine` always does).
+  fields (the server started signing them on 2026-09-06), so they are used only
+  for the signature and decryption stages, through a crate-private test seam;
+  every public verifier refuses them. TODO: swap in server-regenerated
+  fixtures when the API team supplies them.
 
 ## Documentation
 

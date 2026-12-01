@@ -257,6 +257,12 @@ fn parse_alg(alg: &str) -> Result<(EncEncoding, &str), crate::error::CheckoutErr
     Ok((encoding, signing_suffix))
 }
 
+/// **Required on every verified file: `license_id` and `policy_id`.** A
+/// payload without them (absent, null or not a uuid) is
+/// [`crate::error::CheckoutError::InvalidJson`], at every entry point. The
+/// server has signed both since 2026-09-06; a file issued earlier is refused
+/// and has to be checked out again.
+///
 /// Parses and fully verifies a `.mach` file, returning the embedded
 /// [`crate::models::machine::MachineResource`] once the signature (and
 /// decryption, if encrypted) has checked out and the signed `exp` claim has
@@ -391,6 +397,33 @@ pub fn verify_machine_file_with_options_at(
     options: &MachineVerifyOptions,
     now_unix: i64,
 ) -> Result<VerifiedMachineFile, crate::error::CheckoutError> {
+    verify_machine_file_stages(
+        pem,
+        scheme,
+        pubkey,
+        license_key,
+        fingerprint,
+        options,
+        now_unix,
+        true,
+    )
+}
+
+/// The single-key verification pipeline. `require_ids` is `true` at every
+/// public entry point; only the crate's own legacy-fixture tests pass `false`,
+/// to exercise the signature and decryption stages on server-minted files that
+/// predate the signed ids.
+#[allow(clippy::too_many_arguments)]
+fn verify_machine_file_stages(
+    pem: &str,
+    scheme: crate::models::policy::LicenseScheme,
+    pubkey: &[u8],
+    license_key: Option<&str>,
+    fingerprint: Option<&str>,
+    options: &MachineVerifyOptions,
+    now_unix: i64,
+    require_ids: bool,
+) -> Result<VerifiedMachineFile, crate::error::CheckoutError> {
     use crate::models::policy::LicenseScheme;
 
     // ⚠️ Reject up front — before any parsing — rather than let a
@@ -443,7 +476,30 @@ pub fn verify_machine_file_with_options_at(
     }
 
     let plaintext = open_verified(&cert, encoding, license_key, fingerprint, options)?;
-    finish(&plaintext, fingerprint, now_unix, options)
+    finish(&plaintext, fingerprint, now_unix, options, require_ids)
+}
+
+/// Test seam for the legacy server-minted fixtures (no `license_id` /
+/// `policy_id`): the same pipeline with the id requirement off. Not exported.
+#[cfg(test)]
+pub(crate) fn verify_legacy_machine_file_at(
+    pem: &str,
+    scheme: crate::models::policy::LicenseScheme,
+    pubkey: &[u8],
+    license_key: Option<&str>,
+    fingerprint: Option<&str>,
+    now_unix: i64,
+) -> Result<VerifiedMachineFile, crate::error::CheckoutError> {
+    verify_machine_file_stages(
+        pem,
+        scheme,
+        pubkey,
+        license_key,
+        fingerprint,
+        &MachineVerifyOptions::default(),
+        now_unix,
+        false,
+    )
 }
 
 /// As [`verify_machine_file`], verifying against a set of keys the caller
@@ -561,7 +617,7 @@ pub fn verify_machine_file_with_key_set_options_at(
     match keys.find_verifying_key(cert.enc.as_bytes(), &sig_bytes)? {
         Some(_verified_key) => {
             let plaintext = open_verified(&cert, encoding, license_key, fingerprint, options)?;
-            finish(&plaintext, fingerprint, now_unix, options)
+            finish(&plaintext, fingerprint, now_unix, options, true)
         }
         // No held key signed this: opened only so the `kid` can label it.
         None => {
@@ -664,11 +720,17 @@ fn open_verified(
 
 /// Parses the verified payload, then: signed identifiers present, fingerprint
 /// compare, `iat`/`exp`, licence and policy.
+///
+/// `license_id` and `policy_id` are required (`require_ids`): the server signs
+/// both on every machine file it has issued since 2026-09-06, so a payload
+/// without them is a payload error, never a pass. Files issued before that date
+/// are refused; they have to be checked out again.
 fn finish(
     plaintext: &[u8],
     fingerprint: Option<&str>,
     now_unix: i64,
     options: &MachineVerifyOptions,
+    require_ids: bool,
 ) -> Result<VerifiedMachineFile, crate::error::CheckoutError> {
     use crate::checkout::options::{check_claims, check_policy, require_signed};
     use crate::error::CheckoutError;
@@ -676,6 +738,14 @@ fn finish(
     let raw: serde_json::Value = serde_json::from_slice(plaintext)?;
     let payload: DataPayload = serde_json::from_value(raw.clone())?;
     let attrs = &payload.data.attributes;
+    let ids = if require_ids {
+        Some((
+            require_signed(attrs.license_id, "license_id")?,
+            require_signed(attrs.policy_id, "policy_id")?,
+        ))
+    } else {
+        None
+    };
 
     if fingerprint.is_some_and(|supplied| supplied != attrs.fingerprint) {
         return Err(CheckoutError::FingerprintMismatch);
@@ -683,21 +753,14 @@ fn finish(
     // `exp` is absent for a checkout made without a `ttl`, which genuinely
     // never expires, so absence is not an error unless the caller says so.
     check_claims(&payload.meta, now_unix, options.require_expiry)?;
-    // TODO-MACH-IDS (contract B1, owner decision 2026-12-01): require both ids
-    // on every verified `.mach` once the server-produced fixtures under
-    // `tests/fixtures/machine-file-v2` are regenerated with them; a later
-    // contract revision announces it.
-    // A requirement the file cannot answer fails closed: a payload without the
-    // identifier is malformed, not "matching". Without a requirement a missing
-    // identifier is tolerated, because the machine files captured from servers
-    // that predate the ids carry none (see `tests/fixtures/machine-file-v2`).
-    if let Some(expected) = options.expected_license_id {
-        if require_signed(attrs.license_id, "license_id")? != expected {
+    if let Some((license_id, policy_id)) = ids {
+        if options
+            .expected_license_id
+            .is_some_and(|expected| expected != license_id)
+        {
             return Err(CheckoutError::LicenseMismatch);
         }
-    }
-    if let Some(allowed) = options.expected_policy_ids.as_deref() {
-        check_policy(require_signed(attrs.policy_id, "policy_id")?, Some(allowed))?;
+        check_policy(policy_id, options.expected_policy_ids.as_deref())?;
     }
 
     Ok(VerifiedMachineFile {
@@ -722,7 +785,7 @@ mod tests {
     /// These build their own certificates, which is only sound for coverage of
     /// branches a captured artefact cannot reach (missing key, malformed PEM,
     /// a payload with no `exp`). Interop with the bytes the server actually
-    /// emits is pinned by `tests/machine_file_v2_fixtures.rs`, which iterates
+    /// emits is pinned by `src/checkout/legacy_fixtures_tests.rs`, which iterates
     /// server-produced fixtures — a self-built fixture only ever proves the
     /// verifier agrees with itself.
     fn representative_payload_json(exp: Option<i64>) -> String {

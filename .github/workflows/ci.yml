@@ -106,11 +106,20 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         timeout-minutes: 10
-      # Pinned to the exact MSRV (1.75.0), separate from the floating
-      # `stable` toolchain used by the other jobs — catches accidental use
-      # of a newer-than-MSRV language feature or API that `stable` wouldn't.
-      - uses: dtolnay/rust-toolchain@1.75.0
+      # Pinned to the exact MSRV (1.85.0), separate from the floating
+      # `stable` toolchain used by the other jobs. Two things make this job
+      # real: `cargo +1.85.0` is explicit because `rust-toolchain.toml`
+      # (channel = "stable") otherwise wins over the toolchain installed here,
+      # and the lockfile is re-resolved with the MSRV-aware resolver because the
+      # committed `Cargo.lock` tracks the latest dependencies, which need a
+      # newer compiler than a consumer on 1.85 would be given. Library only
+      # (`--lib`): dev-dependencies are not part of the MSRV promise.
+      - uses: dtolnay/rust-toolchain@1.85.0
         timeout-minutes: 10
       - uses: Swatinem/rust-cache@v2
         timeout-minutes: 10
-      - run: cargo check --all-features
+      - name: Resolve dependencies the way a 1.85 consumer would
+        run: |
+          rm -f Cargo.lock
+          CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo +1.85.0 generate-lockfile
+      - run: cargo +1.85.0 check --lib --all-features --locked
