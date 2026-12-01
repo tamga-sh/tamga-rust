@@ -1,10 +1,14 @@
 # release-plz configuration. Defaults are single-crate-friendly already
-# (no workspace member selection needed); this file exists as the documented
-# override point rather than
-# to change behavior today.
+# (no workspace member selection needed); this file is the documented override
+# point.
 [workspace]
 changelog_config = "cliff.toml"
 git_release_enable = true
+# On a 0.x crate release-plz bumps the patch for a `feat` unless cargo-semver-checks
+# also finds a breaking API change. This crate's maintainers want a `feat` to be a
+# minor release (0.5.x -> 0.6.0), including when the public API only grows or a
+# behaviour changes without a signature change (for example a stricter verifier).
+features_always_increment_minor = true
 
 [[package]]
 name = "tamga"
