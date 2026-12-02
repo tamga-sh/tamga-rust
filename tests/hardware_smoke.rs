@@ -1,0 +1,86 @@
+//! Smoke test for the real readers, run on the Linux, macOS and Windows CI
+//! runners.
+//!
+//! What a runner has to offer differs (an unprivileged Linux runner may have a
+//! disk without a serial and no permanent NIC), so the assertion is not "it
+//! detects" but "it never crashes, and it either returns the same value twice
+//! or says why each source failed". The runner log shows which it was.
+
+#![cfg(feature = "hardware-fingerprint")]
+
+use tamga::fingerprint::hardware::{DetectError, Detector, Source, Strength, Unavailable};
+
+const ACCOUNT: &str = "0198a3b1-7c4e-7d21-8f3a-2b6c5d9e1a40";
+
+fn detector() -> Detector {
+    Detector::new(ACCOUNT).unwrap()
+}
+
+#[test]
+fn detection_is_stable_or_explains_every_source() {
+    let first = detector().detect();
+    let second = detector().detect();
+
+    match (&first, &second) {
+        (Ok(a), Ok(b)) => {
+            assert_eq!(a.value(), b.value(), "two reads on one machine must agree");
+            assert_eq!(a.source(), b.source());
+            assert_eq!(a.value().len(), 64);
+            assert!(a
+                .value()
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+            assert_eq!(a.strength(), a.source().strength());
+            assert_ne!(
+                a.strength(),
+                Strength::OsInstall,
+                "an OS-install id must not be used without opting in"
+            );
+            println!("detected via {} ({})", a.source(), a.strength());
+        }
+        (
+            Err(DetectError::NoUsableSource { tried: a }),
+            Err(DetectError::NoUsableSource { tried: b }),
+        ) => {
+            assert!(!a.is_empty(), "a failure must list the sources it tried");
+            assert_eq!(a, b, "two failed reads must fail the same way");
+            assert!(a.iter().all(|(source, _)| *source != Source::OsMachineId));
+            for (source, reason) in a {
+                println!("not usable: {source} = {reason}");
+            }
+        }
+        other => panic!("two reads on one machine disagreed: {other:?}"),
+    }
+}
+
+#[test]
+fn opting_in_to_os_install_ids_never_crashes_and_labels_the_result() {
+    match detector().allow_os_install_ids(true).detect() {
+        Ok(found) => assert_eq!(found.strength(), found.source().strength()),
+        Err(DetectError::NoUsableSource { tried }) => {
+            // Every platform's default order ends in `os-machine-id`, so once
+            // it is allowed it has been tried and has a reason.
+            assert!(tried
+                .iter()
+                .any(|(source, _)| *source == Source::OsMachineId));
+        }
+        Err(other) => panic!("unexpected error: {other:?}"),
+    }
+}
+
+#[test]
+fn a_pinned_source_from_another_platform_is_not_on_this_platform() {
+    // `platform-uuid` exists only on macOS; everywhere else it must say so
+    // instead of failing in some other way. On macOS the same pin must not crash.
+    let result = detector().sources([Source::PlatformUuid]).detect();
+    if cfg!(target_os = "macos") {
+        let _ = result;
+    } else {
+        assert_eq!(
+            result.unwrap_err(),
+            DetectError::NoUsableSource {
+                tried: vec![(Source::PlatformUuid, Unavailable::NotOnThisPlatform)]
+            }
+        );
+    }
+}

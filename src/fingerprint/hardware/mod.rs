@@ -1,0 +1,875 @@
+//! Hardware fingerprint detection: one hardware source per fingerprint.
+//!
+//! [`fingerprint::compute`](crate::fingerprint::compute) hashes whatever
+//! components the caller hands it. This module is the other half: it *reads*
+//! the machine, picks **one** identifier by a fixed order, and hashes it
+//! together with the Tamga account UUID:
+//!
+//! ```text
+//! fingerprint = compute([("scheme", "tamga-hw-v1"), ("ns", <account uuid>),
+//!                        ("source", <label>), ("value", <normalised value>)])
+//! ```
+//!
+//! One source, never a hash of several, so replacing a NIC does not cost a
+//! seat. The account UUID namespaces the result: one vendor's products see
+//! the same fingerprint for a machine, and different vendors see different
+//! ones. Only that SHA-256 leaves the machine. The raw serial or UUID never
+//! leaves the function that read it, is not logged, is not part of any
+//! `Debug` or error text, and is never written to disk.
+//!
+//! ## Sources
+//!
+//! | Label | [`Strength`] | Where |
+//! |---|---|---|
+//! | `smbios-system-uuid` | `hardware` | Windows (default), Linux (pinned only) |
+//! | `smbios-serial` | `hardware` | Windows, macOS, Linux (pinned only) |
+//! | `platform-uuid` | `hardware` | macOS |
+//! | `boot-disk-serial` | `hardware` | Linux, Windows |
+//! | `permanent-mac` | `hardware-weak` | Linux, Windows |
+//! | `os-machine-id` | `os-install` | all (opt in) |
+//!
+//! Default order, first usable source wins:
+//!
+//! | Platform | Order |
+//! |---|---|
+//! | Windows | `smbios-system-uuid`, `smbios-serial`, `boot-disk-serial`, `permanent-mac`, `os-machine-id`* |
+//! | macOS | `platform-uuid`, `smbios-serial`, `os-machine-id`* |
+//! | Linux | `boot-disk-serial`, `permanent-mac`, `os-machine-id`* |
+//! | anything else | none: [`DetectError::NoUsableSource`] with `not-on-this-platform` |
+//!
+//! \* Only after [`Detector::allow_os_install_ids`]. A machine id is copied
+//! along with a disk image, so a cloned machine would keep its fingerprint and
+//! its seat; that is why it is refused unless the caller opts in.
+//!
+//! The Linux default never reads SMBIOS, because `/sys/class/dmi/id/product_uuid`
+//! is root-only and a fingerprint that depends on who ran the process is no
+//! fingerprint. A root service that wants it pins it with
+//! [`Detector::sources`].
+//!
+//! ## Recommended practice
+//!
+//! 1. On first activation, store the result's [`source`](HardwareFingerprint::source)
+//!    label in the application's config.
+//! 2. From then on, detect with `.sources([saved])`
+//!    ([`Source::from_label`] reads the stored label back).
+//!
+//! That prevents a later source switch (a disk that gains a serial, say). It
+//! does not weaken clone resistance: the value is always re-read from the
+//! hardware.
+//!
+//! ## Blocking
+//!
+//! [`Detector::detect`] is synchronous and takes a few milliseconds. Inside
+//! an async runtime call it through `tokio::task::spawn_blocking`.
+//!
+//! ## Example
+//!
+//! ```no_run
+//! use tamga::fingerprint::hardware::Detector;
+//!
+//! let account = "0198a3b1-7c4e-7d21-8f3a-2b6c5d9e1a40";
+//! let fingerprint = Detector::new(account)?.detect()?;
+//! println!("{} via {}", fingerprint.value(), fingerprint.source());
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+
+use std::fmt;
+
+use serde_json::{json, Value};
+use zeroize::Zeroizing;
+
+use crate::fingerprint::{compute, FingerprintInput};
+
+#[cfg(any(target_os = "linux", test))]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(windows)]
+mod windows;
+
+/// The scheme string hashed into every detected fingerprint and written to
+/// `metadata.fingerprint.scheme`. Any later change to the rules bumps it.
+pub const SCHEME: &str = "tamga-hw-v1";
+
+/// Where a fingerprint's value was read from.
+///
+/// The [`label`](Self::label) strings are wire strings: stable forever. A new
+/// source gets a new label, an existing label never changes meaning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Source {
+    /// SMBIOS system UUID (Windows; Linux only when pinned).
+    SmbiosSystemUuid,
+    /// SMBIOS system serial, then baseboard serial (Windows; macOS reads
+    /// `IOPlatformSerialNumber`; Linux only when pinned).
+    SmbiosSerial,
+    /// macOS `IOPlatformUUID`.
+    PlatformUuid,
+    /// Serial number of the disk the root filesystem lives on.
+    BootDiskSerial,
+    /// The first permanent, non-USB NIC address by interface name.
+    PermanentMac,
+    /// An OS-install id (`/etc/machine-id`, `MachineGuid`): copied with a disk
+    /// image. Refused unless [`Detector::allow_os_install_ids`] is set.
+    OsMachineId,
+}
+
+impl Source {
+    /// Every source, in a fixed order.
+    pub(crate) const ALL: [Source; 6] = [
+        Source::SmbiosSystemUuid,
+        Source::SmbiosSerial,
+        Source::PlatformUuid,
+        Source::BootDiskSerial,
+        Source::PermanentMac,
+        Source::OsMachineId,
+    ];
+
+    /// The stable wire label, e.g. `"boot-disk-serial"`.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Source::SmbiosSystemUuid => "smbios-system-uuid",
+            Source::SmbiosSerial => "smbios-serial",
+            Source::PlatformUuid => "platform-uuid",
+            Source::BootDiskSerial => "boot-disk-serial",
+            Source::PermanentMac => "permanent-mac",
+            Source::OsMachineId => "os-machine-id",
+        }
+    }
+
+    /// The source for a stored label, or `None` for a label this version does
+    /// not know. Use it to pin the source saved at first activation.
+    #[must_use]
+    pub fn from_label(label: &str) -> Option<Source> {
+        Source::ALL.into_iter().find(|s| s.label() == label)
+    }
+
+    /// How strongly this source identifies hardware.
+    #[must_use]
+    pub const fn strength(self) -> Strength {
+        match self {
+            Source::SmbiosSystemUuid
+            | Source::SmbiosSerial
+            | Source::PlatformUuid
+            | Source::BootDiskSerial => Strength::Hardware,
+            Source::PermanentMac => Strength::HardwareWeak,
+            Source::OsMachineId => Strength::OsInstall,
+        }
+    }
+}
+
+impl fmt::Display for Source {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// How well a [`Source`] identifies one machine. Wire strings, like
+/// [`Source::label`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Strength {
+    /// Tied to the machine's hardware (SMBIOS, platform id, disk serial).
+    Hardware,
+    /// Hardware, but easy to change or share (a NIC address).
+    HardwareWeak,
+    /// Written by the OS installer: copied along with a disk image.
+    OsInstall,
+}
+
+impl Strength {
+    /// The stable wire label: `"hardware"`, `"hardware-weak"` or
+    /// `"os-install"`.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Strength::Hardware => "hardware",
+            Strength::HardwareWeak => "hardware-weak",
+            Strength::OsInstall => "os-install",
+        }
+    }
+}
+
+impl fmt::Display for Strength {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Why one source could not be used. The wire string is also the per-source
+/// reason in [`DetectError::NoUsableSource`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Unavailable {
+    /// The source does not exist on this operating system.
+    NotOnThisPlatform,
+    /// The OS refused the read (`EACCES`, `ERROR_ACCESS_DENIED`).
+    PermissionDenied,
+    /// The source exists, but this machine has no value for it (a disk
+    /// without a serial, a truncated table).
+    Missing,
+    /// The value is a known filler (`To be filled by O.E.M.`, all zeros...).
+    Placeholder,
+    /// Any other OS error. Carries the OS error code, never a value read from
+    /// the system.
+    IoError {
+        /// `errno` / `GetLastError()`, when the OS gave one.
+        os_code: Option<i32>,
+    },
+}
+
+impl Unavailable {
+    /// The stable wire string: `"not-on-this-platform"`, `"permission-denied"`,
+    /// `"missing"`, `"placeholder"` or `"io-error"`.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Unavailable::NotOnThisPlatform => "not-on-this-platform",
+            Unavailable::PermissionDenied => "permission-denied",
+            Unavailable::Missing => "missing",
+            Unavailable::Placeholder => "placeholder",
+            Unavailable::IoError { .. } => "io-error",
+        }
+    }
+
+    /// Classifies a failed read by its `io::ErrorKind`, keeping the OS code.
+    pub(crate) fn from_io(err: &std::io::Error) -> Self {
+        match err.kind() {
+            std::io::ErrorKind::PermissionDenied => Unavailable::PermissionDenied,
+            std::io::ErrorKind::NotFound => Unavailable::Missing,
+            _ => Unavailable::IoError {
+                os_code: err.raw_os_error(),
+            },
+        }
+    }
+}
+
+impl fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Unavailable::IoError {
+                os_code: Some(code),
+            } => write!(f, "io-error (os error {code})"),
+            other => f.write_str(other.code()),
+        }
+    }
+}
+
+/// Why [`Detector::detect`] (or [`Detector::new`]) failed. The text never
+/// contains a value read from the machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DetectError {
+    /// The namespace is not a lowercase hyphenated UUID (`8-4-4-4-12`).
+    ///
+    /// A slug is refused on purpose: one app hashing the slug and another the
+    /// UUID would split one machine into two seats. If the client's account id
+    /// is a slug, pass the UUID explicitly.
+    InvalidNamespace,
+    /// No source produced a value.
+    NoUsableSource {
+        /// Every source that was tried, in order, with its reason.
+        tried: Vec<(Source, Unavailable)>,
+    },
+}
+
+impl fmt::Display for DetectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DetectError::InvalidNamespace => f.write_str(
+                "invalid-namespace: the namespace must be a lowercase hyphenated account UUID",
+            ),
+            DetectError::NoUsableSource { tried } => {
+                f.write_str("no usable hardware fingerprint source")?;
+                for (index, (source, reason)) in tried.iter().enumerate() {
+                    f.write_str(if index == 0 { ": " } else { ", " })?;
+                    write!(f, "{source}={reason}")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl std::error::Error for DetectError {}
+
+/// A detected fingerprint and where it came from.
+///
+/// `Debug` shows `source` and `strength` and leaves the value out, so a stray
+/// `{:?}` in a log line carries nothing about the machine.
+#[derive(Clone, PartialEq, Eq)]
+pub struct HardwareFingerprint {
+    value: String,
+    source: Source,
+    strength: Strength,
+}
+
+impl HardwareFingerprint {
+    /// The 64-character lowercase hex fingerprint to send to the server.
+    #[must_use]
+    pub fn value(&self) -> &str {
+        &self.value
+    }
+
+    /// Consumes the result, returning the fingerprint string.
+    #[must_use]
+    pub fn into_value(self) -> String {
+        self.value
+    }
+
+    /// The source the value was read from. Store its
+    /// [`label`](Source::label) at first activation (see the module docs).
+    #[must_use]
+    pub fn source(&self) -> Source {
+        self.source
+    }
+
+    /// The strength of [`Self::source`].
+    #[must_use]
+    pub fn strength(&self) -> Strength {
+        self.strength
+    }
+
+    /// The descriptor written to `metadata.fingerprint` on activation:
+    /// `{"scheme": "tamga-hw-v1", "source": ..., "strength": ...}`.
+    #[must_use]
+    pub fn metadata(&self) -> Value {
+        json!({
+            "scheme": SCHEME,
+            "source": self.source.label(),
+            "strength": self.strength.label(),
+        })
+    }
+}
+
+impl fmt::Debug for HardwareFingerprint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HardwareFingerprint")
+            .field("source", &self.source)
+            .field("strength", &self.strength)
+            .finish_non_exhaustive()
+    }
+}
+
+impl From<&HardwareFingerprint> for FingerprintInput {
+    fn from(fingerprint: &HardwareFingerprint) -> Self {
+        FingerprintInput::detected(fingerprint.value.clone(), fingerprint.metadata())
+    }
+}
+
+impl From<HardwareFingerprint> for FingerprintInput {
+    fn from(fingerprint: HardwareFingerprint) -> Self {
+        let descriptor = fingerprint.metadata();
+        FingerprintInput::detected(fingerprint.value, descriptor)
+    }
+}
+
+/// Reads hardware identifiers and turns one of them into a
+/// [`HardwareFingerprint`].
+///
+/// Built from the namespace (the Tamga account UUID) and adjusted with the
+/// consuming builder methods:
+///
+/// ```no_run
+/// use tamga::fingerprint::hardware::{Detector, Source};
+///
+/// # let account = "0198a3b1-7c4e-7d21-8f3a-2b6c5d9e1a40";
+/// // A root Linux service that wants the SMBIOS UUID:
+/// let fingerprint = Detector::new(account)?
+///     .sources([Source::SmbiosSystemUuid])
+///     .detect()?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Detector {
+    namespace: String,
+    pinned: Option<Vec<Source>>,
+    allow_os_install_ids: bool,
+}
+
+impl Detector {
+    /// A detector for `namespace`, the Tamga account UUID in lowercase
+    /// hyphenated form.
+    ///
+    /// # Errors
+    ///
+    /// [`DetectError::InvalidNamespace`] for anything else, a slug included.
+    pub fn new(namespace: &str) -> Result<Self, DetectError> {
+        if !is_canonical_uuid(namespace) {
+            return Err(DetectError::InvalidNamespace);
+        }
+        Ok(Self::with_namespace(namespace.to_owned()))
+    }
+
+    /// A detector for an account [`uuid::Uuid`]. Cannot fail: `Uuid`'s
+    /// `Display` is already lowercase hyphenated.
+    #[must_use]
+    pub fn from_uuid(namespace: uuid::Uuid) -> Self {
+        Self::with_namespace(namespace.hyphenated().to_string())
+    }
+
+    fn with_namespace(namespace: String) -> Self {
+        Self {
+            namespace,
+            pinned: None,
+            allow_os_install_ids: false,
+        }
+    }
+
+    /// Replaces the default order: only these sources are tried, in this
+    /// order (a repeated source is tried once).
+    ///
+    /// A pinned [`Source::OsMachineId`] is still refused unless
+    /// [`Self::allow_os_install_ids`] is set too.
+    #[must_use]
+    pub fn sources(mut self, sources: impl IntoIterator<Item = Source>) -> Self {
+        let mut pinned: Vec<Source> = Vec::new();
+        for source in sources {
+            if !pinned.contains(&source) {
+                pinned.push(source);
+            }
+        }
+        self.pinned = Some(pinned);
+        self
+    }
+
+    /// Whether [`Source::OsMachineId`] may be used (default `false`).
+    ///
+    /// An OS-install id is copied along with a disk image: a cloned machine
+    /// keeps the same fingerprint, so one seat covers both. Opt in only when
+    /// that is acceptable; the result then reports
+    /// [`Strength::OsInstall`].
+    #[must_use]
+    pub fn allow_os_install_ids(mut self, allow: bool) -> Self {
+        self.allow_os_install_ids = allow;
+        self
+    }
+
+    /// Reads the machine and returns the first usable source's fingerprint.
+    ///
+    /// Blocking, a few milliseconds: see the module docs for async callers.
+    /// Two calls on one machine return the same value.
+    ///
+    /// # Errors
+    ///
+    /// [`DetectError::NoUsableSource`], listing each source tried and why it
+    /// was not usable.
+    pub fn detect(&self) -> Result<HardwareFingerprint, DetectError> {
+        self.detect_with(&native_reader())
+    }
+
+    /// [`Self::detect`] against an explicit reader: the seam the tests use.
+    pub(crate) fn detect_with(
+        &self,
+        reader: &dyn Reader,
+    ) -> Result<HardwareFingerprint, DetectError> {
+        let order = self.order(reader);
+        let mut tried = Vec::with_capacity(order.len());
+        for source in order {
+            match self.fingerprint_of(reader, source) {
+                Ok(fingerprint) => return Ok(fingerprint),
+                Err(reason) => tried.push((source, reason)),
+            }
+        }
+        Err(DetectError::NoUsableSource { tried })
+    }
+
+    fn order(&self, reader: &dyn Reader) -> Vec<Source> {
+        let base: Vec<Source> = match &self.pinned {
+            Some(pinned) => pinned.clone(),
+            None => reader.default_order().to_vec(),
+        };
+        base.into_iter()
+            .filter(|source| self.allow_os_install_ids || *source != Source::OsMachineId)
+            .collect()
+    }
+
+    fn fingerprint_of(
+        &self,
+        reader: &dyn Reader,
+        source: Source,
+    ) -> Result<HardwareFingerprint, Unavailable> {
+        let value = reader.read(source)?;
+        let hashed = compute([
+            ("scheme", SCHEME),
+            ("ns", self.namespace.as_str()),
+            ("source", source.label()),
+            ("value", value.as_str()),
+        ])
+        // The readers hand back a trimmed value without control characters, so
+        // this is unreachable in practice; if a reader ever breaks that, the
+        // source is unusable, not the process.
+        .map_err(|_| Unavailable::Missing)?;
+        Ok(HardwareFingerprint {
+            value: hashed,
+            source,
+            strength: source.strength(),
+        })
+    }
+}
+
+/// A platform's way of reading sources. A reader returns the *normalised*
+/// value of a source, already checked against the placeholder list, or the
+/// reason it could not.
+pub(crate) trait Reader {
+    /// The default order for this platform, `os-machine-id` last where it
+    /// exists.
+    fn default_order(&self) -> &'static [Source];
+
+    /// One source's normalised value. The value is wiped when dropped.
+    fn read(&self, source: Source) -> Result<Zeroizing<String>, Unavailable>;
+}
+
+/// The reader for platforms with no hardware source (browsers, mobile, BSDs):
+/// every source is `not-on-this-platform`.
+struct Unsupported;
+
+impl Reader for Unsupported {
+    fn default_order(&self) -> &'static [Source] {
+        &Source::ALL
+    }
+
+    fn read(&self, _source: Source) -> Result<Zeroizing<String>, Unavailable> {
+        Err(Unavailable::NotOnThisPlatform)
+    }
+}
+
+fn native_reader() -> impl Reader {
+    Unsupported
+}
+
+/// Lowercase `8-4-4-4-12` hex.
+fn is_canonical_uuid(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() == 36
+        && bytes.iter().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => *byte == b'-',
+            _ => matches!(byte, b'0'..=b'9' | b'a'..=b'f'),
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    use super::*;
+
+    const NS: &str = "0198a3b1-7c4e-7d21-8f3a-2b6c5d9e1a40";
+
+    /// A reader that serves canned results and records what was asked for.
+    struct Fake {
+        order: &'static [Source],
+        results: HashMap<Source, Result<&'static str, Unavailable>>,
+        asked: RefCell<Vec<Source>>,
+    }
+
+    impl Fake {
+        fn new(
+            order: &'static [Source],
+            results: &[(Source, Result<&'static str, Unavailable>)],
+        ) -> Self {
+            Self {
+                order,
+                results: results.iter().cloned().collect(),
+                asked: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Reader for Fake {
+        fn default_order(&self) -> &'static [Source] {
+            self.order
+        }
+
+        fn read(&self, source: Source) -> Result<Zeroizing<String>, Unavailable> {
+            self.asked.borrow_mut().push(source);
+            match self.results.get(&source) {
+                Some(Ok(value)) => Ok(Zeroizing::new((*value).to_owned())),
+                Some(Err(reason)) => Err(*reason),
+                None => Err(Unavailable::NotOnThisPlatform),
+            }
+        }
+    }
+
+    const LINUX_LIKE: &[Source] = &[
+        Source::BootDiskSerial,
+        Source::PermanentMac,
+        Source::OsMachineId,
+    ];
+
+    #[test]
+    fn the_first_usable_source_wins_and_later_ones_are_not_read() {
+        let reader = Fake::new(
+            LINUX_LIKE,
+            &[
+                (Source::BootDiskSerial, Err(Unavailable::Missing)),
+                (Source::PermanentMac, Ok("aa:bb:cc:dd:ee:ff")),
+                (Source::OsMachineId, Ok("0123")),
+            ],
+        );
+        let detected = Detector::new(NS).unwrap().detect_with(&reader).unwrap();
+        assert_eq!(detected.source(), Source::PermanentMac);
+        assert_eq!(detected.strength(), Strength::HardwareWeak);
+        assert_eq!(
+            *reader.asked.borrow(),
+            [Source::BootDiskSerial, Source::PermanentMac]
+        );
+    }
+
+    #[test]
+    fn the_fingerprint_is_compute_over_scheme_namespace_source_and_value() {
+        let reader = Fake::new(LINUX_LIKE, &[(Source::BootDiskSerial, Ok("SN-1"))]);
+        let detected = Detector::new(NS).unwrap().detect_with(&reader).unwrap();
+        let expected = compute([
+            ("scheme", "tamga-hw-v1"),
+            ("ns", NS),
+            ("source", "boot-disk-serial"),
+            ("value", "SN-1"),
+        ])
+        .unwrap();
+        assert_eq!(detected.value(), expected);
+        assert_eq!(detected.value().len(), 64);
+    }
+
+    #[test]
+    fn another_namespace_gives_another_fingerprint() {
+        let reader = Fake::new(LINUX_LIKE, &[(Source::BootDiskSerial, Ok("SN-1"))]);
+        let a = Detector::new(NS).unwrap().detect_with(&reader).unwrap();
+        let b = Detector::new("0198a3b1-7c4e-7d21-8f3a-2b6c5d9e1a41")
+            .unwrap()
+            .detect_with(&reader)
+            .unwrap();
+        assert_ne!(a.value(), b.value());
+    }
+
+    #[test]
+    fn os_install_ids_are_refused_unless_allowed() {
+        let reader = Fake::new(
+            LINUX_LIKE,
+            &[
+                (Source::BootDiskSerial, Err(Unavailable::Missing)),
+                (Source::PermanentMac, Err(Unavailable::Missing)),
+                (Source::OsMachineId, Ok("0123456789abcdef")),
+            ],
+        );
+
+        let refused = Detector::new(NS).unwrap().detect_with(&reader);
+        assert_eq!(
+            refused,
+            Err(DetectError::NoUsableSource {
+                tried: vec![
+                    (Source::BootDiskSerial, Unavailable::Missing),
+                    (Source::PermanentMac, Unavailable::Missing),
+                ]
+            })
+        );
+        assert!(!reader.asked.borrow().contains(&Source::OsMachineId));
+
+        let allowed = Detector::new(NS)
+            .unwrap()
+            .allow_os_install_ids(true)
+            .detect_with(&reader)
+            .unwrap();
+        assert_eq!(allowed.source(), Source::OsMachineId);
+        assert_eq!(allowed.strength(), Strength::OsInstall);
+    }
+
+    #[test]
+    fn pinning_replaces_the_default_order_and_tries_only_the_listed_sources() {
+        let reader = Fake::new(
+            LINUX_LIKE,
+            &[
+                (Source::BootDiskSerial, Ok("SN-1")),
+                (Source::SmbiosSystemUuid, Ok("uuid")),
+            ],
+        );
+        let detected = Detector::new(NS)
+            .unwrap()
+            .sources([Source::SmbiosSystemUuid])
+            .detect_with(&reader)
+            .unwrap();
+        assert_eq!(detected.source(), Source::SmbiosSystemUuid);
+        assert_eq!(*reader.asked.borrow(), [Source::SmbiosSystemUuid]);
+    }
+
+    #[test]
+    fn a_pinned_os_machine_id_still_needs_the_opt_in() {
+        let reader = Fake::new(LINUX_LIKE, &[(Source::OsMachineId, Ok("0123"))]);
+        let pinned = Detector::new(NS).unwrap().sources([Source::OsMachineId]);
+        assert!(pinned.detect_with(&reader).is_err());
+        assert!(pinned
+            .allow_os_install_ids(true)
+            .detect_with(&reader)
+            .is_ok());
+    }
+
+    #[test]
+    fn a_repeated_pinned_source_is_tried_once() {
+        let reader = Fake::new(
+            LINUX_LIKE,
+            &[(Source::PermanentMac, Err(Unavailable::Missing))],
+        );
+        let err = Detector::new(NS)
+            .unwrap()
+            .sources([Source::PermanentMac, Source::PermanentMac])
+            .detect_with(&reader)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            DetectError::NoUsableSource {
+                tried: vec![(Source::PermanentMac, Unavailable::Missing)]
+            }
+        );
+    }
+
+    #[test]
+    fn no_usable_source_names_every_source_with_its_reason() {
+        let reader = Fake::new(
+            LINUX_LIKE,
+            &[
+                (Source::BootDiskSerial, Err(Unavailable::Missing)),
+                (
+                    Source::PermanentMac,
+                    Err(Unavailable::IoError { os_code: Some(5) }),
+                ),
+            ],
+        );
+        let err = Detector::new(NS).unwrap().detect_with(&reader).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "no usable hardware fingerprint source: boot-disk-serial=missing, \
+             permanent-mac=io-error (os error 5)"
+        );
+    }
+
+    #[test]
+    fn an_unsupported_platform_reports_not_on_this_platform_for_each_source() {
+        let err = Detector::new(NS)
+            .unwrap()
+            .allow_os_install_ids(true)
+            .detect_with(&Unsupported)
+            .unwrap_err();
+        let DetectError::NoUsableSource { tried } = err else {
+            panic!("expected NoUsableSource");
+        };
+        assert_eq!(tried.len(), Source::ALL.len());
+        assert!(tried
+            .iter()
+            .all(|(_, reason)| *reason == Unavailable::NotOnThisPlatform));
+    }
+
+    #[test]
+    fn namespaces_must_be_lowercase_hyphenated_uuids() {
+        for bad in [
+            "",
+            "my-account",
+            "0198A3B1-7C4E-7D21-8F3A-2B6C5D9E1A40",
+            "0198a3b17c4e7d218f3a2b6c5d9e1a40",
+            "0198a3b1-7c4e-7d21-8f3a-2b6c5d9e1a4",
+            "0198a3b1-7c4e-7d21-8f3a-2b6c5d9e1a40 ",
+            "0198a3b1-7c4e-7d21-8f3a-2b6c5d9e1a4g",
+            "{0198a3b1-7c4e-7d21-8f3a-2b6c5d9e1a40}",
+        ] {
+            assert_eq!(
+                Detector::new(bad).unwrap_err(),
+                DetectError::InvalidNamespace,
+                "{bad:?}"
+            );
+        }
+        assert!(Detector::new(NS).is_ok());
+    }
+
+    #[test]
+    fn from_uuid_matches_new_for_the_same_account() {
+        let uuid = uuid::Uuid::parse_str(NS).unwrap();
+        assert_eq!(Detector::from_uuid(uuid), Detector::new(NS).unwrap());
+    }
+
+    #[test]
+    fn labels_round_trip_and_strengths_follow_the_contract_table() {
+        for source in Source::ALL {
+            assert_eq!(Source::from_label(source.label()), Some(source));
+        }
+        assert_eq!(Source::from_label("machine-id"), None);
+        assert_eq!(Source::from_label("Boot-Disk-Serial"), None);
+
+        assert_eq!(Source::SmbiosSystemUuid.strength().label(), "hardware");
+        assert_eq!(Source::SmbiosSerial.strength().label(), "hardware");
+        assert_eq!(Source::PlatformUuid.strength().label(), "hardware");
+        assert_eq!(Source::BootDiskSerial.strength().label(), "hardware");
+        assert_eq!(Source::PermanentMac.strength().label(), "hardware-weak");
+        assert_eq!(Source::OsMachineId.strength().label(), "os-install");
+    }
+
+    #[test]
+    fn reason_codes_are_the_wire_strings() {
+        assert_eq!(
+            Unavailable::NotOnThisPlatform.code(),
+            "not-on-this-platform"
+        );
+        assert_eq!(Unavailable::PermissionDenied.code(), "permission-denied");
+        assert_eq!(Unavailable::Missing.code(), "missing");
+        assert_eq!(Unavailable::Placeholder.code(), "placeholder");
+        assert_eq!(Unavailable::IoError { os_code: None }.code(), "io-error");
+    }
+
+    #[test]
+    fn io_errors_classify_by_kind_and_keep_only_the_os_code() {
+        use std::io::{Error, ErrorKind};
+
+        assert_eq!(
+            Unavailable::from_io(&Error::from(ErrorKind::PermissionDenied)),
+            Unavailable::PermissionDenied
+        );
+        assert_eq!(
+            Unavailable::from_io(&Error::from(ErrorKind::NotFound)),
+            Unavailable::Missing
+        );
+        assert_eq!(
+            Unavailable::from_io(&Error::from_raw_os_error(5)),
+            Unavailable::IoError { os_code: Some(5) }
+        );
+        assert_eq!(
+            Unavailable::from_io(&Error::new(ErrorKind::Other, "secret-path-or-value")),
+            Unavailable::IoError { os_code: None }
+        );
+    }
+
+    #[test]
+    fn debug_leaves_the_value_out() {
+        let reader = Fake::new(LINUX_LIKE, &[(Source::BootDiskSerial, Ok("SN-RAW-VALUE"))]);
+        let detected = Detector::new(NS).unwrap().detect_with(&reader).unwrap();
+        let shown = format!("{detected:?}");
+        assert!(shown.contains("BootDiskSerial") && shown.contains("Hardware"));
+        assert!(!shown.contains(detected.value()));
+        assert!(!shown.contains("SN-RAW-VALUE"));
+    }
+
+    #[test]
+    fn metadata_is_the_scheme_source_strength_descriptor() {
+        let reader = Fake::new(LINUX_LIKE, &[(Source::BootDiskSerial, Ok("SN-1"))]);
+        let detected = Detector::new(NS).unwrap().detect_with(&reader).unwrap();
+        assert_eq!(
+            detected.metadata(),
+            json!({
+                "scheme": "tamga-hw-v1",
+                "source": "boot-disk-serial",
+                "strength": "hardware"
+            })
+        );
+        let input = FingerprintInput::from(&detected);
+        assert_eq!(input.value(), detected.value());
+        assert_eq!(input.descriptor(), &detected.metadata());
+    }
+
+    #[test]
+    fn the_error_texts_never_hold_a_read_value() {
+        let reader = Fake::new(LINUX_LIKE, &[(Source::BootDiskSerial, Ok("SN-RAW-VALUE"))]);
+        let detector = Detector::new(NS).unwrap();
+        let detected = detector.detect_with(&reader).unwrap();
+        assert!(!format!("{detected:?}").contains("SN-RAW-VALUE"));
+        assert!(!format!("{detector:?}").contains("SN-RAW-VALUE"));
+    }
+}

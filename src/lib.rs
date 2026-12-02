@@ -177,6 +177,11 @@
 // was complete — a genuinely undocumented public item is now a build
 // failure, not a silent gap.
 #![cfg_attr(not(test), deny(missing_docs))]
+// The crate's only `unsafe` code is the Windows and macOS hardware readers
+// (`fingerprint/hardware/{windows,macos}.rs`), which opt back in with a
+// module-level `allow`. Denying it here keeps any other file from growing an
+// `unsafe` block without that being a visible, reviewable exception.
+#![deny(unsafe_code)]
 
 pub mod checkout;
 pub mod client;

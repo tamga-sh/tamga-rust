@@ -1,0 +1,185 @@
+//! What [`crate::Client::activate_machine`] accepts as a fingerprint, and the
+//! activation metadata that goes with it.
+
+use serde_json::{json, Map, Value};
+
+use crate::error::FingerprintError;
+
+/// The metadata key the SDK owns. A caller whose own metadata already holds it
+/// is refused rather than overwritten or silently dropped.
+const RESERVED_KEY: &str = "fingerprint";
+
+/// A fingerprint to activate a machine with, plus how it was derived.
+///
+/// Build one with `From`: a [`&str`](str), [`String`] or
+/// [`&String`](String) is a *custom* fingerprint (typically the output of
+/// [`crate::fingerprint::compute`]), and a
+/// [`HardwareFingerprint`](crate::fingerprint::hardware::HardwareFingerprint)
+/// (feature `hardware-fingerprint`) is a detected one. Activation writes a
+/// descriptor of it to `metadata.fingerprint`, so the server learns how
+/// strong the fingerprint is without ever seeing a raw hardware value:
+///
+/// ```json
+/// { "fingerprint": { "scheme": "tamga-hw-v1", "source": "boot-disk-serial", "strength": "hardware" } }
+/// ```
+///
+/// A custom fingerprint is described as `{ "scheme": "custom" }`.
+///
+/// `Debug` shows the descriptor only: a custom fingerprint is chosen by the
+/// caller and may be built from raw machine identifiers.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FingerprintInput {
+    value: String,
+    descriptor: Value,
+}
+
+impl FingerprintInput {
+    /// A caller-chosen fingerprint, sent as is.
+    fn custom(value: String) -> Self {
+        Self {
+            value,
+            descriptor: json!({ "scheme": "custom" }),
+        }
+    }
+
+    /// A detected fingerprint. Only the hardware module builds these.
+    #[cfg(feature = "hardware-fingerprint")]
+    pub(crate) fn detected(value: String, descriptor: Value) -> Self {
+        Self { value, descriptor }
+    }
+
+    /// The fingerprint string the server stores.
+    #[must_use]
+    pub fn value(&self) -> &str {
+        &self.value
+    }
+
+    /// The descriptor written to `metadata.fingerprint`.
+    #[must_use]
+    pub fn descriptor(&self) -> &Value {
+        &self.descriptor
+    }
+
+    /// `metadata` with this fingerprint's descriptor under the reserved
+    /// `fingerprint` key. Every other key passes through unchanged; `None`
+    /// and JSON `null` both mean "no caller metadata".
+    ///
+    /// # Errors
+    ///
+    /// [`FingerprintError::ReservedMetadataKey`] if `metadata` already has a
+    /// `fingerprint` key, and [`FingerprintError::MetadataNotAnObject`] if it
+    /// is some other JSON value than an object (a key cannot be added to one).
+    pub fn merge_metadata(&self, metadata: Option<Value>) -> Result<Value, FingerprintError> {
+        let mut object = match metadata {
+            None | Some(Value::Null) => Map::new(),
+            Some(Value::Object(object)) => object,
+            Some(_) => return Err(FingerprintError::MetadataNotAnObject),
+        };
+        if object.contains_key(RESERVED_KEY) {
+            return Err(FingerprintError::ReservedMetadataKey);
+        }
+        object.insert(RESERVED_KEY.to_owned(), self.descriptor.clone());
+        Ok(Value::Object(object))
+    }
+}
+
+impl std::fmt::Debug for FingerprintInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FingerprintInput")
+            .field("descriptor", &self.descriptor)
+            .finish_non_exhaustive()
+    }
+}
+
+impl From<&str> for FingerprintInput {
+    fn from(value: &str) -> Self {
+        Self::custom(value.to_owned())
+    }
+}
+
+impl From<String> for FingerprintInput {
+    fn from(value: String) -> Self {
+        Self::custom(value)
+    }
+}
+
+// Callers hold the `String` that `compute` returned and pass `&fingerprint`;
+// before this method took `impl Into<FingerprintInput>` that deref-coerced to
+// `&str`. A generic parameter does not coerce, so the reference is spelled out.
+impl From<&String> for FingerprintInput {
+    fn from(value: &String) -> Self {
+        Self::custom(value.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_string_is_described_as_custom() {
+        let input = FingerprintInput::from("abc");
+        assert_eq!(input.value(), "abc");
+        assert_eq!(input.descriptor(), &json!({ "scheme": "custom" }));
+    }
+
+    #[test]
+    fn the_three_string_forms_agree() {
+        let owned = String::from("abc");
+        let a = FingerprintInput::from("abc");
+        let b = FingerprintInput::from(owned.clone());
+        let c = FingerprintInput::from(&owned);
+        assert!(a == b && b == c);
+    }
+
+    #[test]
+    fn merging_keeps_every_other_key() {
+        let merged = FingerprintInput::from("abc")
+            .merge_metadata(Some(json!({ "team": "core", "n": 3 })))
+            .unwrap();
+        assert_eq!(
+            merged,
+            json!({ "team": "core", "n": 3, "fingerprint": { "scheme": "custom" } })
+        );
+    }
+
+    #[test]
+    fn no_metadata_and_null_metadata_both_start_empty() {
+        let input = FingerprintInput::from("abc");
+        let expected = json!({ "fingerprint": { "scheme": "custom" } });
+        assert_eq!(input.merge_metadata(None).unwrap(), expected);
+        assert_eq!(input.merge_metadata(Some(Value::Null)).unwrap(), expected);
+    }
+
+    #[test]
+    fn a_caller_fingerprint_key_is_refused_even_when_it_is_null() {
+        let input = FingerprintInput::from("abc");
+        for existing in [
+            json!({ "fingerprint": "mine" }),
+            json!({ "fingerprint": null }),
+        ] {
+            assert_eq!(
+                input.merge_metadata(Some(existing)),
+                Err(FingerprintError::ReservedMetadataKey)
+            );
+        }
+    }
+
+    #[test]
+    fn non_object_metadata_is_refused() {
+        let input = FingerprintInput::from("abc");
+        for bad in [json!([1]), json!("x"), json!(7), json!(true)] {
+            assert_eq!(
+                input.merge_metadata(Some(bad)),
+                Err(FingerprintError::MetadataNotAnObject)
+            );
+        }
+    }
+
+    #[test]
+    fn debug_shows_the_descriptor_and_not_the_value() {
+        let shown = format!("{:?}", FingerprintInput::from("super-secret-machine-id"));
+        assert!(shown.contains("custom"));
+        assert!(!shown.contains("super-secret-machine-id"));
+    }
+}

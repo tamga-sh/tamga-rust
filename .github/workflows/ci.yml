@@ -96,6 +96,11 @@ jobs:
       - name: Run tests with coverage
         run: cargo llvm-cov nextest --lcov --output-path lcov.info --fail-under-lines 80
 
+      # The real readers on this OS. Runs again outside llvm-cov with --nocapture
+      # so the log shows which source the runner offered (or why none).
+      - name: Hardware fingerprint smoke test
+        run: cargo test --test hardware_smoke -- --nocapture
+
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v7
         timeout-minutes: 10
@@ -124,6 +129,69 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         timeout-minutes: 10
       - name: Resolve dependencies the way a 1.85 consumer would
+        run: |
+          rm -f Cargo.lock
+          CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo +1.85.0 generate-lockfile
+      - run: cargo +1.85.0 check --lib --all-features --locked
+
+  # The Windows and macOS readers contain the crate's only `unsafe` code and are
+  # compiled nowhere else, so lint them on their own OS.
+  clippy-platforms:
+    name: clippy-platforms
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        timeout-minutes: 10
+      - uses: dtolnay/rust-toolchain@stable
+        timeout-minutes: 10
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        timeout-minutes: 10
+      - run: cargo clippy --all-targets --all-features -- -D warnings
+
+  # `hardware-fingerprint` is a default feature that can be switched off; the crate
+  # (and its tests) must still build and pass without it.
+  no-hardware-feature:
+    name: no-hardware-feature
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        timeout-minutes: 10
+      - uses: dtolnay/rust-toolchain@stable
+        timeout-minutes: 10
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        timeout-minutes: 10
+      - run: cargo clippy --all-targets --no-default-features --features rustls-tls -- -D warnings
+      - run: cargo test --no-default-features --features rustls-tls
+
+  # The `msrv` job runs on Linux, where the Windows and macOS binding crates are
+  # not compiled at all. This one builds them at the pinned 1.85.0.
+  msrv-platforms:
+    name: msrv-platforms
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        timeout-minutes: 10
+      - uses: dtolnay/rust-toolchain@1.85.0
+        timeout-minutes: 10
+      - uses: Swatinem/rust-cache@v2
+        timeout-minutes: 10
+      - name: Resolve dependencies the way a 1.85 consumer would
+        shell: bash
         run: |
           rm -f Cargo.lock
           CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo +1.85.0 generate-lockfile

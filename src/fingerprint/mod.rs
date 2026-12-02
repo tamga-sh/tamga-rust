@@ -13,13 +13,17 @@
 //! 64-character lowercase hex string, so re-ordering the components or
 //! picking up stray whitespace cannot change the identity.
 //!
-//! ## What this deliberately does not do
+//! ## What [`compute`] deliberately does not do
 //!
 //! It reads **no hardware identifiers**. What identifies a machine is a
 //! product decision, not a library's: a cloned VM template shares its
 //! machine-id, a container has none, a replaced motherboard changes one. No
 //! default is right for both a desktop app and a Kubernetes sidecar, so the
 //! choice of components stays with the caller.
+//!
+//! Callers who want the SDK to pick one hardware source for them use
+//! [`hardware::Detector`] (feature `hardware-fingerprint`, on by default),
+//! which feeds its choice through [`compute`].
 //!
 //! ## Algorithm
 //!
@@ -74,8 +78,15 @@
 use std::collections::BTreeSet;
 
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use crate::error::FingerprintError;
+
+#[cfg(feature = "hardware-fingerprint")]
+pub mod hardware;
+
+mod input;
+pub use input::FingerprintInput;
 
 /// Domain-separation prefix. Bump the suffix, never the shape, if the rule
 /// ever changes — a v2 canonical string must not be able to equal a v1 one.
@@ -210,10 +221,19 @@ where
     L: AsRef<str>,
     V: AsRef<str>,
 {
+    // The canonical string carries the caller's raw component values, which
+    // for a hardware read are serials and UUIDs. Held in `Zeroizing` so the
+    // copy this function owns is wiped on return (best effort: the per-
+    // component temporaries inside `canonical` are ordinary `String`s).
+    let canonical = Zeroizing::new(canonical(components)?);
+    Ok(hex_sha256(canonical.as_bytes()))
+}
+
+/// Lowercase hex `SHA-256`, always 64 characters.
+fn hex_sha256(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
 
-    let canonical = canonical(components)?;
-    let digest = Sha256::digest(canonical.as_bytes());
+    let digest = Sha256::digest(bytes);
 
     // Written out rather than `write!`-formatted so there is no `fmt::Result`
     // to discard: a `let _ =` on a `#[must_use]` return is precisely the
@@ -223,7 +243,7 @@ where
         hex.push(HEX[usize::from(byte >> 4)] as char);
         hex.push(HEX[usize::from(byte & 0x0f)] as char);
     }
-    Ok(hex)
+    hex
 }
 
 /// Non-empty, ASCII printable `0x21..=0x7E`, and no `'='`.
