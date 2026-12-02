@@ -14,11 +14,14 @@ verification, and machine management into your Rust applications.
 cargo add tamga
 ```
 
-The crate is published under the bare name `tamga`. It targets Rust 1.85 or
+The crate is published under the bare name `tamga`. It targets Rust 1.89 or
 later (`rust-version` in `Cargo.toml`, enforced by a dedicated MSRV job in CI).
-1.85 is the measured floor, not a round number: the RustCrypto 0.11 crates
-(`aes-gcm`, via `block-buffer`) are edition 2024, which Cargo 1.84 cannot even
-download.
+1.89 is the measured floor, not a round number: `aes` 0.9.4 and `uuid` 1.29.3
+need 1.89 and `sha2` 0.11.3 needs 1.88, and a consumer on 1.88 fails to build
+(measured, see CONTRIBUTING.md). Releases before 0.7.0 built on 1.85; 0.7.0
+raised the floor because of the dependency versions the hardware-fingerprint
+release moved to. A dependency's own requirement can rise later, so the MSRV job
+pins the lockfile it checks.
 
 TLS backend is selectable: `rustls-tls` is on by default, `native-tls` is
 available instead.

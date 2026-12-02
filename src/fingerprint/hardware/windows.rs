@@ -493,4 +493,87 @@ mod tests {
         assert!(system_drive().is_ok());
         assert!(read_machine_guid().is_ok());
     }
+
+    /// Hosted Windows VMs differ: some disks report a serial and some do not
+    /// (`SerialNumberOffset` is 0), so "the boot disk reads" is not something a
+    /// runner can promise. This checks the reader against the descriptor it was
+    /// built from, on whatever disk this machine has: no serial in the
+    /// descriptor means `missing`, a serial means the detected fingerprint is
+    /// exactly the hash of those bytes. Only numbers are printed, never a
+    /// serial.
+    #[test]
+    fn the_boot_disk_result_agrees_with_the_descriptor_it_came_from() {
+        use crate::fingerprint::hardware::{
+            hash, normalise, placeholder, windows_buffers::lowest_disk_number,
+            windows_reader::WindowsReader, Detector, Reader, Source,
+        };
+
+        let system = Win32;
+        let extents = system
+            .volume_extents()
+            .expect("extents of the system volume");
+        let disk = lowest_disk_number(&extents).expect("a disk under the system volume");
+        let descriptor = system.disk_descriptor(disk).expect("the disk's descriptor");
+
+        let number_at = |at: usize| {
+            descriptor
+                .get(at..at + 4)
+                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        };
+        let (size, serial_offset, bus_type) = (number_at(4), number_at(24), number_at(28));
+        println!(
+            "boot disk {disk}: returned={} bytes, Size={size:?}, SerialNumberOffset={serial_offset:?}, BusType={bus_type:?}",
+            descriptor.len()
+        );
+
+        // The serial the descriptor holds, extracted here without the reader's
+        // code path: the NUL-terminated bytes at SerialNumberOffset.
+        let in_descriptor = serial_offset
+            .and_then(|offset| usize::try_from(offset).ok())
+            .filter(|offset| *offset >= 36 && *offset < descriptor.len())
+            .and_then(|offset| {
+                let tail = &descriptor[offset..];
+                let end = tail.iter().position(|byte| *byte == 0)?;
+                Some(tail[..end].to_vec())
+            });
+        let expected =
+            in_descriptor.map(|bytes| normalise::serial(&bytes).and_then(placeholder::gate));
+
+        let reader = WindowsReader(Win32);
+        let read = reader.read(Source::BootDiskSerial);
+        match (&expected, &read) {
+            (None, Err(reason)) => {
+                println!("boot-disk-serial: missing (descriptor has no serial): {reason}");
+                assert_eq!(*reason, Unavailable::Missing);
+            }
+            (Some(Err(want)), Err(got)) => {
+                println!("boot-disk-serial: {got} (descriptor serial unusable)");
+                assert!(want == got, "reasons differ");
+            }
+            (Some(Ok(want)), Ok(got)) => {
+                // Equal, without printing either side.
+                assert!(
+                    want.as_str() == got.as_str(),
+                    "serial differs from the descriptor's"
+                );
+                let detected = Detector::new("0198a3b1-7c4e-7d21-8f3a-2b6c5d9e1a40")
+                    .unwrap()
+                    .sources([Source::BootDiskSerial])
+                    .detect_with(&reader)
+                    .expect("a serial that reads also detects");
+                let recomputed = hash(
+                    "0198a3b1-7c4e-7d21-8f3a-2b6c5d9e1a40",
+                    Source::BootDiskSerial,
+                    want,
+                )
+                .unwrap();
+                assert!(
+                    detected.value() == recomputed,
+                    "fingerprint is not the hash of the serial"
+                );
+                println!("boot-disk-serial: read, fingerprint recomputed from the descriptor");
+            }
+            _ => panic!("the reader and the descriptor disagree about whether a serial exists"),
+        }
+    }
 }

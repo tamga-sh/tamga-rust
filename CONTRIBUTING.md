@@ -26,20 +26,22 @@ cargo doc --no-deps --open                           # build + view docs locally
 
 ## MSRV Policy
 
-Minimum Supported Rust Version is **1.85**, pinned in three places that must
+Minimum Supported Rust Version is **1.89**, pinned in these places that must
 stay in sync:
 
-- `Cargo.toml` → `rust-version = "1.85"`
-- `clippy.toml` → `msrv = "1.85"`
-- `.github/workflows/ci.yml` → dedicated MSRV job using `1.85.0`
+- `Cargo.toml` → `rust-version = "1.89"`
+- `clippy.toml` → `msrv = "1.89"`
+- `.github/workflows/ci.yml` → the `msrv` and `msrv-platforms` jobs using `1.89.0`
 
-1.85 was measured, not assumed: `cargo +1.85.0 check --lib --all-features`
-succeeds on a lockfile resolved with the MSRV-aware resolver, and 1.84.0 fails
-(`block-buffer 0.12` needs the `edition2024` Cargo feature, pulled in by
-`aes-gcm 0.11`). The committed `Cargo.lock` tracks the latest dependencies and
-needs a newer compiler than that, so the MSRV job deliberately regenerates the
-lockfile with `CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback` and checks
-with an explicit `cargo +1.85.0`. An explicit `+toolchain` is required:
+1.89 was measured, not assumed (0.7.0, raised from 1.85): in a scratch consumer
+crate (edition 2021, default resolver) `cargo +1.89 generate-lockfile && cargo
++1.89 check` succeeds, and `cargo +1.88 check` on the same lockfile fails
+because `aes 0.9.4` and `uuid 1.29.3` need 1.89 (`sha2 0.11.3` needs 1.88). A
+dependency's own requirement can rise with a later release, which is why the MSRV
+jobs do not trust the committed `Cargo.lock` (it tracks the latest dependencies):
+they regenerate the lockfile with
+`CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback` and check with an explicit
+`cargo +1.89.0`. An explicit `+toolchain` is required:
 `rust-toolchain.toml` (`channel = "stable"`) takes precedence over the default
 toolchain the setup action installs, which is how the old job (pinned `1.75.0`)
 kept passing while actually running on stable.

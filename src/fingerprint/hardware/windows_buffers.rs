@@ -119,14 +119,13 @@ pub(super) fn select_mac(adapters: &[AdapterInfo]) -> Reading {
 /// plausible-looking shorter one.
 pub(super) fn registry_string(data: &[u8], size: usize) -> Result<Zeroizing<String>, Unavailable> {
     let data = data.get(..size).ok_or(Unavailable::Missing)?;
-    if data.len() % 2 != 0 {
+    // Pairs of bytes; an odd trailing byte cannot be UTF-16.
+    let (pairs, odd_tail) = data.as_chunks::<2>();
+    if !odd_tail.is_empty() {
         return Err(Unavailable::Missing);
     }
-    let mut units: Zeroizing<Vec<u16>> = Zeroizing::new(
-        data.chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-            .collect(),
-    );
+    let mut units: Zeroizing<Vec<u16>> =
+        Zeroizing::new(pairs.iter().map(|pair| u16::from_le_bytes(*pair)).collect());
     while units.last() == Some(&0) {
         units.pop();
     }
@@ -286,7 +285,7 @@ pub(super) fn region_fits(
     end: usize,
     align: usize,
 ) -> bool {
-    address % align == 0
+    address.is_multiple_of(align)
         && address >= base
         && address.checked_add(size).is_some_and(|last| last <= end)
 }

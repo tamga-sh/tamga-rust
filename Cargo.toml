@@ -2,7 +2,7 @@
 name = "tamga"
 version = "0.6.2"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 description = "Official Rust SDK for Tamga. Integrate license activation, offline verification, and machine management into your Rust applications."
 repository = "https://github.com/tamga-sh/tamga-rust"
@@ -75,7 +75,7 @@ subtle = "2"
 
 # --- Hardware fingerprint platform bindings (target-gated, behind the feature) ---
 # Raw Win32 bindings: GetSystemFirmwareTable, DeviceIoControl, GetAdaptersAddresses and the
-# registry. MIT OR Apache-2.0, MSRV 1.85.
+# registry. MIT OR Apache-2.0, MSRV 1.85 (the crate as a whole needs 1.89).
 [target.'cfg(windows)'.dependencies.windows-sys]
 version = "0.101"
 optional = true

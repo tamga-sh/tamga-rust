@@ -33,9 +33,9 @@ automation exercised end-to-end.
 
 ```
 tamga-rust/
-├── Cargo.toml                       # edition = "2021", rust-version = "1.85"
+├── Cargo.toml                       # edition = "2021", rust-version = "1.89"
 ├── rust-toolchain.toml              # channel = "stable", components = [rustfmt, clippy]
-├── clippy.toml                      # msrv = "1.85"
+├── clippy.toml                      # msrv = "1.89"
 ├── deny.toml                        # advisories/licenses/bans — rsa crate banned (RUSTSEC-2023-0071)
 ├── rustfmt.toml
 ├── release-plz.toml

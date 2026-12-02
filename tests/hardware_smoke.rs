@@ -135,10 +135,12 @@ fn expected_to_read() -> &'static [Source] {
     if cfg!(target_os = "macos") {
         &[Source::PlatformUuid, Source::SmbiosSerial]
     } else if cfg!(windows) {
+        // Not `boot-disk-serial`: hosted Windows VMs vary, and some disks report
+        // no serial. The unit test in `windows.rs` checks that source against
+        // the disk descriptor instead of expecting it to read.
         &[
             Source::SmbiosSystemUuid,
             Source::SmbiosSerial,
-            Source::BootDiskSerial,
             Source::PermanentMac,
             Source::OsMachineId,
         ]
