@@ -8,8 +8,8 @@
 
 use base64::Engine as _;
 use ed25519_dalek::{Signer, SigningKey};
-use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::rngs::SysRng;
+use rand::TryRng;
 use tamga::checkout::key_set::SigningKeySet;
 
 pub const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
@@ -32,7 +32,7 @@ pub struct Signer1 {
 impl Signer1 {
     pub fn new() -> Self {
         let mut secret = [0u8; 32];
-        OsRng.fill_bytes(&mut secret);
+        SysRng.try_fill_bytes(&mut secret).expect("OS entropy");
         let signing = SigningKey::from_bytes(&secret);
         let pubkey_b64 = B64.encode(signing.verifying_key().to_bytes());
         Signer1 {
@@ -97,7 +97,7 @@ fn seal(plaintext: &[u8], key: &[u8; 32]) -> (Vec<u8>, Vec<u8>) {
     use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
     let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(*key));
     let mut nonce = [0u8; 12];
-    OsRng.fill_bytes(&mut nonce);
+    SysRng.try_fill_bytes(&mut nonce).expect("OS entropy");
     let sealed = cipher.encrypt(&Nonce::from(nonce), plaintext).unwrap();
     (nonce.to_vec(), sealed)
 }

@@ -2,7 +2,7 @@
 name = "tamga"
 version = "0.6.2"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 description = "Official Rust SDK for Tamga. Integrate license activation, offline verification, and machine management into your Rust applications."
 repository = "https://github.com/tamga-sh/tamga-rust"
@@ -16,12 +16,21 @@ categories = ["api-bindings", "cryptography", "authentication"]
 all-features = true
 
 [features]
-default = ["rustls-tls"]
+default = ["rustls-tls", "hardware-fingerprint"]
 rustls-tls = ["reqwest/rustls-tls"]
 native-tls = ["reqwest/native-tls"]
 # Optional synchronous wrapper around the async `Client`, for callers that
 # cannot or do not want to depend on a Tokio runtime directly.
 blocking = []
+# Hardware fingerprint detection (`fingerprint::hardware`). On by default; the
+# Windows and macOS readers need the platform bindings below, so a build that
+# never calls the detector can switch the feature off and drop them. Linux
+# needs nothing beyond `std`.
+hardware-fingerprint = [
+    "dep:windows-sys",
+    "dep:objc2-core-foundation",
+    "dep:objc2-io-kit",
+]
 
 [dependencies]
 # --- Transport ---
@@ -52,17 +61,49 @@ ed25519-dalek = "3"
 # crate is banned outright via deny.toml `bans.deny`.
 aws-lc-rs = "1"
 aes-gcm = "0.11"
-hkdf = "0.12"
-sha2 = "0.10"
+hkdf = "0.13"
+sha2 = "0.11"
 # Zeroizes derived symmetric keys on drop (hkdf.rs) so key
 # material doesn't sit in memory longer than necessary. Zero-dependency,
 # RustCrypto-maintained, MIT/Apache-2.0 -- the de facto standard for this
 # in the Rust crypto ecosystem, already a near-universal transitive
 # dependency of crates like aes-gcm itself.
-zeroize = "1"
+zeroize = "1.9"
 # Constant-time comparison of the licence key a plain `.lic` carries with the one the
 # caller holds. Already in the tree through ed25519-dalek.
 subtle = "2"
+
+# --- Hardware fingerprint platform bindings (target-gated, behind the feature) ---
+# Raw Win32 bindings: GetSystemFirmwareTable, DeviceIoControl, GetAdaptersAddresses and the
+# registry. MIT OR Apache-2.0, MSRV 1.85 (the crate as a whole needs 1.89).
+[target.'cfg(windows)'.dependencies.windows-sys]
+version = "0.101"
+optional = true
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_SystemInformation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_System_Registry",
+]
+
+# IOKit and CoreFoundation bindings generated from the Apple SDK headers. Zlib OR Apache-2.0 OR MIT.
+[target.'cfg(target_os = "macos")'.dependencies.objc2-core-foundation]
+version = "0.3"
+optional = true
+default-features = false
+features = ["std", "CFBase", "CFString", "CFDictionary"]
+
+[target.'cfg(target_os = "macos")'.dependencies.objc2-io-kit]
+version = "0.3"
+optional = true
+default-features = false
+features = ["std", "libc", "objc2"]
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util", "macros", "rt-multi-thread"] }
@@ -71,10 +112,14 @@ proptest = "1"
 insta = { version = "1", features = ["json"] }
 # Test-only: generating fresh Ed25519 keypairs for crypto unit tests
 # (production code only ever verifies, never generates, keys).
-rand = "0.8"
+rand = { version = "0.10", default-features = false, features = ["sys_rng"] }
 
 # macOS: incremental caches and unpacked split-debuginfo grew target/ to hundreds of GB
 # (one dep-graph per test binary, ~400k loose .o files, each slowing every process launch).
 [profile.dev]
 incremental = false
 split-debuginfo = "off"
+
+[[example]]
+name = "machine_fingerprint"
+required-features = ["hardware-fingerprint"]

@@ -86,6 +86,8 @@
 
 mod signed;
 
+use crate::fingerprint::FingerprintInput;
+
 /// Configuration for a [`Client`].
 ///
 /// Build via [`ClientConfig::builder`]. `account_id` and `host` are always
@@ -965,6 +967,47 @@ impl Client {
         .await
     }
 
+    /// A [`Detector`](crate::fingerprint::hardware::Detector) namespaced by
+    /// this client's account id, for when the defaults of
+    /// [`Self::detect_fingerprint`] need adjusting (a pinned source, OS-install
+    /// ids).
+    ///
+    /// # Errors
+    ///
+    /// [`DetectError::InvalidNamespace`](crate::fingerprint::hardware::DetectError::InvalidNamespace)
+    /// when the configured account id is a slug rather than the account UUID.
+    /// A slug is refused on purpose — see that variant; build the detector from
+    /// the UUID with
+    /// [`Detector::new`](crate::fingerprint::hardware::Detector::new) instead.
+    #[cfg(feature = "hardware-fingerprint")]
+    pub fn detector(
+        &self,
+    ) -> Result<crate::fingerprint::hardware::Detector, crate::fingerprint::hardware::DetectError>
+    {
+        crate::fingerprint::hardware::Detector::new(&self.config.account_id)
+    }
+
+    /// Detects this machine's hardware fingerprint with the default order,
+    /// namespaced by the configured account id.
+    ///
+    /// Blocking and a few milliseconds long; inside an async runtime call it
+    /// through `tokio::task::spawn_blocking`. Pass the result to
+    /// [`Self::activate_machine`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::detector`] and
+    /// [`Detector::detect`](crate::fingerprint::hardware::Detector::detect).
+    #[cfg(feature = "hardware-fingerprint")]
+    pub fn detect_fingerprint(
+        &self,
+    ) -> Result<
+        crate::fingerprint::hardware::HardwareFingerprint,
+        crate::fingerprint::hardware::DetectError,
+    > {
+        self.detector()?.detect()
+    }
+
     /// `POST /machines` — registers a machine against `license_id`.
     ///
     /// Unique per `(account_id, license_id, fingerprint)` — a duplicate
@@ -1060,15 +1103,31 @@ impl Client {
     ///
     /// Any other creation failure — `409 FINGERPRINT_TAKEN`, `401`, `403` —
     /// propagates unchanged.
+    ///
+    /// **`fingerprint`** is anything that converts to a [`FingerprintInput`]:
+    /// a `&str`, `String` or `&String` (a custom fingerprint, typically from
+    /// [`crate::fingerprint::compute`]) or a
+    /// [`HardwareFingerprint`](crate::fingerprint::hardware::HardwareFingerprint)
+    /// from [`Self::detect_fingerprint`]. Either way the SDK writes a
+    /// descriptor of it to `metadata.fingerprint` (see [`FingerprintInput`]),
+    /// merged into `opts.metadata`. **The `fingerprint` metadata key is
+    /// reserved:** if `opts.metadata` already holds one the call fails before
+    /// anything is sent, with an [`crate::TamgaError::Api`] whose code is
+    /// `FINGERPRINT_METADATA_RESERVED`.
     pub async fn activate_machine(
         &self,
         license_id: uuid::Uuid,
-        fingerprint: &str,
+        fingerprint: impl Into<FingerprintInput>,
         opts: CreateMachineOptions,
         scope: Option<crate::models::validation::ScopeObject>,
         _auto_delete_on_overage: bool,
     ) -> Result<crate::models::validation::ValidationResult, crate::TamgaError> {
-        let machine = match self.create_machine(license_id, fingerprint, opts).await {
+        let fingerprint = fingerprint.into();
+        let opts = with_fingerprint_metadata(&fingerprint, opts)?;
+        let machine = match self
+            .create_machine(license_id, fingerprint.value(), opts)
+            .await
+        {
             Ok(machine) => machine,
             Err(err) => return Err(self.refuse_create_time_limit(err)),
         };
@@ -2037,16 +2096,21 @@ impl Client {
     pub async fn activate_machine_idempotent(
         &self,
         license_id: uuid::Uuid,
-        fingerprint: &str,
+        fingerprint: impl Into<FingerprintInput>,
         opts: CreateMachineOptions,
         scope: Option<crate::models::validation::ScopeObject>,
         _auto_delete_on_overage: bool,
     ) -> Result<MachineActivation, crate::TamgaError> {
-        let (machine, reused) = match self.create_machine(license_id, fingerprint, opts).await {
+        let fingerprint = fingerprint.into();
+        let opts = with_fingerprint_metadata(&fingerprint, opts)?;
+        let (machine, reused) = match self
+            .create_machine(license_id, fingerprint.value(), opts)
+            .await
+        {
             Ok(machine) => (machine, false),
             Err(err) if matches!(err, crate::TamgaError::FingerprintTaken(_)) => {
                 match self
-                    .find_machine_by_fingerprint(license_id, fingerprint)
+                    .find_machine_by_fingerprint(license_id, fingerprint.value())
                     .await?
                 {
                     Some(existing) => (existing, true),
@@ -2953,6 +3017,25 @@ pub enum UpgradeCheck {
     /// latest version" to a customer whose licence quietly stopped receiving
     /// builds is how a renewal conversation never happens.
     NoUpdateOffered,
+}
+
+/// `opts` with the fingerprint descriptor merged into its metadata, or the
+/// refusal as a client-side error.
+///
+/// There is no `TamgaError` variant for a usage error and adding one would
+/// break exhaustive matches, so the refusal is an `Api` error built locally:
+/// `status` is `"0"` (no HTTP exchange happened) and `id` is `"client"`.
+fn with_fingerprint_metadata(
+    fingerprint: &FingerprintInput,
+    opts: CreateMachineOptions,
+) -> Result<CreateMachineOptions, crate::TamgaError> {
+    let metadata = fingerprint
+        .merge_metadata(opts.metadata)
+        .map_err(crate::TamgaError::from_metadata_refusal)?;
+    Ok(CreateMachineOptions {
+        metadata: Some(metadata),
+        ..opts
+    })
 }
 
 /// Optional attributes for [`Client::create_machine`]/

@@ -8,8 +8,8 @@
 
 use base64::Engine as _;
 use ed25519_dalek::{Signer, SigningKey};
-use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::rngs::SysRng;
+use rand::TryRng;
 use tamga::checkout::machine_file::verify_machine_file;
 use tamga::models::policy::LicenseScheme;
 use tamga::transport::AuthTransport;
@@ -21,7 +21,7 @@ const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STA
 
 fn gen_keypair() -> ([u8; 32], SigningKey) {
     let mut secret = [0u8; 32];
-    OsRng.fill_bytes(&mut secret);
+    SysRng.try_fill_bytes(&mut secret).expect("OS entropy");
     let signing_key = SigningKey::from_bytes(&secret);
     (signing_key.verifying_key().to_bytes(), signing_key)
 }

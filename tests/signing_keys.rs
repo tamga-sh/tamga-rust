@@ -36,10 +36,10 @@ fn client(server: &MockServer) -> Client {
 }
 
 fn gen_key() -> (SigningKey, String) {
-    use rand::rngs::OsRng;
-    use rand::RngCore;
+    use rand::rngs::SysRng;
+    use rand::TryRng;
     let mut secret = [0u8; 32];
-    OsRng.fill_bytes(&mut secret);
+    SysRng.try_fill_bytes(&mut secret).expect("OS entropy");
     let signing_key = SigningKey::from_bytes(&secret);
     let public_b64 = B64.encode(signing_key.verifying_key().to_bytes());
     (signing_key, public_b64)

@@ -14,11 +14,14 @@ verification, and machine management into your Rust applications.
 cargo add tamga
 ```
 
-The crate is published under the bare name `tamga`. It targets Rust 1.85 or
+The crate is published under the bare name `tamga`. It targets Rust 1.89 or
 later (`rust-version` in `Cargo.toml`, enforced by a dedicated MSRV job in CI).
-1.85 is the measured floor, not a round number: the RustCrypto 0.11 crates
-(`aes-gcm`, via `block-buffer`) are edition 2024, which Cargo 1.84 cannot even
-download.
+1.89 is the measured floor, not a round number: `aes` 0.9.4 and `uuid` 1.29.3
+need 1.89 and `sha2` 0.11.3 needs 1.88, and a consumer on 1.88 fails to build
+(measured, see CONTRIBUTING.md). Releases before 0.7.0 built on 1.85; 0.7.0
+raised the floor because of the dependency versions the hardware-fingerprint
+release moved to. A dependency's own requirement can rise later, so the MSRV job
+pins the lockfile it checks.
 
 TLS backend is selectable: `rustls-tls` is on by default, `native-tls` is
 available instead.
@@ -172,6 +175,178 @@ println!("now at {}", updated.attributes.current_value);
 // `decrement_entitlement_usage`/`reset_entitlement_usage` are the other two
 // actions in the same family — see `TamgaError::MeterLimitExceeded` for the
 // `422` a caller hits once `current_value` would cross `max_value`.
+```
+
+## Machine fingerprints
+
+A machine's fingerprint is what the server counts a seat by. There are two ways
+to get one, and they are not interchangeable.
+
+**Hardware fingerprint** (`tamga::fingerprint::hardware`, feature
+`hardware-fingerprint`, on by default). The SDK reads the machine, picks **one**
+identifier by a fixed order, and hashes it with your Tamga account UUID:
+
+```rust
+use tamga::client::CreateMachineOptions;
+
+// `detect_fingerprint` namespaces by the client's account id, which must be the
+// account UUID. It is blocking and takes a few milliseconds; inside an async
+// runtime run it on the blocking pool.
+let client_for_detect = client.clone();
+let fingerprint = tokio::task::spawn_blocking(move || client_for_detect.detect_fingerprint())
+    .await??;
+println!("{} via {}", fingerprint.value(), fingerprint.source());
+
+client
+    .activate_machine(license_id, &fingerprint, CreateMachineOptions::default(), None, false)
+    .await?;
+```
+
+**Custom fingerprint** (`tamga::fingerprint::compute`). You choose the
+components yourself and pass the resulting string to `activate_machine`. Use it
+where the machine has no stable hardware identity of its own: containers and
+Kubernetes (use a deployment id), auto-scaled fleets, CI runners, and per-user
+licensing. A hardware read inside a container sees the host's SMBIOS, or
+nothing, and would give every container on a host one seat.
+
+Either way, activation writes a descriptor to the machine's
+`metadata.fingerprint` (`{"scheme": "tamga-hw-v1", "source": "...", "strength":
+"..."}`, or `{"scheme": "custom"}`) so the server can tell how strong the
+fingerprint is. The key `fingerprint` in your own `CreateMachineOptions::metadata`
+is therefore reserved: `activate_machine` refuses it with an `Api` error coded
+`FINGERPRINT_METADATA_RESERVED` before sending anything.
+
+### Sources
+
+| Label | Strength | Where | Readable without root (research) |
+|---|---|---|---|
+| `smbios-system-uuid` | `hardware` | Windows (default), Linux (pinned only) | Windows yes; Linux usually **no** (`product_uuid` is `0400`; a GitHub-hosted runner could read it, a typical unprivileged account cannot) |
+| `smbios-serial` | `hardware` | Windows, macOS, Linux (pinned only) | Windows, macOS yes; Linux no |
+| `platform-uuid` | `hardware` | macOS | yes |
+| `boot-disk-serial` | `hardware` | Linux, Windows | yes, if the disk reports a serial (many VM disks do not) |
+| `permanent-mac` | `hardware-weak` | Linux, Windows | yes |
+| `os-machine-id` | `os-install` | all (opt in) | yes |
+
+The last column is the design research (checked on a Linux VM as an unprivileged
+user), not something this crate's CI proves. In particular the Windows and macOS
+"yes" entries were not measured for an unprivileged account: the GitHub-hosted
+Windows runner's user is an administrator, so a green CI run there does not show
+that a standard user can read them. A source that cannot be read reports
+`permission-denied` instead of failing silently.
+
+Default order, the first usable source wins: Windows `smbios-system-uuid`,
+`smbios-serial`, `boot-disk-serial`, `permanent-mac`; macOS `platform-uuid`,
+`smbios-serial`; Linux `boot-disk-serial`, `permanent-mac`. Anything else
+(WebAssembly, the BSDs) has nothing to try: detection fails with
+`DetectError::NoUsableSource` whose attempts list is empty and whose
+`reason()` is `not-on-this-platform`. When sources were tried and none is usable,
+`NoUsableSource` lists every source tried, in order, with its reason
+(`not-on-this-platform`, `permission-denied`, `missing`, `placeholder`,
+`io-error`); there is no silent fallback.
+
+`permanent-mac` is `hardware-weak` by design. On Windows a virtual Ethernet
+adapter (Hyper-V, VMware, TAP) reports the same adapter type as a physical one
+and **may be selected**, so a machine with such adapters can see its fingerprint
+change when the adapter set does; pin a stronger source where one is available.
+
+An unprivileged process in a VMware VM may find only a MAC address: a disk with
+no serial leaves `permanent-mac`, which is `hardware-weak`. VMware's
+`disk.EnableUUID=TRUE` gives the disks serials.
+
+### Root Linux services
+
+The Linux default never reads SMBIOS: `/sys/class/dmi/id/product_uuid` is
+readable by root only, and a fingerprint that depended on who ran the process
+would differ between a root run and a user run of the same program. A service
+that runs as root and wants it pins it:
+
+```rust
+use tamga::fingerprint::hardware::{Detector, Source};
+
+let fingerprint = Detector::new("0198a3b1-7c4e-7d21-8f3a-2b6c5d9e1a40")?
+    .sources([Source::SmbiosSystemUuid])
+    .detect()?;
+```
+
+### Pin the source you first used
+
+1. On first activation, store `fingerprint.source().label()` in your config.
+2. From then on detect with the saved source. A saved label this version does not
+   know (a config written by a newer SDK, or edited by hand) is not a reason to
+   panic; fall back to the default order or report it:
+
+   ```rust
+   let detector = Detector::new(account_uuid)?;
+   let detector = match Source::from_label(&saved) {
+       Some(source) => detector.sources([source]),
+       None => detector, // unknown label: default order
+   };
+   ```
+
+   `detect` refuses a pin that is empty, lists a source twice, or lists
+   `os-machine-id` without `allow_os_install_ids(true)` with
+   `DetectError::InvalidOptions`, before reading anything: a saved
+   `os-machine-id` label needs the opt-in again.
+
+That stops a later source switch (a disk that gains a serial, say) from changing
+the fingerprint. It does not weaken clone resistance: the value is re-read from
+the hardware every time.
+
+### OS-install ids are refused by default
+
+`/etc/machine-id` and the Windows `MachineGuid` are written by the OS installer
+and are **copied with a disk image**, so a cloned machine keeps the fingerprint
+and the seat. `os-machine-id` is therefore only tried after
+`Detector::allow_os_install_ids(true)`, and the result then reports strength
+`os-install`.
+
+### Adopting detection on an installed base
+
+Nothing here changes a fingerprint that is already registered: the server stores
+the string exactly as before and `compute` is unchanged. The one way to break an
+existing activation is to start sending a **different value** for a machine that
+is already activated: the server then sees a new machine, takes a second seat,
+and `MACHINE_LIMIT_EXCEEDED` follows on a full licence.
+
+1. **Existing installs keep their stored fingerprint.** Do not replace it with
+   `detect()` output on upgrade. Persist the fingerprint you activated with, and
+   reuse it.
+2. **Use `detect()` for new activations only.**
+3. **If you must migrate an installed base** (to close the cloning hole for
+   machines already in the field), activate the new fingerprint first and delete
+   the old machine after it succeeds, so the licence never drops to zero seats.
+   This briefly needs one free seat: raise the overage allowance or release a
+   seat beforehand.
+4. **The SDK never rewrites or "upgrades" a fingerprint silently**, and
+   `detect()` never reads a stored one. The fingerprint is always your explicit
+   input.
+
+### Offline caveat
+
+A cached `.mach` file lets a cloned machine run offline until the file's `exp`,
+and the server never hears of it. Give cached files a bounded `ttl`, 7 to 30
+days for example.
+
+### Privacy
+
+Only a SHA-256 over the scheme, your account UUID, the source label and the value
+leaves the machine. The same machine gets one fingerprint across all of one
+vendor's products and different ones for different vendors. The raw serial or
+UUID is never logged, never part of any `Debug` or error text, and never written
+to disk; `Debug` of a result shows the source and strength only.
+
+### Limits
+
+A patched binary can send any string: this protects against casual imaging and
+cloning and against integration mistakes, not against a determined attacker. A
+hypervisor clone that keeps the SMBIOS UUID shares the fingerprint. Both need a
+non-exportable, attestable key (TPM or Secure Enclave), which is a separate
+piece of work.
+
+Run the bundled example to see what a machine yields:
+
+```bash
+cargo run --example machine_fingerprint -- <account-uuid>
 ```
 
 ## Secure integration checklist

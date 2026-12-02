@@ -698,6 +698,39 @@ impl TamgaError {
         TamgaError::Http(scrub_url(err))
     }
 
+    /// A refused activation metadata merge as a client-side
+    /// [`TamgaError::Api`]: nothing was sent, so `status` is `"0"` and `id`
+    /// is `"client"`.
+    ///
+    /// `TamgaError` is not `#[non_exhaustive]`, so a dedicated variant would
+    /// break callers' exhaustive matches; this reuses `Api` with a code of its
+    /// own.
+    pub(crate) fn from_metadata_refusal(err: FingerprintError) -> Self {
+        // Exhaustive on purpose: a new `FingerprintError` variant must choose its
+        // own code here instead of inheriting one by accident.
+        let code = match err {
+            FingerprintError::ReservedMetadataKey => "FINGERPRINT_METADATA_RESERVED",
+            FingerprintError::MetadataNotAnObject => "METADATA_NOT_AN_OBJECT",
+            // `compute` refusals never reach this function today.
+            FingerprintError::NoComponents
+            | FingerprintError::EmptyLabel
+            | FingerprintError::InvalidLabel { .. }
+            | FingerprintError::DuplicateLabel { .. }
+            | FingerprintError::ControlCharacterInValue { .. } => "FINGERPRINT_INVALID",
+        };
+        TamgaError::Api(Box::new(JsonApiError {
+            id: "client".to_owned(),
+            status: "0".to_owned(),
+            code: code.to_owned(),
+            title: "Invalid activation metadata".to_owned(),
+            detail: err.to_string(),
+            source: Some(JsonApiErrorSource {
+                pointer: Some("/data/attributes/metadata".to_owned()),
+            }),
+            meta: None,
+        }))
+    }
+
     /// The underlying JSON:API error object, for any variant that carries
     /// one. `None` for the transport (`Http`, `Json`), rate-limit and
     /// offline-verification variants, which never have a server error body.
@@ -980,6 +1013,18 @@ pub enum FingerprintError {
         /// echoed — it is caller-chosen machine identity material.
         label: String,
     },
+    /// The caller's own metadata already holds the `fingerprint` key, which
+    /// the SDK reserves for the descriptor it writes on activation
+    /// ([`crate::fingerprint::FingerprintInput`]).
+    ///
+    /// Refused instead of overwritten (which would hide the caller's value)
+    /// or dropped (which would lose it silently). Rename the caller's key.
+    #[error("metadata key \"fingerprint\" is reserved for the SDK's fingerprint descriptor")]
+    ReservedMetadataKey,
+    /// The caller's metadata is a JSON value other than an object, so the
+    /// reserved `fingerprint` key cannot be added to it.
+    #[error("activation metadata must be a JSON object")]
+    MetadataNotAnObject,
 }
 
 /// Failures from [`crate::Client::download_artifact`], which spans two
@@ -1052,6 +1097,35 @@ pub enum ArtifactDownloadError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_metadata_refusal_has_its_own_client_side_code() {
+        use super::{FingerprintError, TamgaError};
+
+        let code = |err: FingerprintError| {
+            let error = TamgaError::from_metadata_refusal(err);
+            let api = error.json_api_error().expect("an Api error");
+            (api.code.clone(), api.id.clone(), api.status.clone())
+        };
+        let client = |code: &str| (code.to_owned(), "client".to_owned(), "0".to_owned());
+        assert_eq!(
+            code(FingerprintError::ReservedMetadataKey),
+            client("FINGERPRINT_METADATA_RESERVED")
+        );
+        assert_eq!(
+            code(FingerprintError::MetadataNotAnObject),
+            client("METADATA_NOT_AN_OBJECT")
+        );
+        for other in [
+            FingerprintError::NoComponents,
+            FingerprintError::EmptyLabel,
+            FingerprintError::InvalidLabel { label: "x".into() },
+            FingerprintError::DuplicateLabel { label: "x".into() },
+            FingerprintError::ControlCharacterInValue { label: "x".into() },
+        ] {
+            assert_eq!(code(other), client("FINGERPRINT_INVALID"));
+        }
+    }
+
     use super::*;
 
     #[test]
