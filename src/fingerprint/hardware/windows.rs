@@ -44,7 +44,7 @@ use windows_sys::Win32::System::SystemInformation::{
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use zeroize::Zeroizing;
 
-use super::windows_buffers::AdapterInfo;
+use super::windows_buffers::{registry_string, AdapterInfo};
 use super::windows_reader::WindowsSystem;
 use super::Unavailable;
 
@@ -476,14 +476,7 @@ fn read_machine_guid() -> Result<Zeroizing<String>, Unavailable> {
     if value_type != REG_SZ {
         return Err(Unavailable::Missing);
     }
-    let used = (size as usize).min(data.len());
-    let units: Zeroizing<Vec<u16>> = Zeroizing::new(
-        data[..used]
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-            .take_while(|unit| *unit != 0)
-            .collect(),
-    );
-    let text = String::from_utf16(&units).map_err(|_| Unavailable::Missing)?;
-    Ok(Zeroizing::new(text))
+    // The OS reports how many bytes it wrote; `registry_string` bounds the read
+    // by it and refuses a value with an embedded NUL or invalid text.
+    registry_string(&data, size as usize)
 }

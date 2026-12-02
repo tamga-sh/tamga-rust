@@ -414,4 +414,44 @@ mod tests {
             assert_eq!(device_numbers(bad), Err(Unavailable::Missing));
         }
     }
+
+    /// A host with many mounts has a `mountinfo` far over 64 KiB; capping it at
+    /// the identifier-file bound would silently lose the `/` line and fall back
+    /// to a weaker source, so it is read in full.
+    #[test]
+    fn a_mountinfo_over_100_kb_is_read_in_full() {
+        let scratch = Scratch::new("mountinfo");
+        let mut text = String::new();
+        for index in 0..2500 {
+            text.push_str(&format!(
+                "{} 28 0:{} / /var/lib/containers/storage/overlay/{index:0>64}/merged rw,relatime - overlay overlay rw\n",
+                100 + index,
+                100 + index
+            ));
+        }
+        text.push_str("28 1 8:1 / / rw,relatime shared:1 - ext4 /dev/root rw\n");
+        assert!(text.len() > 100_000, "{} bytes", text.len());
+        let proc_self = scratch.0.join("proc/self");
+        fs::create_dir_all(&proc_self).unwrap();
+        fs::write(proc_self.join("mountinfo"), &text).unwrap();
+
+        let reader = LinuxReader::at(&scratch.0);
+        assert_eq!(reader.root_device().as_deref(), Ok("8:1"));
+    }
+
+    #[test]
+    fn a_mountinfo_over_its_own_bound_is_an_io_error() {
+        let scratch = Scratch::new("mountinfo-huge");
+        let proc_self = scratch.0.join("proc/self");
+        fs::create_dir_all(&proc_self).unwrap();
+        fs::write(
+            proc_self.join("mountinfo"),
+            vec![b'x'; usize::try_from(MAX_MOUNTINFO_BYTES).unwrap() + 1],
+        )
+        .unwrap();
+        assert_eq!(
+            LinuxReader::at(&scratch.0).root_device().unwrap_err(),
+            Unavailable::IoError { os_code: None }
+        );
+    }
 }

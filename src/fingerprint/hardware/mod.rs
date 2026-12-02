@@ -986,10 +986,20 @@ mod tests {
             Unavailable::from_io(&Error::from(ErrorKind::NotFound)),
             Unavailable::Missing
         );
-        assert_eq!(
-            Unavailable::from_io(&Error::from_raw_os_error(5)),
-            Unavailable::IoError { os_code: Some(5) }
-        );
+        // OS error numbers mean different things on Unix and Windows (5 is EIO
+        // on one and ACCESS_DENIED on the other), so the expectation follows
+        // the kind the standard library reports for each code.
+        for code in [1, 5, 33, 87, 1167] {
+            let err = Error::from_raw_os_error(code);
+            let expected = match err.kind() {
+                ErrorKind::PermissionDenied => Unavailable::PermissionDenied,
+                ErrorKind::NotFound => Unavailable::Missing,
+                _ => Unavailable::IoError {
+                    os_code: Some(code),
+                },
+            };
+            assert_eq!(Unavailable::from_io(&err), expected, "os error {code}");
+        }
         assert_eq!(
             Unavailable::from_io(&Error::other("secret-path-or-value")),
             Unavailable::IoError { os_code: None }

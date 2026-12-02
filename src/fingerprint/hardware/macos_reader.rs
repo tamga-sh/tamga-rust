@@ -136,4 +136,57 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn text_with_a_nul_or_non_ascii_is_missing_never_truncated() {
+        let reader = MacosReader(Fake(vec![
+            (
+                "IOPlatformUUID",
+                Ok("4C4C4544-0042-3510-8039-B7C04F59\u{0}D32"),
+            ),
+            ("IOPlatformSerialNumber", Ok("C02\u{0}XY1")),
+        ]));
+        assert_eq!(
+            reader.read(Source::PlatformUuid).unwrap_err(),
+            Unavailable::Missing
+        );
+        assert_eq!(
+            reader.read(Source::SmbiosSerial).unwrap_err(),
+            Unavailable::Missing
+        );
+
+        let non_ascii = MacosReader(Fake(vec![("IOPlatformSerialNumber", Ok("C02\u{e9}XY1"))]));
+        assert_eq!(
+            non_ascii.read(Source::SmbiosSerial).unwrap_err(),
+            Unavailable::Missing
+        );
+    }
+
+    /// Failure paths carry reasons, never the text that was read.
+    #[test]
+    fn failure_paths_never_print_a_raw_value() {
+        use crate::fingerprint::hardware::Detector;
+
+        let reader = MacosReader(Fake(vec![
+            ("IOPlatformUUID", Ok("SECRETMARK-not-a-uuid")),
+            ("IOPlatformSerialNumber", Ok("SECRETMARK\u{1}")),
+        ]));
+        let detector = Detector::new("0198a3b1-7c4e-7d21-8f3a-2b6c5d9e1a40")
+            .unwrap()
+            .allow_os_install_ids(true);
+        let err = detector.detect_with(&reader).unwrap_err();
+        for text in [
+            format!("{err}"),
+            format!("{err:?}"),
+            format!("{detector:?}"),
+        ] {
+            assert!(!text.contains("SECRETMARK"), "{text}");
+        }
+        assert_eq!(
+            err.to_string(),
+            "no usable hardware fingerprint source: platform-uuid=missing, \
+             smbios-serial=missing, os-machine-id=not-on-this-platform"
+        );
+        assert!(std::error::Error::source(&err).is_none());
+    }
 }

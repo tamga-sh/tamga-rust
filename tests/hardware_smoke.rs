@@ -87,3 +87,51 @@ fn a_pinned_source_from_another_platform_is_not_on_this_platform() {
         );
     }
 }
+
+/// Reads each source on its own, twice, and prints what it returned so the CI
+/// log shows which sources this runner can actually read. A source that reads
+/// must read identically both times; one that does not must say why.
+#[test]
+fn every_source_reports_a_stable_result() {
+    for source in [
+        Source::SmbiosSystemUuid,
+        Source::SmbiosSerial,
+        Source::PlatformUuid,
+        Source::BootDiskSerial,
+        Source::PermanentMac,
+        Source::OsMachineId,
+    ] {
+        let read = || {
+            detector()
+                .sources([source])
+                .allow_os_install_ids(true)
+                .detect()
+        };
+        let (first, second) = (read(), read());
+        match (&first, &second) {
+            (Ok(a), Ok(b)) => {
+                assert_eq!(a.value(), b.value(), "{source}");
+                println!("SOURCE {source}: read");
+            }
+            (
+                Err(DetectError::NoUsableSource { tried: a }),
+                Err(DetectError::NoUsableSource { tried: b }),
+            ) => {
+                assert_eq!(a, b, "{source}");
+                assert_eq!(a.len(), 1, "{source}");
+                println!("SOURCE {source}: {}", a[0].1);
+            }
+            other => panic!("{source}: two reads disagreed: {other:?}"),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_macos_runner_reads_its_platform_uuid() {
+    let found = detector()
+        .sources([Source::PlatformUuid])
+        .detect()
+        .expect("IOPlatformUUID should be readable on a macOS runner");
+    assert_eq!(found.source(), Source::PlatformUuid);
+}

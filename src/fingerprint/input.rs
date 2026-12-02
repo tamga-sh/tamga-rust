@@ -168,7 +168,16 @@ mod tests {
     #[test]
     fn non_object_metadata_is_refused() {
         let input = FingerprintInput::from("abc");
-        for bad in [json!([1]), json!("x"), json!(7), json!(true)] {
+        for bad in [
+            json!([1]),
+            json!([]),
+            json!("x"),
+            json!(""),
+            json!(7),
+            json!(0),
+            json!(true),
+            json!(false),
+        ] {
             assert_eq!(
                 input.merge_metadata(Some(bad)),
                 Err(FingerprintError::MetadataNotAnObject)

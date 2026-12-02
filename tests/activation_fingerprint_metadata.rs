@@ -190,19 +190,33 @@ async fn the_idempotent_variant_writes_and_guards_the_same_key() {
 }
 
 #[tokio::test]
-async fn non_object_metadata_is_refused_with_its_own_code() {
+async fn non_object_metadata_is_refused_with_its_own_code_before_any_request() {
     let server = server().await;
-    let err = client(&server)
-        .activate_machine(
-            LICENSE.parse().unwrap(),
-            "fp-abc123",
-            options_with(json!(["x"])),
-            None,
-            false,
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(err, TamgaError::Api(ref api) if api.code == "METADATA_NOT_AN_OBJECT"));
+    for bad in [
+        json!(["x"]),
+        json!([]),
+        json!("fingerprint"),
+        json!(""),
+        json!(7),
+        json!(0),
+        json!(true),
+    ] {
+        let err = client(&server)
+            .activate_machine(
+                LICENSE.parse().unwrap(),
+                "fp-abc123",
+                options_with(bad.clone()),
+                None,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, TamgaError::Api(ref api) if api.code == "METADATA_NOT_AN_OBJECT"),
+            "{bad}: {err:?}"
+        );
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
 }
 
 #[cfg(feature = "hardware-fingerprint")]

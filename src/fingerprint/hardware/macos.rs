@@ -8,6 +8,11 @@
 //! Every IOKit handle and CoreFoundation object is released on every path:
 //! the service handle by [`Service`]'s `Drop`, the CF objects by
 //! `CFRetained`'s.
+//!
+//! Limit of the wiping: the text this file hands on is copied into a
+//! `Zeroizing` string and wiped when dropped, but CoreFoundation owns the
+//! `CFString` it was copied from, and formatting it goes through a small stack
+//! buffer inside the framework. Neither can be wiped from here.
 
 #![allow(unsafe_code)]
 

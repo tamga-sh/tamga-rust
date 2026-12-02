@@ -110,6 +110,34 @@ pub(super) fn select_mac(adapters: &[AdapterInfo]) -> Reading {
     }
 }
 
+/// The text of a `REG_SZ` value: the first `size` bytes of `data`, as UTF-16LE.
+///
+/// A registry string is NUL-terminated, and may be stored without a terminator
+/// or with several, so trailing NUL units are dropped. A NUL left *inside* the
+/// text, an odd trailing byte, or text that is not valid UTF-16 is `missing`:
+/// truncating at the first NUL would turn a corrupt value into a
+/// plausible-looking shorter one.
+pub(super) fn registry_string(data: &[u8], size: usize) -> Result<Zeroizing<String>, Unavailable> {
+    let data = data.get(..size).ok_or(Unavailable::Missing)?;
+    if data.len() % 2 != 0 {
+        return Err(Unavailable::Missing);
+    }
+    let mut units: Zeroizing<Vec<u16>> = Zeroizing::new(
+        data.chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect(),
+    );
+    while units.last() == Some(&0) {
+        units.pop();
+    }
+    if units.contains(&0) {
+        return Err(Unavailable::Missing);
+    }
+    String::from_utf16(&units)
+        .map(Zeroizing::new)
+        .map_err(|_| Unavailable::Missing)
+}
+
 /// `MachineGuid` as text, normalised as a machine id.
 pub(super) fn machine_guid(text: &Zeroizing<String>) -> Reading {
     normalise::machine_id(text.as_bytes()).and_then(gate)
@@ -121,8 +149,86 @@ mod tests {
 
     use super::*;
 
+    fn utf16(text: &str, terminators: usize) -> Vec<u8> {
+        text.encode_utf16()
+            .chain(std::iter::repeat_n(0u16, terminators))
+            .flat_map(u16::to_le_bytes)
+            .collect()
+    }
+
+    #[test]
+    fn a_registry_string_drops_trailing_terminators_only() {
+        for terminators in 0..3 {
+            let data = utf16("abc-123", terminators);
+            let text = registry_string(&data, data.len()).unwrap();
+            assert_eq!(text.as_str(), "abc-123");
+        }
+        // The reported size, not the buffer length, bounds the read.
+        let mut data = utf16("abc", 1);
+        data.extend(utf16("tail", 1));
+        assert_eq!(registry_string(&data, 8).unwrap().as_str(), "abc");
+    }
+
+    #[test]
+    fn a_registry_string_with_an_embedded_nul_is_missing_not_truncated() {
+        let mut data = utf16("abc", 1);
+        data.extend(utf16("def", 1));
+        assert_eq!(
+            registry_string(&data, data.len()).unwrap_err(),
+            Unavailable::Missing
+        );
+    }
+
+    #[test]
+    fn a_registry_string_that_is_not_valid_text_is_missing() {
+        // A lone surrogate is not valid UTF-16.
+        let lone_surrogate = 0xd800u16.to_le_bytes().to_vec();
+        assert_eq!(
+            registry_string(&lone_surrogate, 2).unwrap_err(),
+            Unavailable::Missing
+        );
+        // An odd number of bytes cannot be UTF-16.
+        assert_eq!(
+            registry_string(&[0x41, 0, 0x42], 3).unwrap_err(),
+            Unavailable::Missing
+        );
+        // A size beyond the buffer is a lie from the OS.
+        assert_eq!(
+            registry_string(&[0x41, 0], 9).unwrap_err(),
+            Unavailable::Missing
+        );
+        // An empty value has nothing to use.
+        let empty = utf16("", 1);
+        assert_eq!(
+            machine_guid(&registry_string(&empty, empty.len()).unwrap()).unwrap_err(),
+            Unavailable::Missing
+        );
+    }
+
+    #[test]
+    fn a_guid_with_a_non_ascii_character_is_missing() {
+        let data = utf16("6a1b2c3d-\u{00e9}", 1);
+        let text = registry_string(&data, data.len()).unwrap();
+        assert_eq!(machine_guid(&text).unwrap_err(), Unavailable::Missing);
+    }
+
+    #[test]
+    fn no_adapters_at_all_is_missing() {
+        assert_eq!(select_mac(&[]).unwrap_err(), Unavailable::Missing);
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(2048))]
+
+        #[test]
+        fn a_registry_buffer_never_panics_and_never_carries_a_nul(
+            data in proptest::collection::vec(any::<u8>(), 0..64),
+            size in 0usize..80,
+        ) {
+            if let Ok(text) = registry_string(&data, size) {
+                prop_assert!(!text.contains('\0'));
+            }
+        }
 
         #[test]
         fn a_descriptor_buffer_never_panics_and_yields_printable_text(

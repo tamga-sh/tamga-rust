@@ -300,4 +300,82 @@ mod tests {
         assert_eq!(order.last(), Some(&Source::OsMachineId));
         assert!(!order.contains(&Source::PlatformUuid));
     }
+
+    #[test]
+    fn no_adapters_at_all_reads_as_missing() {
+        let mut fake = Fake::healthy();
+        fake.adapters = Ok(vec![]);
+        assert_eq!(
+            read(&fake, Source::PermanentMac).unwrap_err(),
+            Unavailable::Missing
+        );
+    }
+
+    /// Raw values that every reader rejects, each carrying a recognisable
+    /// marker. Whatever the failure path prints must not contain it.
+    #[test]
+    fn failure_paths_never_print_a_raw_value() {
+        use crate::fingerprint::hardware::Detector;
+
+        const MARK: &str = "SECRETMARK";
+        let mut fake = Fake::healthy();
+        // Control character inside the system and baseboard serials.
+        fake.firmware = Ok(firmware(
+            &format!("{MARK}\u{1}x"),
+            &format!("{MARK}\u{7f}y"),
+        ));
+        // A disk serial with a non-ASCII byte.
+        let mut disk = descriptor(MARK);
+        let end = disk.len() - 1;
+        disk.insert(end, 0xe9);
+        fake.descriptor = Ok(disk);
+        // An adapter whose address is the wrong length.
+        fake.adapters = Ok(vec![AdapterInfo {
+            name: MARK.as_bytes().to_vec(),
+            if_type: 6,
+            address: Zeroizing::new(MARK.as_bytes().to_vec()),
+        }]);
+        // A failing registry read.
+        fake.guid = Err(Unavailable::IoError { os_code: Some(5) });
+        let reader = WindowsReader(&fake);
+
+        // The firmware's UUID is fine, so pin the sources whose raw values are bad.
+        let detector = Detector::new("0198a3b1-7c4e-7d21-8f3a-2b6c5d9e1a40")
+            .unwrap()
+            .sources([
+                Source::SmbiosSerial,
+                Source::BootDiskSerial,
+                Source::PermanentMac,
+                Source::OsMachineId,
+            ])
+            .allow_os_install_ids(true);
+        let err = detector.detect_with(&reader).unwrap_err();
+        for text in [
+            format!("{err}"),
+            format!("{err:?}"),
+            format!("{detector:?}"),
+        ] {
+            assert!(!text.contains(MARK), "{text}");
+        }
+        assert!(std::error::Error::source(&err).is_none());
+        assert!(err.to_string().contains("smbios-serial=missing"));
+        assert!(err.to_string().contains("boot-disk-serial=missing"));
+        assert!(err.to_string().contains("permanent-mac=missing"));
+        assert!(err
+            .to_string()
+            .contains("os-machine-id=io-error (os error 5)"));
+    }
+
+    #[test]
+    fn a_guid_with_a_nul_or_non_ascii_is_missing_not_truncated() {
+        let mut fake = Fake::healthy();
+        for bad in ["6a1b2c3d\u{0}ffff", "6a1b2c3d-\u{e9}", ""] {
+            fake.guid = Ok(bad);
+            assert_eq!(
+                read(&fake, Source::OsMachineId).unwrap_err(),
+                Unavailable::Missing,
+                "{bad:?}"
+            );
+        }
+    }
 }
