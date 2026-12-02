@@ -668,8 +668,8 @@ fn check_entitlements(
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
-    use rand::rngs::OsRng;
-    use rand::RngCore;
+    use rand::rngs::SysRng;
+    use rand::TryRng;
 
     const B64_TEST: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
     const POLICY_ID: &str = "01936f3e-0000-7000-8000-00000000c001";
@@ -677,7 +677,7 @@ mod tests {
 
     fn gen_keypair() -> ([u8; 32], SigningKey) {
         let mut secret = [0u8; 32];
-        OsRng.fill_bytes(&mut secret);
+        SysRng.try_fill_bytes(&mut secret).expect("OS entropy");
         let signing_key = SigningKey::from_bytes(&secret);
         (signing_key.verifying_key().to_bytes(), signing_key)
     }
@@ -698,10 +698,12 @@ mod tests {
             Some(key) => {
                 use aes_gcm::aead::Aead;
                 use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
-                use rand::{rngs::OsRng as AeadOsRng, RngCore as _};
+                use rand::{rngs::SysRng as AeadOsRng, TryRng as _};
                 let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(*key));
                 let mut nonce_bytes = [0u8; 12];
-                AeadOsRng.fill_bytes(&mut nonce_bytes);
+                AeadOsRng
+                    .try_fill_bytes(&mut nonce_bytes)
+                    .expect("OS entropy");
                 let nonce = Nonce::from(nonce_bytes);
                 let ciphertext_and_tag = cipher.encrypt(&nonce, payload_json.as_bytes()).unwrap();
                 let mut out = nonce_bytes.to_vec();
@@ -921,10 +923,12 @@ mod tests {
         let mut enc_bytes = {
             use aes_gcm::aead::Aead;
             use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
-            use rand::{rngs::OsRng as AeadOsRng, RngCore as _};
+            use rand::{rngs::SysRng as AeadOsRng, TryRng as _};
             let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(*enc_key));
             let mut nonce_bytes = [0u8; 12];
-            AeadOsRng.fill_bytes(&mut nonce_bytes);
+            AeadOsRng
+                .try_fill_bytes(&mut nonce_bytes)
+                .expect("OS entropy");
             let nonce = Nonce::from(nonce_bytes);
             let ciphertext_and_tag = cipher
                 .encrypt(&nonce, representative_payload_json().as_bytes())
