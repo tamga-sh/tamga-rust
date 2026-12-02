@@ -42,7 +42,10 @@ fn detection_is_stable_or_explains_every_source() {
             Err(DetectError::NoUsableSource { tried: a }),
             Err(DetectError::NoUsableSource { tried: b }),
         ) => {
-            assert!(!a.is_empty(), "a failure must list the sources it tried");
+            assert!(
+                !a.is_empty() || !cfg!(any(target_os = "linux", target_os = "macos", windows)),
+                "a failure on a supported OS must list the sources it tried"
+            );
             assert_eq!(a, b, "two failed reads must fail the same way");
             assert!(a.iter().all(|(source, _)| *source != Source::OsMachineId));
             for (source, reason) in a {

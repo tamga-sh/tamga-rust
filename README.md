@@ -227,11 +227,17 @@ is therefore reserved: `activate_machine` refuses it with an `Api` error coded
 Default order, the first usable source wins: Windows `smbios-system-uuid`,
 `smbios-serial`, `boot-disk-serial`, `permanent-mac`; macOS `platform-uuid`,
 `smbios-serial`; Linux `boot-disk-serial`, `permanent-mac`. Anything else
-(browsers via WebAssembly, mobile, the BSDs) has no source and detection fails
-with `not-on-this-platform`. When nothing is usable you get
-`DetectError::NoUsableSource` listing every source tried with its reason
+(WebAssembly, the BSDs) has nothing to try: detection fails with
+`DetectError::NoUsableSource` whose attempts list is empty and whose
+`reason()` is `not-on-this-platform`. When sources were tried and none is usable,
+`NoUsableSource` lists every source tried, in order, with its reason
 (`not-on-this-platform`, `permission-denied`, `missing`, `placeholder`,
 `io-error`); there is no silent fallback.
+
+`permanent-mac` is `hardware-weak` by design. On Windows a virtual Ethernet
+adapter (Hyper-V, VMware, TAP) reports the same adapter type as a physical one
+and **may be selected**, so a machine with such adapters can see its fingerprint
+change when the adapter set does; pin a stronger source where one is available.
 
 An unprivileged process in a VMware VM may find only a MAC address: a disk with
 no serial leaves `permanent-mac`, which is `hardware-weak`. VMware's
@@ -256,6 +262,10 @@ let fingerprint = Detector::new("0198a3b1-7c4e-7d21-8f3a-2b6c5d9e1a40")?
 
 1. On first activation, store `fingerprint.source().label()` in your config.
 2. From then on detect with `.sources([Source::from_label(&saved).unwrap()])`.
+   `detect` refuses a pin that is empty, lists a source twice, or lists
+   `os-machine-id` without `allow_os_install_ids(true)` with
+   `DetectError::InvalidOptions`, before reading anything: a saved
+   `os-machine-id` label needs the opt-in again.
 
 That stops a later source switch (a disk that gains a serial, say) from changing
 the fingerprint. It does not weaken clone resistance: the value is re-read from
@@ -268,6 +278,27 @@ and are **copied with a disk image**, so a cloned machine keeps the fingerprint
 and the seat. `os-machine-id` is therefore only tried after
 `Detector::allow_os_install_ids(true)`, and the result then reports strength
 `os-install`.
+
+### Adopting detection on an installed base
+
+Nothing here changes a fingerprint that is already registered: the server stores
+the string exactly as before and `compute` is unchanged. The one way to break an
+existing activation is to start sending a **different value** for a machine that
+is already activated: the server then sees a new machine, takes a second seat,
+and `MACHINE_LIMIT_EXCEEDED` follows on a full licence.
+
+1. **Existing installs keep their stored fingerprint.** Do not replace it with
+   `detect()` output on upgrade. Persist the fingerprint you activated with, and
+   reuse it.
+2. **Use `detect()` for new activations only.**
+3. **If you must migrate an installed base** (to close the cloning hole for
+   machines already in the field), activate the new fingerprint first and delete
+   the old machine after it succeeds, so the licence never drops to zero seats.
+   This briefly needs one free seat: raise the overage allowance or release a
+   seat beforehand.
+4. **The SDK never rewrites or "upgrades" a fingerprint silently**, and
+   `detect()` never reads a stored one. The fingerprint is always your explicit
+   input.
 
 ### Offline caveat
 

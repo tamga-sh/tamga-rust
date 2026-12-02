@@ -258,20 +258,51 @@ impl fmt::Display for Unavailable {
 
 /// Why [`Detector::detect`] (or [`Detector::new`]) failed. The text never
 /// contains a value read from the machine.
+///
+/// [`DetectError::InvalidNamespace`] and [`DetectError::InvalidOptions`] are
+/// raised before anything is read, in that order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DetectError {
     /// The namespace is not a lowercase hyphenated UUID (`8-4-4-4-12`).
     ///
     /// A slug is refused on purpose: one app hashing the slug and another the
-    /// UUID would split one machine into two seats. If the client's account id
-    /// is a slug, pass the UUID explicitly.
+    /// UUID would split one machine into two seats. An uppercase UUID is
+    /// refused too, never silently lowercased, so an integration mistake is
+    /// not hidden. If the client's account id is a slug, pass the UUID
+    /// explicitly.
     InvalidNamespace,
+    /// The pin given to [`Detector::sources`] is unusable: empty, listing a
+    /// source twice, or listing [`Source::OsMachineId`] while
+    /// [`Detector::allow_os_install_ids`] is off. The opt-in cannot be
+    /// bypassed by a pin, so a saved `os-machine-id` label needs the opt-in
+    /// again.
+    InvalidOptions,
     /// No source produced a value.
+    ///
+    /// `tried` lists every source tried, in order, with its reason. It is
+    /// **empty** when the platform has nothing to try (anything other than
+    /// Windows, macOS and Linux); [`DetectError::reason`] is then
+    /// [`Unavailable::NotOnThisPlatform`].
     NoUsableSource {
         /// Every source that was tried, in order, with its reason.
         tried: Vec<(Source, Unavailable)>,
     },
+}
+
+impl DetectError {
+    /// The reason carried by the error itself rather than by a source:
+    /// [`Unavailable::NotOnThisPlatform`] when no source was tried at all,
+    /// `None` otherwise.
+    #[must_use]
+    pub fn reason(&self) -> Option<Unavailable> {
+        match self {
+            DetectError::NoUsableSource { tried } if tried.is_empty() => {
+                Some(Unavailable::NotOnThisPlatform)
+            }
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for DetectError {
@@ -280,6 +311,13 @@ impl fmt::Display for DetectError {
             DetectError::InvalidNamespace => f.write_str(
                 "invalid-namespace: the namespace must be a lowercase hyphenated account UUID",
             ),
+            DetectError::InvalidOptions => f.write_str(
+                "invalid-options: the pinned sources must be non-empty and free of duplicates, \
+                 and os-machine-id needs allow_os_install_ids",
+            ),
+            DetectError::NoUsableSource { tried } if tried.is_empty() => {
+                f.write_str("no usable hardware fingerprint source: not-on-this-platform")
+            }
             DetectError::NoUsableSource { tried } => {
                 f.write_str("no usable hardware fingerprint source")?;
                 for (index, (source, reason)) in tried.iter().enumerate() {
@@ -418,19 +456,16 @@ impl Detector {
     }
 
     /// Replaces the default order: only these sources are tried, in this
-    /// order (a repeated source is tried once).
+    /// order.
     ///
-    /// A pinned [`Source::OsMachineId`] is still refused unless
-    /// [`Self::allow_os_install_ids`] is set too.
+    /// [`Self::detect`] refuses the pin with [`DetectError::InvalidOptions`],
+    /// before reading anything, when it is empty, lists a source twice, or
+    /// lists [`Source::OsMachineId`] without [`Self::allow_os_install_ids`].
+    /// A source that does not exist on this platform is not an options error:
+    /// it is tried and reported as [`Unavailable::NotOnThisPlatform`].
     #[must_use]
     pub fn sources(mut self, sources: impl IntoIterator<Item = Source>) -> Self {
-        let mut pinned: Vec<Source> = Vec::new();
-        for source in sources {
-            if !pinned.contains(&source) {
-                pinned.push(source);
-            }
-        }
-        self.pinned = Some(pinned);
+        self.pinned = Some(sources.into_iter().collect());
         self
     }
 
@@ -464,7 +499,9 @@ impl Detector {
         &self,
         reader: &dyn Reader,
     ) -> Result<HardwareFingerprint, DetectError> {
-        let order = self.order(reader);
+        // The namespace was checked when the detector was built; the pin is
+        // checked here, before the first read.
+        let order = self.order(reader)?;
         let mut tried = Vec::with_capacity(order.len());
         for source in order {
             match self.fingerprint_of(reader, source) {
@@ -475,14 +512,28 @@ impl Detector {
         Err(DetectError::NoUsableSource { tried })
     }
 
-    fn order(&self, reader: &dyn Reader) -> Vec<Source> {
-        let base: Vec<Source> = match &self.pinned {
-            Some(pinned) => pinned.clone(),
-            None => reader.default_order().to_vec(),
-        };
-        base.into_iter()
-            .filter(|source| self.allow_os_install_ids || *source != Source::OsMachineId)
-            .collect()
+    /// The sources to try, in order.
+    fn order(&self, reader: &dyn Reader) -> Result<Vec<Source>, DetectError> {
+        match &self.pinned {
+            Some(pinned) => {
+                let has_duplicate = pinned
+                    .iter()
+                    .enumerate()
+                    .any(|(index, source)| pinned[..index].contains(source));
+                let refused_os_id =
+                    !self.allow_os_install_ids && pinned.contains(&Source::OsMachineId);
+                if pinned.is_empty() || has_duplicate || refused_os_id {
+                    return Err(DetectError::InvalidOptions);
+                }
+                Ok(pinned.clone())
+            }
+            None => Ok(reader
+                .default_order()
+                .iter()
+                .copied()
+                .filter(|source| self.allow_os_install_ids || *source != Source::OsMachineId)
+                .collect()),
+        }
     }
 
     fn fingerprint_of(
@@ -521,13 +572,14 @@ pub(crate) trait Reader {
     fn read(&self, source: Source) -> Result<Zeroizing<String>, Unavailable>;
 }
 
-/// The reader for platforms with no hardware source (browsers, mobile, BSDs):
-/// every source is `not-on-this-platform`.
+/// The reader for platforms with no hardware source (BSDs, WebAssembly, ...):
+/// there is nothing to try by default, and a pinned source is
+/// `not-on-this-platform`.
 struct Unsupported;
 
 impl Reader for Unsupported {
     fn default_order(&self) -> &'static [Source] {
-        &Source::ALL
+        &[]
     }
 
     fn read(&self, _source: Source) -> Result<Zeroizing<String>, Unavailable> {
@@ -695,10 +747,14 @@ mod tests {
     }
 
     #[test]
-    fn a_pinned_os_machine_id_still_needs_the_opt_in() {
+    fn a_pinned_os_machine_id_without_the_opt_in_is_invalid_options_before_any_read() {
         let reader = Fake::new(LINUX_LIKE, &[(Source::OsMachineId, Ok("0123"))]);
         let pinned = Detector::new(NS).unwrap().sources([Source::OsMachineId]);
-        assert!(pinned.detect_with(&reader).is_err());
+        assert_eq!(
+            pinned.detect_with(&reader),
+            Err(DetectError::InvalidOptions)
+        );
+        assert!(reader.asked.borrow().is_empty());
         assert!(pinned
             .allow_os_install_ids(true)
             .detect_with(&reader)
@@ -706,22 +762,58 @@ mod tests {
     }
 
     #[test]
-    fn a_repeated_pinned_source_is_tried_once() {
+    fn an_os_machine_id_hidden_among_other_pinned_sources_is_still_refused() {
+        let reader = Fake::new(LINUX_LIKE, &[(Source::BootDiskSerial, Ok("SN-1"))]);
+        let result = Detector::new(NS)
+            .unwrap()
+            .sources([Source::BootDiskSerial, Source::OsMachineId])
+            .detect_with(&reader);
+        assert_eq!(result, Err(DetectError::InvalidOptions));
+        assert!(reader.asked.borrow().is_empty());
+    }
+
+    #[test]
+    fn an_empty_or_duplicated_pin_is_invalid_options_before_any_read() {
         let reader = Fake::new(
             LINUX_LIKE,
-            &[(Source::PermanentMac, Err(Unavailable::Missing))],
+            &[(Source::PermanentMac, Ok("aa:bb:cc:dd:ee:ff"))],
         );
+        for pin in [
+            vec![],
+            vec![Source::PermanentMac, Source::PermanentMac],
+            vec![
+                Source::PermanentMac,
+                Source::BootDiskSerial,
+                Source::PermanentMac,
+            ],
+        ] {
+            for allow in [false, true] {
+                let result = Detector::new(NS)
+                    .unwrap()
+                    .sources(pin.clone())
+                    .allow_os_install_ids(allow)
+                    .detect_with(&reader);
+                assert_eq!(result, Err(DetectError::InvalidOptions), "{pin:?} {allow}");
+            }
+        }
+        assert!(reader.asked.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_pinned_source_missing_on_this_platform_is_tried_not_refused() {
+        let reader = Fake::new(LINUX_LIKE, &[]);
         let err = Detector::new(NS)
             .unwrap()
-            .sources([Source::PermanentMac, Source::PermanentMac])
+            .sources([Source::PlatformUuid])
             .detect_with(&reader)
             .unwrap_err();
         assert_eq!(
             err,
             DetectError::NoUsableSource {
-                tried: vec![(Source::PermanentMac, Unavailable::Missing)]
+                tried: vec![(Source::PlatformUuid, Unavailable::NotOnThisPlatform)]
             }
         );
+        assert_eq!(err.reason(), None);
     }
 
     #[test]
@@ -745,19 +837,35 @@ mod tests {
     }
 
     #[test]
-    fn an_unsupported_platform_reports_not_on_this_platform_for_each_source() {
+    fn a_platform_with_nothing_to_try_has_an_empty_attempts_list_and_its_own_reason() {
+        for allow in [false, true] {
+            let err = Detector::new(NS)
+                .unwrap()
+                .allow_os_install_ids(allow)
+                .detect_with(&Unsupported)
+                .unwrap_err();
+            assert_eq!(err, DetectError::NoUsableSource { tried: vec![] });
+            assert_eq!(err.reason(), Some(Unavailable::NotOnThisPlatform));
+            assert_eq!(
+                err.to_string(),
+                "no usable hardware fingerprint source: not-on-this-platform"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pin_on_a_platform_with_nothing_to_try_is_listed_as_not_on_this_platform() {
         let err = Detector::new(NS)
             .unwrap()
-            .allow_os_install_ids(true)
+            .sources([Source::PermanentMac])
             .detect_with(&Unsupported)
             .unwrap_err();
-        let DetectError::NoUsableSource { tried } = err else {
-            panic!("expected NoUsableSource");
-        };
-        assert_eq!(tried.len(), Source::ALL.len());
-        assert!(tried
-            .iter()
-            .all(|(_, reason)| *reason == Unavailable::NotOnThisPlatform));
+        assert_eq!(
+            err,
+            DetectError::NoUsableSource {
+                tried: vec![(Source::PermanentMac, Unavailable::NotOnThisPlatform)]
+            }
+        );
     }
 
     #[test]
