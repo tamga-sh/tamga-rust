@@ -80,12 +80,36 @@ use zeroize::Zeroizing;
 
 use crate::fingerprint::{compute, FingerprintInput};
 
+// Each reader's parsing code is compiled on every OS in test builds, so its
+// tests run everywhere; outside tests only the modules a platform uses are
+// built, which keeps the unused ones from being dead code.
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+mod normalise;
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+mod placeholder;
+
+#[cfg(any(target_os = "linux", windows, test))]
+mod fallback;
+
 #[cfg(any(target_os = "linux", test))]
 mod linux;
+
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(any(target_os = "macos", test))]
+mod macos_reader;
+
+#[cfg(any(windows, test))]
+mod smbios;
 #[cfg(windows)]
 mod windows;
+
+#[cfg(test)]
+mod vector_tests;
+#[cfg(any(windows, test))]
+mod windows_buffers;
+#[cfg(any(windows, test))]
+mod windows_reader;
 
 /// The scheme string hashed into every detected fingerprint and written to
 /// `metadata.fingerprint.scheme`. Any later change to the rules bumps it.
@@ -234,6 +258,7 @@ impl Unavailable {
     }
 
     /// Classifies a failed read by its `io::ErrorKind`, keeping the OS code.
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn from_io(err: &std::io::Error) -> Self {
         match err.kind() {
             std::io::ErrorKind::PermissionDenied => Unavailable::PermissionDenied,
@@ -542,23 +567,31 @@ impl Detector {
         source: Source,
     ) -> Result<HardwareFingerprint, Unavailable> {
         let value = reader.read(source)?;
-        let hashed = compute([
-            ("scheme", SCHEME),
-            ("ns", self.namespace.as_str()),
-            ("source", source.label()),
-            ("value", value.as_str()),
-        ])
-        // The readers hand back a trimmed value without control characters, so
-        // this is unreachable in practice; if a reader ever breaks that, the
-        // source is unusable, not the process.
-        .map_err(|_| Unavailable::Missing)?;
         Ok(HardwareFingerprint {
-            value: hashed,
+            value: hash(&self.namespace, source, &value)?,
             source,
             strength: source.strength(),
         })
     }
 }
+
+/// `compute` over the scheme, namespace, source label and value.
+fn hash(namespace: &str, source: Source, value: &str) -> Result<String, Unavailable> {
+    compute([
+        ("scheme", SCHEME),
+        ("ns", namespace),
+        ("source", source.label()),
+        ("value", value),
+    ])
+    // The readers hand back a trimmed value without control characters, so
+    // this is unreachable in practice; if a reader ever breaks that, the
+    // source is unusable, not the process.
+    .map_err(|_| Unavailable::Missing)
+}
+
+/// One source's finished result: normalised, checked against the placeholder
+/// list, and wiped when dropped.
+pub(crate) type Reading = Result<Zeroizing<String>, Unavailable>;
 
 /// A platform's way of reading sources. A reader returns the *normalised*
 /// value of a source, already checked against the placeholder list, or the
@@ -569,24 +602,42 @@ pub(crate) trait Reader {
     fn default_order(&self) -> &'static [Source];
 
     /// One source's normalised value. The value is wiped when dropped.
-    fn read(&self, source: Source) -> Result<Zeroizing<String>, Unavailable>;
+    fn read(&self, source: Source) -> Reading;
 }
 
 /// The reader for platforms with no hardware source (BSDs, WebAssembly, ...):
 /// there is nothing to try by default, and a pinned source is
 /// `not-on-this-platform`.
+#[cfg(any(test, not(any(target_os = "linux", target_os = "macos", windows))))]
 struct Unsupported;
 
+#[cfg(any(test, not(any(target_os = "linux", target_os = "macos", windows))))]
 impl Reader for Unsupported {
     fn default_order(&self) -> &'static [Source] {
         &[]
     }
 
-    fn read(&self, _source: Source) -> Result<Zeroizing<String>, Unavailable> {
+    fn read(&self, _source: Source) -> Reading {
         Err(Unavailable::NotOnThisPlatform)
     }
 }
 
+#[cfg(target_os = "linux")]
+fn native_reader() -> impl Reader {
+    linux::LinuxReader::system()
+}
+
+#[cfg(windows)]
+fn native_reader() -> impl Reader {
+    windows_reader::WindowsReader(windows::Win32)
+}
+
+#[cfg(target_os = "macos")]
+fn native_reader() -> impl Reader {
+    macos_reader::MacosReader(macos::IoKit)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn native_reader() -> impl Reader {
     Unsupported
 }
@@ -940,7 +991,7 @@ mod tests {
             Unavailable::IoError { os_code: Some(5) }
         );
         assert_eq!(
-            Unavailable::from_io(&Error::new(ErrorKind::Other, "secret-path-or-value")),
+            Unavailable::from_io(&Error::other("secret-path-or-value")),
             Unavailable::IoError { os_code: None }
         );
     }

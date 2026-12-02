@@ -20,12 +20,8 @@ use objc2_io_kit::{
 };
 use zeroize::Zeroizing;
 
+use super::macos_reader::MacosSystem;
 use super::Unavailable;
-
-/// `IOPlatformUUID`.
-pub(super) const PLATFORM_UUID_KEY: &str = "IOPlatformUUID";
-/// `IOPlatformSerialNumber`.
-pub(super) const PLATFORM_SERIAL_KEY: &str = "IOPlatformSerialNumber";
 
 const PLATFORM_EXPERT_CLASS: &CStr = c"IOPlatformExpertDevice";
 
@@ -88,7 +84,11 @@ impl Drop for Service {
     }
 }
 
-/// The raw text of one `IOPlatformExpertDevice` property.
-pub(super) fn platform_property(key: &str) -> Result<Zeroizing<String>, Unavailable> {
-    Service::platform_expert()?.string_property(key)
+/// The real macOS machine.
+pub(super) struct IoKit;
+
+impl MacosSystem for IoKit {
+    fn platform_property(&self, key: &str) -> Result<Zeroizing<String>, Unavailable> {
+        Service::platform_expert()?.string_property(key)
+    }
 }

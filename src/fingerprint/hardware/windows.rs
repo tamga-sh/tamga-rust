@@ -6,9 +6,9 @@
 //! (lengths, offsets, pointers into the returned buffers) is bound-checked
 //! before it is used.
 //!
-//! This file only *acquires* raw bytes. Walking SMBIOS structures, formatting
-//! a MAC and normalising a serial are the pure functions next to it, which
-//! the tests exercise on every platform.
+//! This file only *acquires* raw bytes and text. Interpreting them (walking
+//! SMBIOS structures, reading a descriptor, picking an adapter, normalising)
+//! is the safe code in `smbios.rs`, `windows_buffers.rs` and `readers.rs`.
 
 #![allow(unsafe_code)]
 
@@ -23,7 +23,7 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
-    GAA_FLAG_SKIP_UNICAST, IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211, IP_ADAPTER_ADDRESSES_LH,
+    IP_ADAPTER_ADDRESSES_LH,
 };
 use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
 use windows_sys::Win32::Storage::FileSystem::{
@@ -32,7 +32,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Ioctl::{
     PropertyStandardQuery, StorageDeviceProperty, DISK_EXTENT, IOCTL_STORAGE_QUERY_PROPERTY,
-    STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY, VOLUME_DISK_EXTENTS,
+    STORAGE_PROPERTY_QUERY, VOLUME_DISK_EXTENTS,
 };
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
@@ -44,14 +44,12 @@ use windows_sys::Win32::System::SystemInformation::{
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use zeroize::Zeroizing;
 
+use super::windows_buffers::AdapterInfo;
+use super::windows_reader::WindowsSystem;
 use super::Unavailable;
 
 /// `'RSMB'`: the raw SMBIOS firmware table provider.
 const RSMB: u32 = u32::from_be_bytes(*b"RSMB");
-
-/// `RawSMBIOSData` is `{ u8 used20, u8 major, u8 minor, u8 dmi_revision,
-/// u32 length }` followed by the table.
-const RAW_SMBIOS_HEADER_LEN: usize = 8;
 
 /// Upper bounds on what the OS may ask this reader to allocate. Real values are
 /// a few KiB; the caps keep a misbehaving driver from steering an allocation.
@@ -59,13 +57,6 @@ const MAX_SMBIOS_BYTES: usize = 1 << 20;
 const MAX_DESCRIPTOR_BYTES: usize = 1 << 16;
 const MAX_ADAPTER_BYTES: usize = 1 << 22;
 const MAX_VOLUME_EXTENTS: usize = 1024;
-
-/// A raw SMBIOS table and the version its header reported.
-pub(super) struct RawSmbios {
-    pub(super) major: u8,
-    pub(super) minor: u8,
-    pub(super) table: Zeroizing<Vec<u8>>,
-}
 
 fn unavailable(code: u32) -> Unavailable {
     match code {
@@ -105,6 +96,13 @@ impl AlignedBuffer {
 
     fn as_mut_ptr(&mut self) -> *mut u8 {
         self.0.as_mut_ptr().cast()
+    }
+
+    /// The first `returned` bytes (what the OS reported writing), clamped to
+    /// the buffer, copied into a wiped-on-drop `Vec`.
+    fn into_returned(self, returned: u32) -> Zeroizing<Vec<u8>> {
+        let used = usize::try_from(returned).map_or(self.len(), |n| n.min(self.len()));
+        Zeroizing::new(self.as_bytes()[..used].to_vec())
     }
 
     fn as_bytes(&self) -> &[u8] {
@@ -164,52 +162,168 @@ impl Drop for Handle {
     }
 }
 
-// ── SMBIOS ───────────────────────────────────────────────────────────────
+// ── The system seam ───────────────────────────────────────────────────────
 
-/// `GetSystemFirmwareTable('RSMB')`, split into version and table.
-pub(super) fn smbios() -> Result<RawSmbios, Unavailable> {
-    // SAFETY: a null buffer with size 0 is the documented way to ask for the
-    // required size.
-    let needed = unsafe { GetSystemFirmwareTable(RSMB, 0, ptr::null_mut(), 0) } as usize;
-    if needed == 0 {
-        return Err(last_error());
-    }
-    if needed > MAX_SMBIOS_BYTES {
-        return Err(Unavailable::Missing);
+/// The real Windows machine.
+pub(super) struct Win32;
+
+impl WindowsSystem for Win32 {
+    fn firmware_table(&self) -> Result<Zeroizing<Vec<u8>>, Unavailable> {
+        // SAFETY: a null buffer with size 0 is the documented way to ask for the
+        // required size.
+        let needed = unsafe { GetSystemFirmwareTable(RSMB, 0, ptr::null_mut(), 0) } as usize;
+        if needed == 0 {
+            return Err(last_error());
+        }
+        if needed > MAX_SMBIOS_BYTES {
+            return Err(Unavailable::Missing);
+        }
+
+        let mut buffer = Zeroizing::new(vec![0u8; needed]);
+        // SAFETY: `buffer` is `needed` writable bytes, and `needed` fits a u32
+        // because it was returned as one.
+        let written =
+            unsafe { GetSystemFirmwareTable(RSMB, 0, buffer.as_mut_ptr(), needed as u32) } as usize;
+        if written == 0 {
+            return Err(last_error());
+        }
+        // The table can have shrunk between the two calls; never hand on more
+        // than the second call reported.
+        let used = written.min(buffer.len());
+        buffer.truncate(used);
+        Ok(buffer)
     }
 
-    let mut buffer = Zeroizing::new(vec![0u8; needed]);
-    // SAFETY: `buffer` is `needed` writable bytes, and `needed` fits a u32
-    // because it was returned as one.
-    let written =
-        unsafe { GetSystemFirmwareTable(RSMB, 0, buffer.as_mut_ptr(), buffer.len() as u32) }
-            as usize;
-    if written == 0 {
-        return Err(last_error());
-    }
-    // The table can have shrunk between the two calls; never read past what
-    // the second call reported.
-    let used = written.min(buffer.len());
-    buffer.truncate(used);
+    fn volume_extents(&self) -> Result<Zeroizing<Vec<u8>>, Unavailable> {
+        let volume = Handle::open_for_query(&format!(r"\\.\{}", system_drive()?))?;
 
-    if buffer.len() < RAW_SMBIOS_HEADER_LEN {
-        return Err(Unavailable::Missing);
+        let mut capacity = 8usize;
+        loop {
+            let bytes =
+                size_of::<VOLUME_DISK_EXTENTS>() + (capacity - 1) * size_of::<DISK_EXTENT>();
+            let mut buffer = AlignedBuffer::new(bytes);
+            let mut returned = 0u32;
+            // SAFETY: `volume.0` is an open handle. The input buffer is absent
+            // (null, 0) as this IOCTL takes none. The output buffer is `bytes`
+            // writable bytes, aligned for `VOLUME_DISK_EXTENTS`, and `returned`
+            // is a valid out-pointer. No OVERLAPPED is passed, so the call is
+            // synchronous.
+            let ok = unsafe {
+                DeviceIoControl(
+                    volume.0,
+                    IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+                    ptr::null(),
+                    0,
+                    buffer.as_mut_ptr().cast::<c_void>(),
+                    bytes as u32,
+                    &mut returned,
+                    ptr::null_mut(),
+                )
+            };
+            if ok != 0 {
+                return Ok(buffer.into_returned(returned));
+            }
+            // SAFETY: only thread-local state is read.
+            let code = unsafe { GetLastError() };
+            if code != ERROR_MORE_DATA {
+                return Err(unavailable(code));
+            }
+            // The extent count is filled in even on this error: grow to fit it.
+            let wanted = buffer.as_bytes().get(..4).map_or(0, |count| {
+                u32::from_le_bytes([count[0], count[1], count[2], count[3]])
+            }) as usize;
+            if wanted <= capacity || wanted > MAX_VOLUME_EXTENTS {
+                return Err(Unavailable::Missing);
+            }
+            capacity = wanted;
+        }
     }
-    let declared = u32::from_le_bytes([buffer[4], buffer[5], buffer[6], buffer[7]]) as usize;
-    let available = buffer.len() - RAW_SMBIOS_HEADER_LEN;
-    // A declared length beyond the bytes actually returned is clamped to them:
-    // the structure walker treats a table that ends early as `missing`.
-    let table_len = declared.min(available);
-    Ok(RawSmbios {
-        major: buffer[1],
-        minor: buffer[2],
-        table: Zeroizing::new(
-            buffer[RAW_SMBIOS_HEADER_LEN..RAW_SMBIOS_HEADER_LEN + table_len].to_vec(),
-        ),
-    })
+
+    fn disk_descriptor(&self, disk: u32) -> Result<Zeroizing<Vec<u8>>, Unavailable> {
+        let disk = Handle::open_for_query(&format!(r"\\.\PhysicalDrive{disk}"))?;
+        let query = STORAGE_PROPERTY_QUERY {
+            PropertyId: StorageDeviceProperty,
+            QueryType: PropertyStandardQuery,
+            AdditionalParameters: [0],
+        };
+
+        let mut capacity = 1024usize;
+        loop {
+            let mut buffer = AlignedBuffer::new(capacity);
+            let mut returned = 0u32;
+            // SAFETY: `disk.0` is an open handle. The input is one
+            // `STORAGE_PROPERTY_QUERY` that lives across the call and the size
+            // passed is its size. The output is `buffer.len()` writable bytes,
+            // aligned for `STORAGE_DEVICE_DESCRIPTOR`, and `returned` is a valid
+            // out-pointer. No OVERLAPPED is passed, so the call is synchronous.
+            let ok = unsafe {
+                DeviceIoControl(
+                    disk.0,
+                    IOCTL_STORAGE_QUERY_PROPERTY,
+                    ptr::from_ref(&query).cast::<c_void>(),
+                    size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+                    buffer.as_mut_ptr().cast::<c_void>(),
+                    buffer.len() as u32,
+                    &mut returned,
+                    ptr::null_mut(),
+                )
+            };
+            if ok != 0 {
+                return Ok(buffer.into_returned(returned));
+            }
+            // SAFETY: only thread-local state is read.
+            let code = unsafe { GetLastError() };
+            if (code != ERROR_INSUFFICIENT_BUFFER && code != ERROR_MORE_DATA)
+                || capacity >= MAX_DESCRIPTOR_BYTES
+            {
+                return Err(unavailable(code));
+            }
+            capacity *= 2;
+        }
+    }
+
+    fn adapters(&self) -> Result<Vec<AdapterInfo>, Unavailable> {
+        // Do not skip unicast addresses and do not include all interfaces:
+        // anycast, multicast and DNS-server lists are the only things dropped.
+        let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+
+        let mut size = 15_000u32;
+        for _ in 0..4 {
+            let mut buffer = AlignedBuffer::new(size as usize);
+            let mut size_io = buffer.len() as u32;
+            // SAFETY: the buffer is `size_io` writable bytes, aligned for
+            // `IP_ADAPTER_ADDRESSES_LH` (it is a `Vec<u64>`), and `size_io` is a
+            // valid in/out pointer. The reserved argument is null.
+            let status = unsafe {
+                GetAdaptersAddresses(
+                    u32::from(AF_UNSPEC),
+                    flags,
+                    ptr::null(),
+                    buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
+                    &mut size_io,
+                )
+            };
+            match status {
+                ERROR_SUCCESS => return Ok(collect_adapters(&buffer)),
+                ERROR_BUFFER_OVERFLOW => {
+                    if size_io as usize > MAX_ADAPTER_BYTES {
+                        return Err(Unavailable::Missing);
+                    }
+                    size = size_io;
+                }
+                other => return Err(unavailable(other)),
+            }
+        }
+        // The adapter list kept growing between calls.
+        Err(Unavailable::IoError {
+            os_code: Some(ERROR_BUFFER_OVERFLOW as i32),
+        })
+    }
+
+    fn machine_guid(&self) -> Result<Zeroizing<String>, Unavailable> {
+        read_machine_guid()
+    }
 }
-
-// ── Boot disk ────────────────────────────────────────────────────────────
 
 /// `X:` for the drive Windows is installed on.
 fn system_drive() -> Result<String, Unavailable> {
@@ -225,239 +339,17 @@ fn system_drive() -> Result<String, Unavailable> {
     }
     // A drive-lettered path starts `X:`; a UNC or odd root has no boot volume
     // this reader can open.
-    match (buffer[0], buffer[1]) {
-        (letter, colon)
-            if colon == u16::from(b':')
-                && u8::try_from(letter).is_ok_and(|byte| byte.is_ascii_alphabetic()) =>
-        {
-            Ok(format!("{}:", letter as u8 as char))
+    match (u8::try_from(buffer[0]), buffer[1]) {
+        (Ok(letter), colon) if colon == u16::from(b':') && letter.is_ascii_alphabetic() => {
+            Ok(format!("{}:", char::from(letter)))
         }
         _ => Err(Unavailable::Missing),
     }
 }
 
-/// The lowest physical disk number under the system volume.
-fn system_disk_number() -> Result<u32, Unavailable> {
-    let volume = Handle::open_for_query(&format!(r"\\.\{}", system_drive()?))?;
-
-    let mut capacity = 8usize;
-    loop {
-        let bytes = size_of::<VOLUME_DISK_EXTENTS>() + (capacity - 1) * size_of::<DISK_EXTENT>();
-        let mut buffer = AlignedBuffer::new(bytes);
-        let mut returned = 0u32;
-        // SAFETY: `volume.0` is an open handle. The input buffer is absent
-        // (null, 0) as this IOCTL takes none. The output buffer is `bytes`
-        // writable bytes, aligned for `VOLUME_DISK_EXTENTS`, and `returned`
-        // is a valid out-pointer. No OVERLAPPED is passed, so the call is
-        // synchronous.
-        let ok = unsafe {
-            DeviceIoControl(
-                volume.0,
-                IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
-                ptr::null(),
-                0,
-                buffer.as_mut_ptr().cast::<c_void>(),
-                bytes as u32,
-                &mut returned,
-                ptr::null_mut(),
-            )
-        };
-        if ok == 0 {
-            // SAFETY: only thread-local state is read.
-            let code = unsafe { GetLastError() };
-            if code == ERROR_MORE_DATA {
-                // The header's count is filled in even on this error.
-                let wanted = extent_count(&buffer, returned as usize)?;
-                if wanted > capacity && wanted <= MAX_VOLUME_EXTENTS {
-                    capacity = wanted;
-                    continue;
-                }
-                return Err(Unavailable::Missing);
-            }
-            return Err(unavailable(code));
-        }
-        return lowest_disk_number(&buffer, returned as usize);
-    }
-}
-
-/// `NumberOfDiskExtents`, read only if the OS reported that many header bytes.
-fn extent_count(buffer: &AlignedBuffer, returned: usize) -> Result<usize, Unavailable> {
-    let header = size_of::<u32>();
-    if returned < header || buffer.len() < header {
-        return Err(Unavailable::Missing);
-    }
-    let bytes = buffer.as_bytes();
-    Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize)
-}
-
-fn lowest_disk_number(buffer: &AlignedBuffer, returned: usize) -> Result<u32, Unavailable> {
-    let count = extent_count(buffer, returned)?;
-    let first = std::mem::offset_of!(VOLUME_DISK_EXTENTS, Extents);
-    let needed = count
-        .checked_mul(size_of::<DISK_EXTENT>())
-        .and_then(|extents| extents.checked_add(first))
-        .ok_or(Unavailable::Missing)?;
-    // Both the OS-reported length and our own allocation bound the read.
-    if count == 0 || needed > returned || needed > buffer.len() {
-        return Err(Unavailable::Missing);
-    }
-    let bytes = buffer.as_bytes();
-    (0..count)
-        .map(|index| {
-            let at = first + index * size_of::<DISK_EXTENT>();
-            // `DiskNumber` is the first field of `DISK_EXTENT`.
-            u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
-        })
-        .min()
-        .ok_or(Unavailable::Missing)
-}
-
-/// The raw serial of the physical disk under the system volume: the bytes of
-/// `STORAGE_DEVICE_DESCRIPTOR`'s serial string, up to its NUL, exactly as the
-/// driver returned them.
-pub(super) fn boot_disk_serial() -> Result<Zeroizing<Vec<u8>>, Unavailable> {
-    let number = system_disk_number()?;
-    let disk = Handle::open_for_query(&format!(r"\\.\PhysicalDrive{number}"))?;
-
-    let query = STORAGE_PROPERTY_QUERY {
-        PropertyId: StorageDeviceProperty,
-        QueryType: PropertyStandardQuery,
-        AdditionalParameters: [0],
-    };
-
-    let mut capacity = 1024usize;
-    loop {
-        let mut buffer = AlignedBuffer::new(capacity);
-        let mut returned = 0u32;
-        // SAFETY: `disk.0` is an open handle. The input is one
-        // `STORAGE_PROPERTY_QUERY` that lives across the call and the size
-        // passed is its size. The output is `buffer.len()` writable bytes,
-        // aligned for `STORAGE_DEVICE_DESCRIPTOR`, and `returned` is a valid
-        // out-pointer. No OVERLAPPED is passed, so the call is synchronous.
-        let ok = unsafe {
-            DeviceIoControl(
-                disk.0,
-                IOCTL_STORAGE_QUERY_PROPERTY,
-                ptr::from_ref(&query).cast::<c_void>(),
-                size_of::<STORAGE_PROPERTY_QUERY>() as u32,
-                buffer.as_mut_ptr().cast::<c_void>(),
-                buffer.len() as u32,
-                &mut returned,
-                ptr::null_mut(),
-            )
-        };
-        if ok == 0 {
-            // SAFETY: only thread-local state is read.
-            let code = unsafe { GetLastError() };
-            if code == ERROR_INSUFFICIENT_BUFFER || code == ERROR_MORE_DATA {
-                let wanted = descriptor_size(&buffer, returned as usize);
-                if wanted > capacity && wanted <= MAX_DESCRIPTOR_BYTES {
-                    capacity = wanted;
-                    continue;
-                }
-                return Err(Unavailable::Missing);
-            }
-            return Err(unavailable(code));
-        }
-        return descriptor_serial(&buffer, returned as usize);
-    }
-}
-
-/// The descriptor's own `Size`, or `0` when the header is not there.
-fn descriptor_size(buffer: &AlignedBuffer, returned: usize) -> usize {
-    let size_at = std::mem::offset_of!(STORAGE_DEVICE_DESCRIPTOR, Size);
-    if returned < size_at + size_of::<u32>() || buffer.len() < size_at + size_of::<u32>() {
-        return 0;
-    }
-    let bytes = buffer.as_bytes();
-    u32::from_le_bytes([
-        bytes[size_at],
-        bytes[size_at + 1],
-        bytes[size_at + 2],
-        bytes[size_at + 3],
-    ]) as usize
-}
-
-fn descriptor_serial(
-    buffer: &AlignedBuffer,
-    returned: usize,
-) -> Result<Zeroizing<Vec<u8>>, Unavailable> {
-    let offset_at = std::mem::offset_of!(STORAGE_DEVICE_DESCRIPTOR, SerialNumberOffset);
-    let limit = returned.min(buffer.len());
-    if limit < offset_at + size_of::<u32>() {
-        return Err(Unavailable::Missing);
-    }
-    let bytes = buffer.as_bytes();
-    let offset = u32::from_le_bytes([
-        bytes[offset_at],
-        bytes[offset_at + 1],
-        bytes[offset_at + 2],
-        bytes[offset_at + 3],
-    ]) as usize;
-    // Offset 0 means the device reports no serial. An offset outside the
-    // returned bytes is a lie from the driver.
-    if offset == 0 || offset >= limit {
-        return Err(Unavailable::Missing);
-    }
-    let tail = &bytes[offset..limit];
-    let end = tail
-        .iter()
-        .position(|byte| *byte == 0)
-        .unwrap_or(tail.len());
-    Ok(Zeroizing::new(tail[..end].to_vec()))
-}
-
-// ── NIC ──────────────────────────────────────────────────────────────────
-
-/// One adapter's name (a GUID string) and hardware address, both raw.
-pub(super) struct Adapter {
-    pub(super) name: Vec<u8>,
-    pub(super) address: Vec<u8>,
-}
-
-/// Ethernet and 802.11 adapters that report a hardware address, from
-/// `GetAdaptersAddresses`. Selection (and the all-zero check) is left to the
-/// caller.
-pub(super) fn adapters() -> Result<Vec<Adapter>, Unavailable> {
-    let flags = GAA_FLAG_SKIP_UNICAST
-        | GAA_FLAG_SKIP_ANYCAST
-        | GAA_FLAG_SKIP_MULTICAST
-        | GAA_FLAG_SKIP_DNS_SERVER;
-
-    let mut size = 15_000u32;
-    for _ in 0..4 {
-        let mut buffer = AlignedBuffer::new(size as usize);
-        let mut size_io = buffer.len() as u32;
-        // SAFETY: the buffer is `size_io` writable bytes, aligned for
-        // `IP_ADAPTER_ADDRESSES_LH` (it is a `Vec<u64>`), and `size_io` is a
-        // valid in/out pointer. The reserved argument is null.
-        let status = unsafe {
-            GetAdaptersAddresses(
-                u32::from(AF_UNSPEC),
-                flags,
-                ptr::null(),
-                buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
-                &mut size_io,
-            )
-        };
-        match status {
-            ERROR_SUCCESS => return Ok(collect_adapters(&buffer)),
-            ERROR_BUFFER_OVERFLOW => {
-                if size_io as usize > MAX_ADAPTER_BYTES {
-                    return Err(Unavailable::Missing);
-                }
-                size = size_io;
-            }
-            other => return Err(unavailable(other)),
-        }
-    }
-    // The adapter list kept growing between calls.
-    Err(Unavailable::IoError {
-        os_code: Some(ERROR_BUFFER_OVERFLOW as i32),
-    })
-}
-
-fn collect_adapters(buffer: &AlignedBuffer) -> Vec<Adapter> {
+/// Every adapter in the list `GetAdaptersAddresses` filled in, as plain data.
+/// Which ones qualify is decided by the safe code in `windows_buffers.rs`.
+fn collect_adapters(buffer: &AlignedBuffer) -> Vec<AdapterInfo> {
     const MAX_ADAPTERS: usize = 4096;
 
     let base = buffer.as_bytes().as_ptr() as usize;
@@ -482,13 +374,12 @@ fn collect_adapters(buffer: &AlignedBuffer) -> Vec<Adapter> {
         // pointers; nothing is mutated.
         let adapter = unsafe { &*node };
 
-        let is_wired_or_wifi =
-            adapter.IfType == IF_TYPE_ETHERNET_CSMACD || adapter.IfType == IF_TYPE_IEEE80211;
         let length = adapter.PhysicalAddressLength as usize;
-        if is_wired_or_wifi && length > 0 && length <= adapter.PhysicalAddress.len() {
+        if length <= adapter.PhysicalAddress.len() {
             if let Some(name) = c_string_inside(adapter.AdapterName, base, end) {
-                found.push(Adapter {
+                found.push(AdapterInfo {
                     name,
+                    if_type: adapter.IfType,
                     address: adapter.PhysicalAddress[..length].to_vec(),
                 });
             }
@@ -512,11 +403,9 @@ fn c_string_inside(name: *mut u8, base: usize, end: usize) -> Option<Vec<u8>> {
     Some(tail[..length].to_vec())
 }
 
-// ── Registry ─────────────────────────────────────────────────────────────
-
 /// `HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid`, read through the 64-bit
 /// registry view so a 32-bit process sees the same value.
-pub(super) fn machine_guid() -> Result<Zeroizing<String>, Unavailable> {
+fn read_machine_guid() -> Result<Zeroizing<String>, Unavailable> {
     const MAX_VALUE_BYTES: u32 = 1024;
 
     let subkey = wide(r"SOFTWARE\Microsoft\Cryptography");

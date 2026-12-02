@@ -49,6 +49,8 @@ tamga-rust/
 │   │                                #   page (offset), release, health
 │   ├── crypto/                      # ed25519, rsa, ecdsa, aes_gcm, hkdf, naive_key — primitives only
 │   ├── checkout/                    # license_file.rs (.lic), machine_file.rs (.mach), options.rs, pair.rs
+│   ├── fingerprint/                 # compute (v1 canonical hash), FingerprintInput, hardware/ (feature
+│   │                                #   `hardware-fingerprint`: Detector + per-OS readers, tamga-hw-v1)
 │   ├── proof.rs                     # v1x0 machine offline proof (deprecated; RSA verify)
 │   ├── proof_v2.rs                  # v2 proof: Ed25519, signed iat + licence/product binding
 │   └── response_signature.rs        # RFC 9421 subset: signed validation replies
@@ -381,6 +383,23 @@ exposed as `Client::check_for_upgrade` — see the first bullet for the trap in 
 - **B3 check order:** signature, encryption, decode, shape, key, product/policy, exp/iat, state,
   entitlements. Entitlements match exactly and case-sensitively. The scope assertion is
   fail-closed (an absent `product_id`/`policy_id` under a set scope is a mismatch).
+
+## Hardware fingerprint (`src/fingerprint/hardware/`)
+
+- Contract and vectors: `docs/plans/2026-12-02-hardware-fingerprint/` in the SDK workspace; the frozen
+  vectors are copied byte for byte into `tests/fixtures/hardware-fingerprint/` (see its `PROVENANCE.md`)
+  and iterated by `vector_tests.rs`. Never edit them: a change bumps the scheme string `tamga-hw-v1`.
+- The crate denies `unsafe_code`; only `windows.rs` and `macos.rs` opt back in, every block with a
+  `SAFETY` comment. They only *acquire* bytes; interpreting them (`smbios.rs`, `windows_buffers.rs`,
+  `windows_reader.rs`, `macos_reader.rs`, `normalise.rs`, `placeholder.rs`) is safe code compiled in test
+  builds on every OS. Parsers take `&[u8]` and judge bytes (ASCII-only rules), never `str::trim` or
+  `to_lowercase`.
+- No subprocess, no raw value in `Debug`/`Display`/errors, no disk caching; raw buffers are `Zeroizing`.
+- Windows and macOS code is only proven by the CI runners of that OS; `cargo check` of a stand-in crate
+  against `x86_64-pc-windows-msvc` catches type errors but nothing else.
+- `activate_machine` writes `metadata.fingerprint` (also for a plain string, as `{"scheme":"custom"}`) and
+  refuses a caller-owned `fingerprint` metadata key. `TamgaError` is not `#[non_exhaustive]`, so that
+  refusal is a client-side `TamgaError::Api` (`FINGERPRINT_METADATA_RESERVED`), not a new variant.
 
 ## Critical Dependency Notes
 
