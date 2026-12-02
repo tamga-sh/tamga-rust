@@ -185,6 +185,23 @@ mod tests {
         }
     }
 
+    /// The caller's own object is consumed by value and a new one is returned:
+    /// a clone kept by the caller is untouched, and the merged object is not the
+    /// descriptor's storage (changing one cannot change the other).
+    #[test]
+    fn merging_never_changes_the_callers_metadata_or_the_stored_descriptor() {
+        let caller = json!({ "team": "core" });
+        let input = FingerprintInput::from("abc");
+        let merged = input.merge_metadata(Some(caller.clone())).unwrap();
+        assert_eq!(caller, json!({ "team": "core" }));
+
+        let mut merged = merged;
+        merged["fingerprint"]["scheme"] = json!("forged");
+        assert_eq!(input.descriptor(), &json!({ "scheme": "custom" }));
+        // The provenance is bound to the value it was built with.
+        assert_eq!(input.value(), "abc");
+    }
+
     #[test]
     fn debug_shows_the_descriptor_and_not_the_value() {
         let shown = format!("{:?}", FingerprintInput::from("super-secret-machine-id"));

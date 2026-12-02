@@ -217,7 +217,7 @@ is therefore reserved: `activate_machine` refuses it with an `Api` error coded
 
 | Label | Strength | Where | Readable without root |
 |---|---|---|---|
-| `smbios-system-uuid` | `hardware` | Windows (default), Linux (pinned only) | Windows yes; Linux **no** (`product_uuid` is `0400`) |
+| `smbios-system-uuid` | `hardware` | Windows (default), Linux (pinned only) | Windows yes; Linux usually **no** (`product_uuid` is `0400`; a GitHub-hosted runner could read it, a typical unprivileged account cannot) |
 | `smbios-serial` | `hardware` | Windows, macOS, Linux (pinned only) | Windows, macOS yes; Linux no |
 | `platform-uuid` | `hardware` | macOS | yes |
 | `boot-disk-serial` | `hardware` | Linux, Windows | yes, if the disk reports a serial (many VM disks do not) |

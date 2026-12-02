@@ -540,4 +540,119 @@ mod tests {
             Unavailable::Missing
         );
     }
+
+    /// mountinfo fields are separated by ASCII spaces only. A path holding a
+    /// non-breaking space (U+00A0) or another Unicode space must not shift the
+    /// fields: a Unicode-aware splitter would lose the `/` line and silently
+    /// skip the boot disk.
+    #[test]
+    fn mountinfo_fields_split_on_ascii_spaces_only() {
+        let scratch = Scratch::new("mountinfo-nbsp");
+        let text = "36 35 8:7 /a\u{a0}b /mnt\u{2003}x rw - ext4 /dev/sda7 rw\n\
+                    36 35 8:1 /a\u{a0}b / rw - ext4 /dev/sda1 rw\n";
+        write(&scratch.0, "proc/self/mountinfo", text);
+        assert_eq!(
+            LinuxReader::at(&scratch.0).root_device().as_deref(),
+            Ok("8:1")
+        );
+    }
+
+    #[test]
+    fn a_root_line_with_a_malformed_device_number_is_missing_not_a_fallback() {
+        let scratch = Scratch::new("mountinfo-bad-device");
+        // The last `/` line wins even though it is malformed; an earlier valid
+        // one must not be used instead.
+        let text = "28 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
+                    29 1 ../..:0 / / rw - ext4 /dev/x rw\n";
+        write(&scratch.0, "proc/self/mountinfo", text);
+        assert_eq!(
+            LinuxReader::at(&scratch.0).root_device().unwrap_err(),
+            Unavailable::Missing
+        );
+    }
+
+    #[test]
+    fn mountinfo_without_a_root_line_or_file_is_missing() {
+        let scratch = Scratch::new("mountinfo-none");
+        assert_eq!(
+            LinuxReader::at(&scratch.0).root_device().unwrap_err(),
+            Unavailable::Missing
+        );
+        write(
+            &scratch.0,
+            "proc/self/mountinfo",
+            "28 1 8:1 / /boot rw - ext4 /dev/sda1 rw\n\nshort\n",
+        );
+        assert_eq!(
+            LinuxReader::at(&scratch.0).root_device().unwrap_err(),
+            Unavailable::Missing
+        );
+    }
+
+    /// An NVMe disk whose udev record cannot be read (EACCES) falls through to
+    /// the controller's `serial` file instead of failing the source.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_udev_record_falls_through_to_the_nvme_serial() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let scratch = Scratch::new("nvme-eacces");
+        let root = &scratch.0;
+        write(
+            root,
+            "proc/self/mountinfo",
+            "28 1 259:0 / / rw - ext4 /dev/nvme0n1 rw\n",
+        );
+        write(root, "sys/devices/pci/nvme/nvme0/nvme0n1/dev", "259:0\n");
+        fs::create_dir_all(root.join("sys/dev/block")).unwrap();
+        std::os::unix::fs::symlink(
+            "../../devices/pci/nvme/nvme0/nvme0n1",
+            root.join("sys/dev/block/259:0"),
+        )
+        .unwrap();
+        write(
+            root,
+            "run/udev/data/b259:0",
+            "E:ID_SERIAL_SHORT=SHOULD-NOT-BE-READ\n",
+        );
+        write(root, "sys/class/nvme/nvme0/serial", "NVME-SERIAL-1\n");
+
+        let udev = root.join("run/udev/data/b259:0");
+        fs::set_permissions(&udev, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::File::open(&udev).is_ok() {
+            // Running as root: the permission bits do not stop the read, so
+            // there is no EACCES to observe.
+            println!("skipped: permissions are not enforced for this user");
+            return;
+        }
+        let reader = LinuxReader::at(root);
+        assert_eq!(
+            reader.read(Source::BootDiskSerial).unwrap().as_str(),
+            "NVME-SERIAL-1"
+        );
+    }
+
+    /// The `dev` file and the mountinfo field both end up in a path under
+    /// `/sys/dev/block` and `/run/udev/data`, so anything that is not
+    /// `digits:digits` is refused before it is joined.
+    #[test]
+    fn a_device_number_that_could_steer_a_path_is_refused() {
+        for hostile in [
+            &b"../../etc:0"[..],
+            b"8:0/../..",
+            b"8:0\n9:9",
+            b"/8:0",
+            b"8:-1",
+            b"8: 0",
+            b"\xff:0",
+            b"8:0\0",
+        ] {
+            assert_eq!(
+                device_numbers(hostile),
+                Err(Unavailable::Missing),
+                "{hostile:?}"
+            );
+        }
+        assert_eq!(device_numbers(b"259:0").as_deref(), Ok("259:0"));
+    }
 }
