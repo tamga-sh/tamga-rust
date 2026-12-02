@@ -260,6 +260,136 @@ pub(super) fn adapter_step(code: u32, required: usize) -> Result<AdapterStep, Un
     }
 }
 
+/// One round of a native call that may need a bigger buffer.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Attempt<T> {
+    /// The call produced its result.
+    Done(T),
+    /// The buffer was too small: call again with this size (or capacity).
+    Retry(usize),
+    /// The call failed for good.
+    Fail(Unavailable),
+}
+
+impl<T> Attempt<T> {
+    /// Transforms a finished result and leaves a retry or a failure as is.
+    pub(super) fn map<U>(self, convert: impl FnOnce(T) -> U) -> Attempt<U> {
+        match self {
+            Attempt::Done(value) => Attempt::Done(convert(value)),
+            Attempt::Retry(size) => Attempt::Retry(size),
+            Attempt::Fail(reason) => Attempt::Fail(reason),
+        }
+    }
+
+    fn from_size(result: Result<usize, Unavailable>) -> Self {
+        result.map_or_else(Attempt::Fail, Attempt::Retry)
+    }
+}
+
+/// Runs `attempt` with a size, growing it as the attempts ask, for at most
+/// `rounds` rounds. Running out of rounds means the answer kept changing
+/// between calls, which is `missing`.
+pub(super) fn with_growth<T>(
+    first: usize,
+    rounds: usize,
+    mut attempt: impl FnMut(usize) -> Attempt<T>,
+) -> Result<T, Unavailable> {
+    let mut size = first;
+    for _ in 0..rounds {
+        match attempt(size) {
+            Attempt::Done(value) => return Ok(value),
+            Attempt::Retry(larger) => size = larger,
+            Attempt::Fail(reason) => return Err(reason),
+        }
+    }
+    Err(Unavailable::Missing)
+}
+
+/// The first `returned` bytes of `bytes` (what the OS reported writing),
+/// clamped to the buffer, copied into a wiped-on-drop `Vec`.
+pub(super) fn returned_bytes(bytes: &[u8], returned: u32) -> Zeroizing<Vec<u8>> {
+    let used = usize::try_from(returned).map_or(bytes.len(), |count| count.min(bytes.len()));
+    Zeroizing::new(bytes[..used].to_vec())
+}
+
+/// The size-only `GetSystemFirmwareTable` call: `0` is a failure named by the
+/// error `code` read straight after it, and a size over the cap is `missing`.
+pub(super) fn firmware_first_size(needed: usize, code: u32) -> Result<usize, Unavailable> {
+    if needed == 0 {
+        Err(win32_reason(code))
+    } else {
+        firmware_size_within_cap(needed)
+    }
+}
+
+/// One `GetSystemFirmwareTable` fill of `buffer`: `0` bytes written is a
+/// failure, more than the buffer held means the table grew (retry with the new
+/// size), anything else is the table, cut to what was written.
+pub(super) fn firmware_attempt(
+    written: usize,
+    code: u32,
+    mut buffer: Zeroizing<Vec<u8>>,
+) -> Attempt<Zeroizing<Vec<u8>>> {
+    if written == 0 {
+        return Attempt::Fail(win32_reason(code));
+    }
+    if let Some(larger) = firmware_size_to_retry(written, buffer.len()) {
+        return Attempt::from_size(firmware_size_within_cap(larger));
+    }
+    buffer.truncate(written);
+    Attempt::Done(buffer)
+}
+
+/// One `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS` round: `ok` is the call's
+/// success, `code` the error read straight after it, `bytes` the output buffer
+/// and `returned` the byte count the call reported.
+pub(super) fn extents_attempt(
+    ok: bool,
+    code: u32,
+    bytes: &[u8],
+    returned: u32,
+    capacity: usize,
+) -> Attempt<Zeroizing<Vec<u8>>> {
+    if ok {
+        return Attempt::Done(returned_bytes(bytes, returned));
+    }
+    Attempt::from_size(extents_capacity_after_failure(
+        code,
+        extent_count_in_header(bytes),
+        capacity,
+    ))
+}
+
+/// One `IOCTL_STORAGE_QUERY_PROPERTY` round, with the same inputs as
+/// [`extents_attempt`]. A success whose descriptor says it wanted more room is
+/// retried with that room.
+pub(super) fn descriptor_attempt(
+    ok: bool,
+    code: u32,
+    bytes: &[u8],
+    returned: u32,
+    capacity: usize,
+) -> Attempt<Zeroizing<Vec<u8>>> {
+    if !ok {
+        return Attempt::from_size(descriptor_capacity_after_failure(code, capacity));
+    }
+    descriptor_capacity_after_success(bytes, capacity).map_or_else(
+        || Attempt::Done(returned_bytes(bytes, returned)),
+        Attempt::Retry,
+    )
+}
+
+/// One `GetAdaptersAddresses` round. `Done(true)` means the list is in the
+/// buffer, `Done(false)` that there are no adapters at all.
+pub(super) fn adapter_attempt(status: u32, required: usize) -> Attempt<bool> {
+    match adapter_step(status, required) {
+        Ok(AdapterStep::Done) => Attempt::Done(true),
+        Ok(AdapterStep::Empty) => Attempt::Done(false),
+        Ok(AdapterStep::Retry(size)) => Attempt::Retry(size),
+        Err(reason) => Attempt::Fail(reason),
+    }
+}
+
 /// `X:` from the first `written` UTF-16 units of the Windows directory path
 /// (`C:\Windows`). A UNC path or one that did not fit has no boot volume this
 /// reader can open.
@@ -288,6 +418,66 @@ pub(super) fn region_fits(
     address.is_multiple_of(align)
         && address >= base
         && address.checked_add(size).is_some_and(|last| last <= end)
+}
+
+/// Test oracle for [`descriptor_serial`]. Written separately from it, straight
+/// from the contract text, so the two can be compared on any input.
+#[cfg(test)]
+/// The NUL-terminated string at
+/// `SerialNumberOffset`, which is `missing` when the offset is below the
+/// 36-byte header or not inside the buffer or the string has no NUL; then
+/// trimmed of ASCII whitespace, `missing` when blank or when any byte is
+/// outside `0x20`-`0x7E`, and a placeholder when it is on the filler list.
+pub(super) fn contract_serial(descriptor: &[u8]) -> Result<String, Unavailable> {
+    const FILLERS: [&str; 13] = [
+        "none",
+        "not specified",
+        "not settable",
+        "not applicable",
+        "n/a",
+        "default string",
+        "to be filled by o.e.m.",
+        "system serial number",
+        "chassis serial number",
+        "base board serial number",
+        "0",
+        "123456789",
+        "0123456789",
+    ];
+    let offset = descriptor
+        .get(24..28)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .and_then(|offset| usize::try_from(offset).ok())
+        .filter(|offset| *offset >= 36 && *offset < descriptor.len())
+        .ok_or(Unavailable::Missing)?;
+    let tail = &descriptor[offset..];
+    let end = tail
+        .iter()
+        .position(|byte| *byte == 0)
+        .ok_or(Unavailable::Missing)?;
+    let text = &tail[..end];
+    let is_space = |byte: &u8| matches!(*byte, b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c);
+    let start = text
+        .iter()
+        .position(|b| !is_space(b))
+        .ok_or(Unavailable::Missing)?;
+    let last = text
+        .iter()
+        .rposition(|b| !is_space(b))
+        .ok_or(Unavailable::Missing)?;
+    let trimmed = &text[start..=last];
+    if !trimmed.iter().all(|byte| (0x20..=0x7e).contains(byte)) {
+        return Err(Unavailable::Missing);
+    }
+    let serial = String::from_utf8(trimmed.to_vec()).map_err(|_| Unavailable::Missing)?;
+    let one_repeated_character = serial.bytes().all(|byte| byte == trimmed[0]);
+    let filler = FILLERS
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(&serial));
+    if one_repeated_character || filler {
+        return Err(Unavailable::Placeholder);
+    }
+    Ok(serial)
 }
 
 #[cfg(test)]
@@ -403,6 +593,235 @@ mod tests {
         buffer[24..28].copy_from_slice(&36u32.to_le_bytes());
         buffer[36..40].copy_from_slice(b"ABC\0");
         assert_eq!(descriptor_serial(&buffer).unwrap().as_str(), "ABC");
+    }
+
+    /// A descriptor with `text` as the serial string at `offset` (bytes between
+    /// the header and the offset stay zero).
+    fn descriptor_with(offset: u32, text: &[u8]) -> Vec<u8> {
+        let at = usize::try_from(offset).unwrap();
+        let mut buffer = vec![0u8; at.max(36)];
+        buffer[24..28].copy_from_slice(&offset.to_le_bytes());
+        buffer.extend_from_slice(text);
+        buffer
+    }
+
+    /// The oracle and the production parser agree on every contract shape.
+    #[test]
+    fn the_descriptor_parser_agrees_with_the_contract_oracle_on_every_shape() {
+        let nul = |text: &[u8]| {
+            let mut bytes = text.to_vec();
+            bytes.push(0);
+            bytes
+        };
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("plain serial", descriptor_with(36, &nul(b"WD-WX1234"))),
+            (
+                "surrounding whitespace",
+                descriptor_with(36, &nul(b" \t SN 1 \r\n")),
+            ),
+            (
+                "blank after trimming",
+                descriptor_with(36, &nul(b" \t\r\n")),
+            ),
+            ("empty string", descriptor_with(36, &nul(b""))),
+            (
+                "no NUL before the end",
+                descriptor_with(36, b"UNTERMINATED"),
+            ),
+            ("control byte", descriptor_with(36, &nul(b"AB\x01CD"))),
+            ("DEL byte", descriptor_with(36, &nul(b"AB\x7fCD"))),
+            ("non-ASCII byte", descriptor_with(36, &nul(b"AB\xe9CD"))),
+            (
+                "filler string",
+                descriptor_with(36, &nul(b"To Be Filled By O.E.M.")),
+            ),
+            ("filler digits", descriptor_with(36, &nul(b"0123456789"))),
+            (
+                "one repeated character",
+                descriptor_with(36, &nul(b"AAAAAAAA")),
+            ),
+            ("single character", descriptor_with(36, &nul(b"X"))),
+            (
+                "two-character unit is real",
+                descriptor_with(36, &nul(b"abab")),
+            ),
+            ("offset 0", descriptor_with(0, &nul(b"SN"))),
+            ("offset below the header", descriptor_with(30, &nul(b"SN"))),
+            ("offset at the buffer end", {
+                let mut buffer = descriptor_with(36, &nul(b"SN"));
+                let len = u32::try_from(buffer.len()).unwrap();
+                buffer[24..28].copy_from_slice(&len.to_le_bytes());
+                buffer
+            }),
+            ("offset past the buffer", {
+                let mut buffer = descriptor_with(36, &nul(b"SN"));
+                buffer[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+                buffer
+            }),
+            ("buffer shorter than the header", vec![0u8; 20]),
+            ("empty buffer", vec![]),
+        ];
+        for (name, buffer) in cases {
+            let production = descriptor_serial(&buffer).map(|serial| serial.to_string());
+            let oracle = contract_serial(&buffer);
+            assert_eq!(production, oracle, "{name}");
+        }
+        // The shapes really are distinct outcomes, not all one reason.
+        let outcomes: Vec<_> = [
+            descriptor_with(36, &[b'S', b'N', 0]),
+            descriptor_with(36, b"x"),
+            descriptor_with(36, &[b'Z', b'Z', b'Z', 0]),
+        ]
+        .iter()
+        .map(|buffer| contract_serial(buffer).map_err(Unavailable::code))
+        .collect();
+        assert_eq!(
+            outcomes,
+            [Ok("SN".to_owned()), Err("missing"), Err("placeholder")]
+        );
+    }
+
+    #[test]
+    fn growth_stops_on_the_first_result_and_follows_each_retry_size() {
+        let mut sizes = Vec::new();
+        let found = with_growth(8, 4, |size| {
+            sizes.push(size);
+            if size < 32 {
+                Attempt::Retry(size * 2)
+            } else {
+                Attempt::Done(size)
+            }
+        });
+        assert_eq!(found, Ok(32));
+        assert_eq!(sizes, [8, 16, 32]);
+    }
+
+    #[test]
+    fn growth_returns_a_failure_at_once_and_gives_up_after_its_rounds() {
+        let mut calls = 0;
+        let failed: Result<u8, _> = with_growth(8, 4, |_| {
+            calls += 1;
+            Attempt::Fail(Unavailable::PermissionDenied)
+        });
+        assert_eq!(failed, Err(Unavailable::PermissionDenied));
+        assert_eq!(calls, 1);
+
+        let mut calls = 0;
+        let exhausted: Result<u8, _> = with_growth(8, 3, |size| {
+            calls += 1;
+            Attempt::Retry(size + 1)
+        });
+        assert_eq!(exhausted, Err(Unavailable::Missing));
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn a_mapped_attempt_keeps_retries_and_failures() {
+        assert_eq!(Attempt::Done(2).map(|n| n + 1), Attempt::Done(3));
+        assert_eq!(Attempt::<u8>::Retry(9).map(|n| n + 1), Attempt::Retry(9));
+        assert_eq!(
+            Attempt::<u8>::Fail(Unavailable::Missing).map(|n| n + 1),
+            Attempt::Fail(Unavailable::Missing)
+        );
+    }
+
+    #[test]
+    fn returned_bytes_never_exceed_the_buffer_or_the_reported_count() {
+        assert_eq!(returned_bytes(&[1, 2, 3, 4], 2).as_slice(), &[1, 2]);
+        assert_eq!(returned_bytes(&[1, 2, 3, 4], 0).as_slice(), &[] as &[u8]);
+        assert_eq!(
+            returned_bytes(&[1, 2, 3, 4], u32::MAX).as_slice(),
+            &[1, 2, 3, 4]
+        );
+    }
+
+    #[test]
+    fn the_firmware_calls_name_their_failures_and_follow_a_grown_table() {
+        // Size query: zero is the failure the error code names.
+        assert_eq!(
+            firmware_first_size(0, 5),
+            Err(Unavailable::PermissionDenied)
+        );
+        assert_eq!(firmware_first_size(64, 0), Ok(64));
+        assert_eq!(
+            firmware_first_size(MAX_SMBIOS_BYTES + 1, 0),
+            Err(Unavailable::Missing)
+        );
+
+        let buffer = || Zeroizing::new(vec![7u8; 8]);
+        assert_eq!(
+            firmware_attempt(0, 122, buffer()),
+            Attempt::Fail(Unavailable::IoError { os_code: Some(122) })
+        );
+        assert_eq!(firmware_attempt(12, 0, buffer()), Attempt::Retry(12));
+        assert_eq!(
+            firmware_attempt(MAX_SMBIOS_BYTES + 1, 0, buffer()),
+            Attempt::Fail(Unavailable::Missing)
+        );
+        assert_eq!(
+            firmware_attempt(5, 0, buffer()).map(|table| table.len()),
+            Attempt::Done(5)
+        );
+    }
+
+    #[test]
+    fn the_extents_call_is_done_grows_on_more_data_or_fails() {
+        let mut bytes = vec![0u8; 16];
+        bytes[0..4].copy_from_slice(&12u32.to_le_bytes());
+        assert_eq!(
+            extents_attempt(true, 0, &bytes, 10, 8).map(|buffer| buffer.len()),
+            Attempt::Done(10)
+        );
+        assert_eq!(
+            extents_attempt(false, 234, &bytes, 0, 8),
+            Attempt::Retry(12)
+        );
+        assert_eq!(
+            extents_attempt(false, 5, &bytes, 0, 8),
+            Attempt::Fail(Unavailable::PermissionDenied)
+        );
+        // More data but no growth to ask for: the count in the header is not larger.
+        assert_eq!(
+            extents_attempt(false, 234, &bytes, 0, 12),
+            Attempt::Fail(Unavailable::Missing)
+        );
+    }
+
+    #[test]
+    fn the_descriptor_call_is_done_grows_by_its_size_or_doubles_on_failure() {
+        let mut bytes = vec![0u8; 8];
+        assert_eq!(
+            descriptor_attempt(true, 0, &bytes, 8, 1024).map(|buffer| buffer.len()),
+            Attempt::Done(8)
+        );
+        bytes[4..8].copy_from_slice(&4096u32.to_le_bytes());
+        assert_eq!(
+            descriptor_attempt(true, 0, &bytes, 8, 1024),
+            Attempt::Retry(4096)
+        );
+        assert_eq!(
+            descriptor_attempt(false, 122, &bytes, 0, 1024),
+            Attempt::Retry(2048)
+        );
+        assert_eq!(
+            descriptor_attempt(false, 5, &bytes, 0, 1024),
+            Attempt::Fail(Unavailable::PermissionDenied)
+        );
+    }
+
+    #[test]
+    fn the_adapter_call_reports_a_list_no_adapters_a_retry_or_a_failure() {
+        assert_eq!(adapter_attempt(0, 0), Attempt::Done(true));
+        assert_eq!(adapter_attempt(232, 0), Attempt::Done(false));
+        assert_eq!(adapter_attempt(111, 20_000), Attempt::Retry(20_000));
+        assert_eq!(
+            adapter_attempt(111, MAX_ADAPTER_BYTES + 1),
+            Attempt::Fail(Unavailable::Missing)
+        );
+        assert_eq!(
+            adapter_attempt(87, 0),
+            Attempt::Fail(Unavailable::IoError { os_code: Some(87) })
+        );
     }
 
     #[test]
@@ -542,10 +961,40 @@ mod tests {
 
         #[test]
         fn a_descriptor_buffer_never_panics_and_yields_printable_text(
-            buffer in proptest::collection::vec(any::<u8>(), 0..200),
+            buffer in prop_oneof![
+                proptest::collection::vec(any::<u8>(), 0..200),
+                ("[A-Za-z0-9 ._-]{1,30}", 0usize..8).prop_map(|(serial, padding)| {
+                    let mut buffer = vec![0u8; 36 + padding];
+                    let offset = u32::try_from(36 + padding).unwrap();
+                    buffer[24..28].copy_from_slice(&offset.to_le_bytes());
+                    buffer.extend(serial.bytes());
+                    buffer.push(0);
+                    buffer
+                }),
+            ],
         ) {
-            prop_assert!(descriptor_serial(&buffer)
-                .map_or(true, |serial| serial.bytes().all(|b| (0x20..=0x7e).contains(&b))));
+            let printable = descriptor_serial(&buffer)
+                .map(|serial| serial.bytes().all(|b| (0x20..=0x7e).contains(&b)));
+            prop_assert!(printable.unwrap_or(true));
+        }
+
+        #[test]
+        fn the_parser_and_the_contract_oracle_agree_on_arbitrary_descriptors(
+            buffer in prop_oneof![
+                proptest::collection::vec(any::<u8>(), 0..120),
+                (proptest::collection::vec(any::<u8>(), 0..24), 24usize..60).prop_map(
+                    |(text, offset)| {
+                        let mut buffer = vec![0u8; 36];
+                        buffer[24..28].copy_from_slice(&u32::try_from(offset).unwrap().to_le_bytes());
+                        buffer.resize(offset.max(36), 0);
+                        buffer.extend(text);
+                        buffer
+                    }
+                ),
+            ],
+        ) {
+            let production = descriptor_serial(&buffer).map(|serial| serial.to_string());
+            prop_assert_eq!(production, contract_serial(&buffer));
         }
 
         #[test]

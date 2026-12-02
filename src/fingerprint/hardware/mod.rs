@@ -106,6 +106,20 @@ mod windows;
 
 #[cfg(test)]
 mod vector_tests;
+
+/// Every way of printing `error` and its causes, for the redaction tests: its
+/// `Display` and `Debug`, then the same for each error in its `source` chain.
+#[cfg(test)]
+pub(super) fn printed_chain(error: &(dyn std::error::Error + 'static)) -> Vec<String> {
+    let mut shown = vec![format!("{error}"), format!("{error:?}")];
+    let mut cause = error.source();
+    while let Some(next) = cause {
+        shown.push(format!("{next}"));
+        shown.push(format!("{next:?}"));
+        cause = next.source();
+    }
+    shown
+}
 #[cfg(any(windows, test))]
 mod windows_buffers;
 #[cfg(any(windows, test))]
@@ -1011,6 +1025,35 @@ mod tests {
         );
     }
 
+    /// The helper the redaction tests use really walks a `source` chain.
+    #[test]
+    fn the_printed_chain_includes_every_cause() {
+        #[derive(Debug)]
+        struct Inner;
+        impl fmt::Display for Inner {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("inner cause")
+            }
+        }
+        impl std::error::Error for Inner {}
+        #[derive(Debug)]
+        struct Outer(Inner);
+        impl fmt::Display for Outer {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("outer failure")
+            }
+        }
+        impl std::error::Error for Outer {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let shown = printed_chain(&Outer(Inner));
+        assert_eq!(shown.len(), 4);
+        assert!(shown[0].contains("outer failure") && shown[2].contains("inner cause"));
+        assert_eq!(printed_chain(&DetectError::InvalidNamespace).len(), 2);
+    }
+
     #[test]
     fn the_options_and_namespace_errors_say_what_to_fix() {
         let namespace = DetectError::InvalidNamespace.to_string();
@@ -1086,16 +1129,16 @@ mod tests {
             ],
         );
         let err = detector.detect_with(&rejected).unwrap_err();
-        let mut shown = vec![format!("{err}"), format!("{err:?}")];
-        if let DetectError::NoUsableSource { tried } = &err {
-            for (source, reason) in tried {
-                shown.push(format!("{source} {source:?} {reason} {reason:?}"));
-            }
-        }
-        let mut cause = std::error::Error::source(&err);
-        while let Some(next) = cause {
-            shown.push(format!("{next} {next:?}"));
-            cause = next.source();
+        let mut shown = printed_chain(&err);
+        // Each reason and source, however they are printed.
+        for (source, reason) in [
+            (Source::BootDiskSerial, Unavailable::Placeholder),
+            (
+                Source::PermanentMac,
+                Unavailable::IoError { os_code: Some(5) },
+            ),
+        ] {
+            shown.push(format!("{source} {source:?} {reason} {reason:?}"));
         }
         for text in shown {
             assert!(!text.contains("SN-RAW-VALUE"), "{text}");

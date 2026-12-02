@@ -106,10 +106,15 @@ fn read_bounded(path: &Path, limit: u64) -> Result<Zeroizing<Vec<u8>>, Unavailab
     if !fs::metadata(path).map_err(io)?.is_file() {
         return Err(not_a_regular_file);
     }
+    // Checked again on the open file (`fstat`), so a path swapped for something
+    // else after the `stat` is still refused.
     let file = fs::File::open(path).map_err(io)?;
-    if !file.metadata().map_err(io)?.is_file() {
-        return Err(not_a_regular_file);
-    }
+    let file = file
+        .metadata()
+        .map_err(io)?
+        .is_file()
+        .then_some(file)
+        .ok_or(not_a_regular_file)?;
     // An identifier file is read into a buffer sized for its bound up front, so
     // the buffer never grows and leaves unwiped copies of a serial behind.
     // `mountinfo` holds mount paths, not hardware values, and may be megabytes,
@@ -760,16 +765,8 @@ mod tests {
             .allow_os_install_ids(true);
         let err = detector.detect_with(&reader).unwrap_err();
 
-        let mut shown = vec![
-            format!("{err}"),
-            format!("{err:?}"),
-            format!("{detector:?}"),
-        ];
-        let mut source = std::error::Error::source(&err);
-        while let Some(cause) = source {
-            shown.push(format!("{cause} {cause:?}"));
-            source = cause.source();
-        }
+        let mut shown = crate::fingerprint::hardware::printed_chain(&err);
+        shown.push(format!("{detector:?}"));
         for source in [
             Source::BootDiskSerial,
             Source::PermanentMac,

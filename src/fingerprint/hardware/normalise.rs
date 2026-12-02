@@ -192,18 +192,25 @@ mod tests {
 
         #[test]
         fn text_normalisers_never_panic_and_only_emit_their_alphabet(
-            bytes in proptest::collection::vec(any::<u8>(), 0..64),
+            bytes in prop_oneof![
+                proptest::collection::vec(any::<u8>(), 0..64),
+                "[ -~]{0,40}".prop_map(String::into_bytes),
+                "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+                    .prop_map(String::into_bytes),
+                "[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}".prop_map(String::into_bytes),
+            ],
         ) {
-            if let Ok(serial) = serial(&bytes) {
-                prop_assert!(serial.bytes().all(|b| (0x20..=0x7e).contains(&b)));
-            }
-            if let Ok(id) = machine_id(&bytes) {
-                prop_assert!(id.bytes().all(|b| (0x20..=0x7e).contains(&b) && !b.is_ascii_uppercase()));
-            }
-            prop_assert!(uuid_text(&bytes).map_or(true, |uuid| uuid.len() == 36
-                && !uuid.bytes().any(|b| b.is_ascii_uppercase())));
-            prop_assert!(mac_text(&bytes).map_or(true, |mac| mac.len() == 17
-                && !mac.bytes().any(|b| b.is_ascii_uppercase())));
+            let printable = |text: &str| text.bytes().all(|b| (0x20..=0x7e).contains(&b));
+            prop_assert!(serial(&bytes).map(|text| printable(&text)).unwrap_or(true));
+            prop_assert!(machine_id(&bytes)
+                .map(|id| printable(&id) && !id.bytes().any(|b| b.is_ascii_uppercase()))
+                .unwrap_or(true));
+            prop_assert!(uuid_text(&bytes)
+                .map(|uuid| uuid.len() == 36 && !uuid.bytes().any(|b| b.is_ascii_uppercase()))
+                .unwrap_or(true));
+            prop_assert!(mac_text(&bytes)
+                .map(|mac| mac.len() == 17 && !mac.bytes().any(|b| b.is_ascii_uppercase()))
+                .unwrap_or(true));
         }
 
         #[test]

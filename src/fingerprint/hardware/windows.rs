@@ -43,10 +43,8 @@ use windows_sys::Win32::System::IO::DeviceIoControl;
 use zeroize::Zeroizing;
 
 use super::windows_buffers::{
-    adapter_step, descriptor_capacity_after_failure, descriptor_capacity_after_success,
-    extent_count_in_header, extents_capacity_after_failure, firmware_size_to_retry,
-    firmware_size_within_cap, region_fits, registry_string, system_drive_from, win32_reason,
-    AdapterInfo, AdapterStep,
+    adapter_attempt, descriptor_attempt, extents_attempt, firmware_attempt, firmware_first_size,
+    region_fits, registry_string, system_drive_from, win32_reason, with_growth, AdapterInfo,
 };
 use super::windows_reader::WindowsSystem;
 use super::Unavailable;
@@ -54,17 +52,20 @@ use super::Unavailable;
 /// `'RSMB'`: the raw SMBIOS firmware table provider.
 const RSMB: u32 = u32::from_be_bytes(*b"RSMB");
 
-/// The calling thread's last Win32 error, named.
-fn last_error() -> Unavailable {
+/// The calling thread's last Win32 error number. Read straight after the
+/// native call it belongs to, whether or not that call failed: the pure
+/// functions that decide what happens next only look at it when it did.
+fn last_code() -> u32 {
     // SAFETY: `GetLastError` takes no arguments and only reads thread-local
     // state.
-    win32_reason(unsafe { GetLastError() })
+    unsafe { GetLastError() }
 }
 
-/// `Ok` when `succeeded`, otherwise the last Win32 error. Call it straight
-/// after the native call it judges, with nothing in between.
+/// `Ok` when `succeeded`, otherwise the last Win32 error, named. Call it
+/// straight after the native call it judges, with nothing in between: the error
+/// number is read either way so that this line runs on the success path too.
 fn require(succeeded: bool) -> Result<(), Unavailable> {
-    succeeded.then_some(()).ok_or_else(last_error)
+    succeeded.then_some(()).ok_or(win32_reason(last_code()))
 }
 
 /// `Ok` for `ERROR_SUCCESS`, otherwise that status, named (registry calls
@@ -72,7 +73,7 @@ fn require(succeeded: bool) -> Result<(), Unavailable> {
 fn require_status(status: u32) -> Result<(), Unavailable> {
     (status == ERROR_SUCCESS)
         .then_some(())
-        .ok_or_else(|| win32_reason(status))
+        .ok_or(win32_reason(status))
 }
 
 /// A NUL-terminated UTF-16 copy of `text`.
@@ -95,13 +96,6 @@ impl AlignedBuffer {
 
     fn as_mut_ptr(&mut self) -> *mut u8 {
         self.0.as_mut_ptr().cast()
-    }
-
-    /// The first `returned` bytes (what the OS reported writing), clamped to
-    /// the buffer, copied into a wiped-on-drop `Vec`.
-    fn into_returned(self, returned: u32) -> Zeroizing<Vec<u8>> {
-        let used = usize::try_from(returned).map_or(self.len(), |n| n.min(self.len()));
-        Zeroizing::new(self.as_bytes()[..used].to_vec())
     }
 
     fn as_bytes(&self) -> &[u8] {
@@ -168,38 +162,25 @@ impl WindowsSystem for Win32 {
     fn firmware_table(&self) -> Result<Zeroizing<Vec<u8>>, Unavailable> {
         // SAFETY: a null buffer with size 0 is the documented way to ask for the
         // required size.
-        let mut needed = unsafe { GetSystemFirmwareTable(RSMB, 0, ptr::null_mut(), 0) } as usize;
-        // The table can change size between the two calls, so ask again if the
-        // second call reports a larger one than the buffer it was given.
-        for _ in 0..3 {
-            require(needed != 0)?;
-            let size = firmware_size_within_cap(needed)?;
-
+        let needed = unsafe { GetSystemFirmwareTable(RSMB, 0, ptr::null_mut(), 0) } as usize;
+        let first = firmware_first_size(needed, last_code())?;
+        // The table can change size between the two calls, so the fill is
+        // repeated when it reports a larger one than the buffer it was given.
+        with_growth(first, 3, |size| {
             let mut buffer = Zeroizing::new(vec![0u8; size]);
             // SAFETY: `buffer` is `size` writable bytes, and `size` fits a u32
-            // because it was returned as one (and is below the cap).
+            // because it is below the cap.
             let written =
                 unsafe { GetSystemFirmwareTable(RSMB, 0, buffer.as_mut_ptr(), size as u32) }
                     as usize;
-            require(written != 0)?;
-            if let Some(larger) = firmware_size_to_retry(written, buffer.len()) {
-                needed = larger;
-                continue;
-            }
-            // The table may also have shrunk; never hand on more than was
-            // written.
-            buffer.truncate(written);
-            return Ok(buffer);
-        }
-        // The table kept growing between calls.
-        Err(Unavailable::Missing)
+            firmware_attempt(written, last_code(), buffer)
+        })
     }
 
     fn volume_extents(&self) -> Result<Zeroizing<Vec<u8>>, Unavailable> {
         let volume = Handle::open_for_query(&format!(r"\\.\{}", system_drive()?))?;
 
-        let mut capacity = 8usize;
-        loop {
+        with_growth(8, 4, |capacity| {
             let bytes =
                 size_of::<VOLUME_DISK_EXTENTS>() + (capacity - 1) * size_of::<DISK_EXTENT>();
             let mut buffer = AlignedBuffer::new(bytes);
@@ -221,17 +202,8 @@ impl WindowsSystem for Win32 {
                     ptr::null_mut(),
                 )
             };
-            if ok != 0 {
-                return Ok(buffer.into_returned(returned));
-            }
-            // SAFETY: only thread-local state is read.
-            let code = unsafe { GetLastError() };
-            capacity = extents_capacity_after_failure(
-                code,
-                extent_count_in_header(buffer.as_bytes()),
-                capacity,
-            )?;
-        }
+            extents_attempt(ok != 0, last_code(), buffer.as_bytes(), returned, capacity)
+        })
     }
 
     fn disk_descriptor(&self, disk: u32) -> Result<Zeroizing<Vec<u8>>, Unavailable> {
@@ -242,8 +214,7 @@ impl WindowsSystem for Win32 {
             AdditionalParameters: [0],
         };
 
-        let mut capacity = 1024usize;
-        loop {
+        with_growth(1024, 8, |capacity| {
             let mut buffer = AlignedBuffer::new(capacity);
             let mut returned = 0u32;
             // SAFETY: `disk.0` is an open handle. The input is one
@@ -263,17 +234,8 @@ impl WindowsSystem for Win32 {
                     ptr::null_mut(),
                 )
             };
-            if ok != 0 {
-                match descriptor_capacity_after_success(buffer.as_bytes(), capacity) {
-                    Some(larger) => capacity = larger,
-                    None => return Ok(buffer.into_returned(returned)),
-                }
-                continue;
-            }
-            // SAFETY: only thread-local state is read.
-            let code = unsafe { GetLastError() };
-            capacity = descriptor_capacity_after_failure(code, capacity)?;
-        }
+            descriptor_attempt(ok != 0, last_code(), buffer.as_bytes(), returned, capacity)
+        })
     }
 
     fn adapters(&self) -> Result<Vec<AdapterInfo>, Unavailable> {
@@ -281,9 +243,8 @@ impl WindowsSystem for Win32 {
         // anycast, multicast and DNS-server lists are the only things dropped.
         let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
 
-        let mut size = 15_000u32;
-        for _ in 0..4 {
-            let mut buffer = AlignedBuffer::new(size as usize);
+        with_growth(15_000, 4, |size| {
+            let mut buffer = AlignedBuffer::new(size);
             let mut size_io = buffer.len() as u32;
             // SAFETY: the buffer is `size_io` writable bytes, aligned for
             // `IP_ADAPTER_ADDRESSES_LH` (it is a `Vec<u64>`), and `size_io` is a
@@ -297,14 +258,14 @@ impl WindowsSystem for Win32 {
                     &mut size_io,
                 )
             };
-            match adapter_step(status, size_io as usize)? {
-                AdapterStep::Done => return Ok(collect_adapters(&buffer)),
-                AdapterStep::Empty => return Ok(Vec::new()),
-                AdapterStep::Retry(required) => size = required as u32,
-            }
-        }
-        // The adapter list kept growing between calls.
-        Err(Unavailable::Missing)
+            adapter_attempt(status, size_io as usize).map(|present| {
+                present
+                    .then(|| collect_adapters(&buffer))
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+            })
+        })
     }
 
     fn machine_guid(&self) -> Result<Zeroizing<String>, Unavailable> {
@@ -368,12 +329,12 @@ fn collect_adapters(buffer: &AlignedBuffer) -> Vec<AdapterInfo> {
 /// `base..end`.
 fn c_string_inside(name: *mut u8, base: usize, end: usize) -> Option<Vec<u8>> {
     let start = name as usize;
-    if name.is_null() || !region_fits(start, 1, base, end, 1) {
-        return None;
-    }
-    // SAFETY: `start..end` lies inside the adapter buffer (checked above),
-    // which is alive and initialised for this call.
-    let tail = unsafe { std::slice::from_raw_parts(name.cast_const(), end - start) };
+    let inside = !name.is_null() && region_fits(start, 1, base, end, 1);
+    let tail = inside.then(|| {
+        // SAFETY: `start..end` lies inside the adapter buffer (`region_fits`
+        // above), which is alive and initialised for this call.
+        unsafe { std::slice::from_raw_parts(name.cast_const(), end - start) }
+    })?;
     let length = tail.iter().position(|byte| *byte == 0)?;
     Some(tail[..length].to_vec())
 }
@@ -479,34 +440,28 @@ mod tests {
     }
 
     #[test]
-    fn the_wiped_buffer_reports_only_what_the_os_returned() {
-        let mut buffer = AlignedBuffer::new(16);
-        buffer.0[0] = u64::from_le_bytes([1, 2, 3, 4, 5, 6, 7, 8]);
-        let returned = buffer.into_returned(3);
-        assert_eq!(returned.as_slice(), &[1, 2, 3]);
-        let oversized = AlignedBuffer::new(8).into_returned(u32::MAX);
-        assert_eq!(oversized.len(), 8);
-    }
-
-    #[test]
     fn the_real_machine_has_a_system_drive_and_a_machine_guid() {
         assert!(system_drive().is_ok());
         assert!(read_machine_guid().is_ok());
     }
 
-    /// Hosted Windows VMs differ: some disks report a serial and some do not
-    /// (`SerialNumberOffset` is 0), so "the boot disk reads" is not something a
-    /// runner can promise. This checks the reader against the descriptor it was
-    /// built from, on whatever disk this machine has: no serial in the
-    /// descriptor means `missing`, a serial means the detected fingerprint is
-    /// exactly the hash of those bytes. Only numbers are printed, never a
-    /// serial.
+    /// Hosted Windows VMs differ: some disks report a serial and some do not,
+    /// so "the boot disk reads" is not something a runner can promise. This
+    /// checks the reader against the descriptor it was built from, on whatever
+    /// disk this machine has, for every shape the contract defines: whatever
+    /// `contract_serial` derives from the raw descriptor (a serial, or one of
+    /// the missing and placeholder shapes) is exactly what the reader returns,
+    /// and a serial means the detected fingerprint is the hash of those bytes.
+    /// Only numbers are printed, never a serial.
     #[test]
     fn the_boot_disk_result_agrees_with_the_descriptor_it_came_from() {
         use crate::fingerprint::hardware::{
-            hash, normalise, placeholder, windows_buffers::lowest_disk_number,
-            windows_reader::WindowsReader, Detector, Reader, Source,
+            hash,
+            windows_buffers::{contract_serial, lowest_disk_number},
+            windows_reader::WindowsReader,
+            Detector, Reader, Source,
         };
+        const NAMESPACE: &str = "0198a3b1-7c4e-7d21-8f3a-2b6c5d9e1a40";
 
         let system = Win32;
         let extents = system
@@ -520,60 +475,39 @@ mod tests {
                 .get(at..at + 4)
                 .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         };
-        let (size, serial_offset, bus_type) = (number_at(4), number_at(24), number_at(28));
-        println!(
-            "boot disk {disk}: returned={} bytes, Size={size:?}, SerialNumberOffset={serial_offset:?}, BusType={bus_type:?}",
-            descriptor.len()
-        );
-
-        // The serial the descriptor holds, extracted here without the reader's
-        // code path: the NUL-terminated bytes at SerialNumberOffset.
-        let in_descriptor = serial_offset
-            .and_then(|offset| usize::try_from(offset).ok())
-            .filter(|offset| *offset >= 36 && *offset < descriptor.len())
-            .and_then(|offset| {
-                let tail = &descriptor[offset..];
-                let end = tail.iter().position(|byte| *byte == 0)?;
-                Some(tail[..end].to_vec())
-            });
-        let expected =
-            in_descriptor.map(|bytes| normalise::serial(&bytes).and_then(placeholder::gate));
-
+        let expected = contract_serial(&descriptor);
         let reader = WindowsReader(Win32);
         let read = reader.read(Source::BootDiskSerial);
-        match (&expected, &read) {
-            (None, Err(reason)) => {
-                println!("boot-disk-serial: missing (descriptor has no serial): {reason}");
-                assert_eq!(*reason, Unavailable::Missing);
-            }
-            (Some(Err(want)), Err(got)) => {
-                println!("boot-disk-serial: {got} (descriptor serial unusable)");
-                assert!(want == got, "reasons differ");
-            }
-            (Some(Ok(want)), Ok(got)) => {
-                // Equal, without printing either side.
-                assert!(
-                    want.as_str() == got.as_str(),
-                    "serial differs from the descriptor's"
-                );
-                let detected = Detector::new("0198a3b1-7c4e-7d21-8f3a-2b6c5d9e1a40")
-                    .unwrap()
-                    .sources([Source::BootDiskSerial])
-                    .detect_with(&reader)
-                    .expect("a serial that reads also detects");
-                let recomputed = hash(
-                    "0198a3b1-7c4e-7d21-8f3a-2b6c5d9e1a40",
-                    Source::BootDiskSerial,
-                    want,
-                )
-                .unwrap();
-                assert!(
-                    detected.value() == recomputed,
-                    "fingerprint is not the hash of the serial"
-                );
-                println!("boot-disk-serial: read, fingerprint recomputed from the descriptor");
-            }
-            _ => panic!("the reader and the descriptor disagree about whether a serial exists"),
-        }
+        let detected = Detector::new(NAMESPACE)
+            .unwrap()
+            .sources([Source::BootDiskSerial])
+            .detect_with(&reader);
+        println!(
+            "boot disk {disk}: returned={} bytes, Size={:?}, SerialNumberOffset={:?}, BusType={:?}, expected={}, read={}",
+            descriptor.len(),
+            number_at(4),
+            number_at(24),
+            number_at(28),
+            expected.as_ref().map_or_else(|reason| reason.code(), |_| "a serial"),
+            read.as_ref().map_or_else(|reason| reason.code(), |_| "a serial"),
+        );
+
+        // The same verdict, compared without printing either side.
+        let agree = match (&expected, &read) {
+            (Ok(want), Ok(got)) => want.as_str() == got.as_str(),
+            (Err(want), Err(got)) => want == got,
+            _ => false,
+        };
+        assert!(agree, "the reader and the descriptor disagree");
+
+        // And the fingerprint is the hash of exactly those bytes, or absent.
+        let recomputed = expected.as_ref().ok().map(|serial| {
+            hash(NAMESPACE, Source::BootDiskSerial, serial).expect("a normalised serial hashes")
+        });
+        let detected = detected.ok().map(|found| found.value().to_owned());
+        assert!(
+            recomputed == detected,
+            "fingerprint is not the hash of the serial"
+        );
     }
 }

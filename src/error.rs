@@ -1097,6 +1097,35 @@ pub enum ArtifactDownloadError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_metadata_refusal_has_its_own_client_side_code() {
+        use super::{FingerprintError, TamgaError};
+
+        let code = |err: FingerprintError| {
+            let error = TamgaError::from_metadata_refusal(err);
+            let api = error.json_api_error().expect("an Api error");
+            (api.code.clone(), api.id.clone(), api.status.clone())
+        };
+        let client = |code: &str| (code.to_owned(), "client".to_owned(), "0".to_owned());
+        assert_eq!(
+            code(FingerprintError::ReservedMetadataKey),
+            client("FINGERPRINT_METADATA_RESERVED")
+        );
+        assert_eq!(
+            code(FingerprintError::MetadataNotAnObject),
+            client("METADATA_NOT_AN_OBJECT")
+        );
+        for other in [
+            FingerprintError::NoComponents,
+            FingerprintError::EmptyLabel,
+            FingerprintError::InvalidLabel { label: "x".into() },
+            FingerprintError::DuplicateLabel { label: "x".into() },
+            FingerprintError::ControlCharacterInValue { label: "x".into() },
+        ] {
+            assert_eq!(code(other), client("FINGERPRINT_INVALID"));
+        }
+    }
+
     use super::*;
 
     #[test]
