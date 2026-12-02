@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.7.0](https://github.com/tamga-sh/tamga-rust/compare/v0.6.2...v0.7.0) - 2026-12-02
+
+### Features
+
+- Detect a machine's hardware fingerprint ([#76](https://github.com/tamga-sh/tamga-rust/pull/76)) (f46e78a)
+
+
+
 ## [0.6.2](https://github.com/tamga-sh/tamga-rust/compare/v0.6.1...v0.6.2) - 2026-12-01
 
 ### CI/CD
