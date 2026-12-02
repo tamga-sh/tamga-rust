@@ -480,6 +480,65 @@ pub(super) fn contract_serial(descriptor: &[u8]) -> Result<String, Unavailable> 
     Ok(serial)
 }
 
+/// What the Windows smoke test learned by calling the system volume and disk
+/// queries itself: the descriptor, or the reason one of those calls failed.
+#[cfg(test)]
+pub(super) type Acquired = Result<Zeroizing<Vec<u8>>, Unavailable>;
+
+/// Whether a boot-disk reading agrees with what the oracle derives from the
+/// descriptor `acquired` independently. When the volume or the disk legitimately
+/// cannot be queried, the reader must report that same reason; otherwise it must
+/// return exactly the serial (or the missing or placeholder verdict) that
+/// [`contract_serial`] derives.
+#[cfg(test)]
+pub(super) fn oracle_agrees(acquired: &Acquired, read: &Reading) -> bool {
+    match (acquired, read) {
+        (Err(why), Err(got)) => why == got,
+        (Ok(descriptor), Ok(got)) => {
+            contract_serial(descriptor).is_ok_and(|want| want.as_str() == got.as_str())
+        }
+        (Ok(descriptor), Err(got)) => contract_serial(descriptor).is_err_and(|want| want == *got),
+        (Err(_), Ok(_)) => false,
+    }
+}
+
+/// The fingerprint the oracle expects for `acquired`: the hash of the serial it
+/// derives, or `None` when the descriptor has no usable serial.
+#[cfg(test)]
+pub(super) fn oracle_fingerprint(acquired: &Acquired, namespace: &str) -> Option<String> {
+    let serial = contract_serial(acquired.as_ref().ok()?).ok()?;
+    super::hash(namespace, super::Source::BootDiskSerial, &serial).ok()
+}
+
+/// Whether the descriptor's own `Size` fits in the bytes that were returned: a
+/// larger `Size` means the acquisition cut the descriptor short, which would
+/// make the serial look absent. A buffer too short to hold a `Size` is fine
+/// here (the oracle judges it as missing). Only numbers are compared.
+#[cfg(test)]
+pub(super) fn size_fits_returned(acquired: &Acquired) -> bool {
+    acquired.as_ref().map_or(true, |descriptor| {
+        read_u32(descriptor, 4)
+            .and_then(|size| usize::try_from(size).ok())
+            .is_none_or(|size| size <= descriptor.len())
+    })
+}
+
+/// Numbers only, safe to print: the returned length and the header fields, or
+/// the reason a query failed.
+#[cfg(test)]
+pub(super) fn describe(acquired: &Acquired) -> String {
+    match acquired {
+        Err(why) => format!("query failed: {why}"),
+        Ok(descriptor) => format!(
+            "returned={} bytes, Size={:?}, SerialNumberOffset={:?}, BusType={:?}",
+            descriptor.len(),
+            read_u32(descriptor, 4),
+            read_u32(descriptor, 24),
+            read_u32(descriptor, 28),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
@@ -679,6 +738,76 @@ mod tests {
             outcomes,
             [Ok("SN".to_owned()), Err("missing"), Err("placeholder")]
         );
+    }
+
+    #[test]
+    fn the_oracle_checks_cover_failed_queries_and_every_descriptor_shape() {
+        let nul = |text: &[u8]| {
+            let mut bytes = text.to_vec();
+            bytes.push(0);
+            bytes
+        };
+        let ok = |buffer: Vec<u8>| -> Acquired { Ok(Zeroizing::new(buffer)) };
+        let good = ok(descriptor_with(36, &nul(b"WD-WX1234")));
+        let no_serial = ok(descriptor_with(0, &nul(b"WD-WX1234")));
+        let filler = ok(descriptor_with(36, &nul(b"Default string")));
+        let denied: Acquired = Err(Unavailable::PermissionDenied);
+
+        let reading = |text: &str| -> Reading { Ok(Zeroizing::new(text.to_owned())) };
+        // A serial the descriptor holds is the only acceptable reading.
+        assert!(oracle_agrees(&good, &reading("WD-WX1234")));
+        assert!(!oracle_agrees(&good, &reading("OTHER")));
+        assert!(!oracle_agrees(&good, &Err(Unavailable::Missing)));
+        // No serial, or a filler: the matching reason, nothing else.
+        assert!(oracle_agrees(&no_serial, &Err(Unavailable::Missing)));
+        assert!(!oracle_agrees(&no_serial, &Err(Unavailable::Placeholder)));
+        assert!(!oracle_agrees(&no_serial, &reading("WD-WX1234")));
+        assert!(oracle_agrees(&filler, &Err(Unavailable::Placeholder)));
+        // A query that failed must be reported with its own reason, never as a value.
+        assert!(oracle_agrees(&denied, &Err(Unavailable::PermissionDenied)));
+        assert!(!oracle_agrees(&denied, &Err(Unavailable::Missing)));
+        assert!(!oracle_agrees(&denied, &reading("WD-WX1234")));
+
+        // The expected fingerprint is the hash of the serial, absent otherwise.
+        let ns = "0198a3b1-7c4e-7d21-8f3a-2b6c5d9e1a40";
+        let want = super::super::hash(ns, super::super::Source::BootDiskSerial, "WD-WX1234").ok();
+        assert_eq!(oracle_fingerprint(&good, ns), want);
+        assert!(want.is_some());
+        assert_eq!(oracle_fingerprint(&no_serial, ns), None);
+        assert_eq!(oracle_fingerprint(&filler, ns), None);
+        assert_eq!(oracle_fingerprint(&denied, ns), None);
+    }
+
+    #[test]
+    fn a_descriptor_cut_shorter_than_its_own_size_is_caught() {
+        let mut buffer = vec![0u8; 40];
+        buffer[4..8].copy_from_slice(&40u32.to_le_bytes());
+        assert!(size_fits_returned(&Ok(Zeroizing::new(buffer.clone()))));
+        buffer[4..8].copy_from_slice(&41u32.to_le_bytes());
+        assert!(!size_fits_returned(&Ok(Zeroizing::new(buffer))));
+        // A buffer too short to hold a Size, and a failed query, are not this check's concern.
+        assert!(size_fits_returned(&Ok(Zeroizing::new(vec![0u8; 3]))));
+        assert!(size_fits_returned(&Err(Unavailable::Missing)));
+    }
+
+    #[test]
+    fn the_descriptor_summary_prints_numbers_and_reasons_only() {
+        let mut buffer = vec![0u8; 48];
+        buffer[4..8].copy_from_slice(&48u32.to_le_bytes());
+        buffer[24..28].copy_from_slice(&36u32.to_le_bytes());
+        buffer[28..32].copy_from_slice(&11u32.to_le_bytes());
+        buffer[36..42].copy_from_slice(b"SECRET");
+        let shown = describe(&Ok(Zeroizing::new(buffer)));
+        assert_eq!(
+            shown,
+            "returned=48 bytes, Size=Some(48), SerialNumberOffset=Some(36), BusType=Some(11)"
+        );
+        assert!(!shown.contains("SECRET"));
+        assert_eq!(
+            describe(&Err(Unavailable::PermissionDenied)),
+            "query failed: permission-denied"
+        );
+        assert!(describe(&Ok(Zeroizing::new(vec![]))).contains("Size=None"));
     }
 
     #[test]

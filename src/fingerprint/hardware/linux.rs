@@ -785,4 +785,21 @@ mod tests {
         );
         assert!(err.to_string().contains("os-machine-id=missing"), "{err}");
     }
+
+    /// The identifier read buffer is sized for its bound up front. A read that
+    /// had to grow would leave unwiped copies of a serial in freed memory, so a
+    /// small file read must still hand back the full pre-sized capacity.
+    #[test]
+    fn an_identifier_read_does_not_regrow_its_buffer() {
+        let scratch = Scratch::new("capacity");
+        let file = scratch.0.join("serial");
+        fs::write(&file, b"SN-1\n").unwrap();
+        let bytes = read_bytes(&file).unwrap();
+        assert_eq!(bytes.as_slice(), b"SN-1\n");
+        assert!(
+            bytes.capacity() as u64 > MAX_FILE_BYTES,
+            "capacity {} is below the {MAX_FILE_BYTES}-byte bound plus one",
+            bytes.capacity()
+        );
+    }
 }

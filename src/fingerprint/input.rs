@@ -27,6 +27,63 @@ const RESERVED_KEY: &str = "fingerprint";
 ///
 /// `Debug` shows the descriptor only: a custom fingerprint is chosen by the
 /// caller and may be built from raw machine identifiers.
+///
+/// # What no longer converts
+///
+/// [`Client::activate_machine`](crate::Client::activate_machine) used to take a
+/// `&str`, so anything that deref-coerced to one was accepted. A generic
+/// `impl Into<FingerprintInput>` parameter coerces nothing; the impls below cover
+/// every borrowed text type (`&str`, `&String`, `&&str`, `&Cow<str>`,
+/// `&Box<str>`, `&Arc<str>`, `&Rc<str>`, `&mut String`). What cannot be covered,
+/// because it would overlap those impls, is an **owned `String` inside a smart
+/// pointer or guard**: `&Arc<String>` (a shared config, say), `&Rc<String>`,
+/// `&Box<String>`, `&Cow<String>` and `&MutexGuard<String>`. These compiled
+/// against the old signature and need `.as_str()` now (`shared.as_str()`):
+///
+/// ```compile_fail,E0277
+/// use std::sync::Arc;
+/// use tamga::fingerprint::FingerprintInput;
+/// let shared: Arc<String> = Arc::new("fp".to_owned());
+/// let _ = FingerprintInput::from(&shared);
+/// ```
+///
+/// ```compile_fail,E0277
+/// use std::rc::Rc;
+/// use tamga::fingerprint::FingerprintInput;
+/// let shared: Rc<String> = Rc::new("fp".to_owned());
+/// let _ = FingerprintInput::from(&shared);
+/// ```
+///
+/// ```compile_fail,E0277
+/// use tamga::fingerprint::FingerprintInput;
+/// let boxed: Box<String> = Box::new("fp".to_owned());
+/// let _ = FingerprintInput::from(&boxed);
+/// ```
+///
+/// ```compile_fail,E0277
+/// use std::borrow::Cow;
+/// use tamga::fingerprint::FingerprintInput;
+/// let owned = "fp".to_owned();
+/// let cow: Cow<'_, String> = Cow::Borrowed(&owned);
+/// let _ = FingerprintInput::from(&cow);
+/// ```
+///
+/// ```compile_fail,E0277
+/// use std::sync::Mutex;
+/// use tamga::fingerprint::FingerprintInput;
+/// let locked = Mutex::new("fp".to_owned());
+/// let guard = locked.lock().unwrap();
+/// let _ = FingerprintInput::from(&guard);
+/// ```
+///
+/// The workaround for each is the same, and it compiles:
+///
+/// ```
+/// use std::sync::Arc;
+/// use tamga::fingerprint::FingerprintInput;
+/// let shared: Arc<String> = Arc::new("fp".to_owned());
+/// assert_eq!(FingerprintInput::from(shared.as_str()).value(), "fp");
+/// ```
 #[derive(Clone, PartialEq, Eq)]
 pub struct FingerprintInput {
     value: String,

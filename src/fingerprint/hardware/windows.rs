@@ -456,57 +456,53 @@ mod tests {
     #[test]
     fn the_boot_disk_result_agrees_with_the_descriptor_it_came_from() {
         use crate::fingerprint::hardware::{
-            hash,
-            windows_buffers::{contract_serial, lowest_disk_number},
+            windows_buffers::{
+                describe, lowest_disk_number, oracle_agrees, oracle_fingerprint,
+                size_fits_returned, Acquired,
+            },
             windows_reader::WindowsReader,
             Detector, Reader, Source,
         };
         const NAMESPACE: &str = "0198a3b1-7c4e-7d21-8f3a-2b6c5d9e1a40";
 
+        // The same queries the reader makes. If one legitimately fails on this
+        // VM (the contract allows a reasoned failure), the reader must report
+        // that same reason; it is not a panic here.
         let system = Win32;
-        let extents = system
+        let acquired: Acquired = system
             .volume_extents()
-            .expect("extents of the system volume");
-        let disk = lowest_disk_number(&extents).expect("a disk under the system volume");
-        let descriptor = system.disk_descriptor(disk).expect("the disk's descriptor");
+            .and_then(|extents| lowest_disk_number(&extents))
+            .and_then(|disk| system.disk_descriptor(disk));
 
-        let number_at = |at: usize| {
-            descriptor
-                .get(at..at + 4)
-                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        };
-        let expected = contract_serial(&descriptor);
         let reader = WindowsReader(Win32);
         let read = reader.read(Source::BootDiskSerial);
         let detected = Detector::new(NAMESPACE)
             .unwrap()
             .sources([Source::BootDiskSerial])
-            .detect_with(&reader);
+            .detect_with(&reader)
+            .ok()
+            .map(|found| found.value().to_owned());
         println!(
-            "boot disk {disk}: returned={} bytes, Size={:?}, SerialNumberOffset={:?}, BusType={:?}, expected={}, read={}",
-            descriptor.len(),
-            number_at(4),
-            number_at(24),
-            number_at(28),
-            expected.as_ref().map_or_else(|reason| reason.code(), |_| "a serial"),
-            read.as_ref().map_or_else(|reason| reason.code(), |_| "a serial"),
+            "boot disk: {}; read={}",
+            describe(&acquired),
+            read.as_ref()
+                .map_or_else(|reason| reason.code(), |_| "a serial")
         );
 
-        // The same verdict, compared without printing either side.
-        let agree = match (&expected, &read) {
-            (Ok(want), Ok(got)) => want.as_str() == got.as_str(),
-            (Err(want), Err(got)) => want == got,
-            _ => false,
-        };
-        assert!(agree, "the reader and the descriptor disagree");
-
-        // And the fingerprint is the hash of exactly those bytes, or absent.
-        let recomputed = expected.as_ref().ok().map(|serial| {
-            hash(NAMESPACE, Source::BootDiskSerial, serial).expect("a normalised serial hashes")
-        });
-        let detected = detected.ok().map(|found| found.value().to_owned());
+        // A descriptor shorter than its own Size means the acquisition dropped
+        // bytes, which would make a present serial look absent to both sides.
         assert!(
-            recomputed == detected,
+            size_fits_returned(&acquired),
+            "the descriptor's Size is larger than the bytes returned"
+        );
+        // The same verdict, compared without printing either side.
+        assert!(
+            oracle_agrees(&acquired, &read),
+            "the reader and the descriptor disagree"
+        );
+        // And the fingerprint is the hash of exactly those bytes, or absent.
+        assert!(
+            oracle_fingerprint(&acquired, NAMESPACE) == detected,
             "fingerprint is not the hash of the serial"
         );
     }
