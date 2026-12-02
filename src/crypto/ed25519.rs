@@ -84,12 +84,12 @@ pub fn public_key_from_base64(b64: &str) -> Result<[u8; 32], crate::error::Crypt
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
-    use rand::rngs::OsRng;
-    use rand::RngCore;
+    use rand::rngs::SysRng;
+    use rand::TryRng;
 
     fn gen_keypair() -> ([u8; 32], SigningKey) {
         let mut secret = [0u8; 32];
-        OsRng.fill_bytes(&mut secret);
+        SysRng.try_fill_bytes(&mut secret).expect("OS entropy");
         let signing_key = SigningKey::from_bytes(&secret);
         (signing_key.verifying_key().to_bytes(), signing_key)
     }

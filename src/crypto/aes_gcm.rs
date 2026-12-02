@@ -33,12 +33,12 @@ pub fn decrypt(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::{rngs::OsRng, RngCore};
+    use rand::{rngs::SysRng, TryRng};
 
     fn encrypt_for_test(key: &[u8; 32], plaintext: &[u8]) -> ([u8; 12], Vec<u8>) {
         let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(*key));
         let mut nonce_bytes = [0u8; 12];
-        OsRng.fill_bytes(&mut nonce_bytes);
+        SysRng.try_fill_bytes(&mut nonce_bytes).expect("OS entropy");
         let nonce = Nonce::from(nonce_bytes);
         let ciphertext_and_tag = cipher.encrypt(&nonce, plaintext).unwrap();
         (nonce_bytes, ciphertext_and_tag)

@@ -785,10 +785,10 @@ mod tests {
         match scheme {
             LicenseScheme::Ed25519Sign => {
                 use ed25519_dalek::{Signer, SigningKey};
-                use rand::rngs::OsRng;
-                use rand::RngCore;
+                use rand::rngs::SysRng;
+                use rand::TryRng;
                 let mut secret = [0u8; 32];
-                OsRng.fill_bytes(&mut secret);
+                SysRng.try_fill_bytes(&mut secret).expect("OS entropy");
                 let signing_key = SigningKey::from_bytes(&secret);
                 let pubkey = signing_key.verifying_key().to_bytes().to_vec();
                 let sig = signing_key.sign(enc.as_bytes()).to_bytes().to_vec();
@@ -847,10 +847,12 @@ mod tests {
             Some(key) => {
                 use aes_gcm::aead::Aead;
                 use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
-                use rand::{rngs::OsRng as AeadOsRng, RngCore as _};
+                use rand::{rngs::SysRng as AeadOsRng, TryRng as _};
                 let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(key));
                 let mut nonce_bytes = [0u8; NONCE_LEN];
-                AeadOsRng.fill_bytes(&mut nonce_bytes);
+                AeadOsRng
+                    .try_fill_bytes(&mut nonce_bytes)
+                    .expect("OS entropy");
                 let nonce = Nonce::from(nonce_bytes);
                 let ciphertext_and_tag = cipher.encrypt(&nonce, payload.as_bytes()).unwrap();
                 // `<nonce_b64>.<cipher_b64>` — separately encoded halves.
@@ -907,10 +909,12 @@ mod tests {
             Some(key) => {
                 use aes_gcm::aead::Aead;
                 use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
-                use rand::{rngs::OsRng as AeadOsRng, RngCore as _};
+                use rand::{rngs::SysRng as AeadOsRng, TryRng as _};
                 let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(key));
                 let mut nonce_bytes = [0u8; NONCE_LEN];
-                AeadOsRng.fill_bytes(&mut nonce_bytes);
+                AeadOsRng
+                    .try_fill_bytes(&mut nonce_bytes)
+                    .expect("OS entropy");
                 let nonce = Nonce::from(nonce_bytes);
                 let ciphertext_and_tag = cipher.encrypt(&nonce, payload.as_bytes()).unwrap();
                 (
@@ -932,10 +936,10 @@ mod tests {
     }
 
     fn gen_ed25519() -> (ed25519_dalek::SigningKey, String) {
-        use rand::rngs::OsRng;
-        use rand::RngCore;
+        use rand::rngs::SysRng;
+        use rand::TryRng;
         let mut secret = [0u8; 32];
-        OsRng.fill_bytes(&mut secret);
+        SysRng.try_fill_bytes(&mut secret).expect("OS entropy");
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&secret);
         let b64 = B64.encode(signing_key.verifying_key().to_bytes());
         (signing_key, b64)
@@ -1300,10 +1304,12 @@ mod tests {
         let enc = {
             use aes_gcm::aead::Aead;
             use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
-            use rand::{rngs::OsRng as AeadOsRng, RngCore as _};
+            use rand::{rngs::SysRng as AeadOsRng, TryRng as _};
             let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(*key));
             let mut nonce_bytes = [0u8; NONCE_LEN];
-            AeadOsRng.fill_bytes(&mut nonce_bytes);
+            AeadOsRng
+                .try_fill_bytes(&mut nonce_bytes)
+                .expect("OS entropy");
             let ciphertext_and_tag = cipher
                 .encrypt(&Nonce::from(nonce_bytes), payload.as_bytes())
                 .unwrap();
