@@ -381,7 +381,7 @@ fn windows_buffer_vectors() {
             .map(|a| windows_buffers::AdapterInfo {
                 name: a["adapter_name"].as_str().unwrap().as_bytes().to_vec(),
                 if_type: u32::try_from(a["if_type"].as_u64().unwrap()).unwrap(),
-                address: hex_bytes(a["physical_address_hex"].as_str().unwrap()),
+                address: Zeroizing::new(hex_bytes(a["physical_address_hex"].as_str().unwrap())),
             })
             .collect();
         assert_reading(

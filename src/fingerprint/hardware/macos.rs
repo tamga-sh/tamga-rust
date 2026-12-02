@@ -12,11 +12,12 @@
 #![allow(unsafe_code)]
 
 use std::ffi::CStr;
+use std::fmt::Write as _;
 
 use objc2_core_foundation::{CFDictionary, CFRetained, CFString, CFType};
 use objc2_io_kit::{
-    io_object_t, kIOMainPortDefault, IOObjectRelease, IORegistryEntryCreateCFProperty,
-    IOServiceGetMatchingService, IOServiceMatching, IO_OBJECT_NULL,
+    io_object_t, IOObjectRelease, IORegistryEntryCreateCFProperty, IOServiceGetMatchingService,
+    IOServiceMatching, IO_OBJECT_NULL,
 };
 use zeroize::Zeroizing;
 
@@ -36,15 +37,18 @@ impl Service {
         let matching = unsafe { IOServiceMatching(PLATFORM_EXPERT_CLASS.as_ptr()) }
             .ok_or(Unavailable::IoError { os_code: None })?;
 
-        // SAFETY: `kIOMainPortDefault` is an extern static the IOKit framework
-        // defines; reading it has no preconditions. The matching dictionary is
-        // handed over by value: `IOServiceGetMatchingService` consumes one
-        // reference to it, which is exactly the one `CFRetained` owns, so it is
-        // neither leaked nor released twice. The returned handle is non-zero
-        // on success and is owned by the caller.
+        // SAFETY: the main port is passed as 0, which IOKit documents as the
+        // default main port (`kIOMainPortDefault` is a synonym for NULL). The
+        // `kIOMainPortDefault` static itself is not used: it only exists from
+        // macOS 12, and referencing it would stop a binary from loading on an
+        // older system. The matching dictionary is handed over by value:
+        // `IOServiceGetMatchingService` consumes one reference to it, which is
+        // exactly the one `CFRetained` owns, so it is neither leaked nor
+        // released twice. The returned handle is non-zero on success and is
+        // owned by the caller.
         let handle = unsafe {
             IOServiceGetMatchingService(
-                kIOMainPortDefault,
+                IO_OBJECT_NULL,
                 // SAFETY (cast): a `CFMutableDictionary` is a `CFDictionary`;
                 // CoreFoundation's mutable collection types are subtypes of
                 // their immutable ones, and the +1 reference moves with it.
@@ -71,7 +75,11 @@ impl Service {
         let string = value
             .downcast::<CFString>()
             .map_err(|_| Unavailable::Missing)?;
-        Ok(Zeroizing::new(string.to_string()))
+        // `to_string()` would grow its buffer in 32-byte steps and leave an
+        // unwiped copy behind; this one is sized up front and wiped on drop.
+        let mut text = Zeroizing::new(String::with_capacity(64));
+        write!(text, "{string}").map_err(|_| Unavailable::Missing)?;
+        Ok(text)
     }
 }
 

@@ -6,6 +6,7 @@
 //! `<root>/var`. Files are read as bytes and judged byte by byte.
 
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use zeroize::Zeroizing;
@@ -75,12 +76,33 @@ impl Reader for LinuxReader {
     }
 }
 
+/// The most any identifier file (a serial, an id, a udev record) may hold.
+const MAX_FILE_BYTES: u64 = 1 << 16;
+/// `mountinfo` has one line per mount, so it gets a larger bound.
+const MAX_MOUNTINFO_BYTES: u64 = 1 << 23;
+
 /// A file's bytes, wiped when dropped. `ENOENT` is `missing`, `EACCES`
 /// `permission-denied`, anything else `io-error`.
+///
+/// Only a regular file is read, and at most `MAX_FILE_BYTES` of it: a symlink to
+/// an endless device or a FIFO must not hang or exhaust memory. A file over the
+/// bound is an `io-error`.
 fn read_bytes(path: &Path) -> Result<Zeroizing<Vec<u8>>, Unavailable> {
-    fs::read(path)
-        .map(Zeroizing::new)
-        .map_err(|err| Unavailable::from_io(&err))
+    read_bounded(path, MAX_FILE_BYTES)
+}
+
+fn read_bounded(path: &Path, limit: u64) -> Result<Zeroizing<Vec<u8>>, Unavailable> {
+    let io = |err: std::io::Error| Unavailable::from_io(&err);
+    let file = fs::File::open(path).map_err(io)?;
+    if !file.metadata().map_err(io)?.is_file() {
+        return Err(Unavailable::IoError { os_code: None });
+    }
+    let mut bytes = Zeroizing::new(Vec::new());
+    file.take(limit + 1).read_to_end(&mut bytes).map_err(io)?;
+    if bytes.len() as u64 > limit {
+        return Err(Unavailable::IoError { os_code: None });
+    }
+    Ok(bytes)
 }
 
 /// A candidate file: `None` if it does not exist, otherwise its finished
@@ -141,7 +163,7 @@ impl LinuxReader {
     /// `maj:min` of the filesystem mounted at `/`: field 3 of the **last**
     /// `mountinfo` line whose field 5 is exactly `/`.
     fn root_device(&self) -> Result<String, Unavailable> {
-        let mountinfo = read_bytes(&self.path("proc/self/mountinfo"))?;
+        let mountinfo = read_bounded(&self.path("proc/self/mountinfo"), MAX_MOUNTINFO_BYTES)?;
         let majmin = mountinfo
             .split(|byte| *byte == b'\n')
             .filter_map(|line| {
@@ -206,7 +228,7 @@ impl LinuxReader {
 /// NIC, `None` if any test fails (an ineligible interface is skipped, never
 /// an error).
 fn eligible_mac(interface: &Path) -> Option<Zeroizing<String>> {
-    let assigned = fs::read(interface.join("addr_assign_type")).ok()?;
+    let assigned = read_bytes(&interface.join("addr_assign_type")).ok()?;
     if normalise::trim_ascii(&assigned) != b"0" {
         return None;
     }
@@ -218,7 +240,7 @@ fn eligible_mac(interface: &Path) -> Option<Zeroizing<String>> {
     if subsystem.file_name().is_some_and(|name| name == "usb") {
         return None;
     }
-    let address = fs::read(interface.join("address")).ok()?;
+    let address = read_bytes(&interface.join("address")).ok()?;
     let mac = normalise::mac_text(&address).ok()?;
     if normalise::is_unowned_mac(&mac) {
         return None;
@@ -298,4 +320,98 @@ fn nvme_controller(disk_name: &str) -> Option<String> {
     let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
     let (controller, namespace) = rest.split_once('n')?;
     (digits(controller) && digits(namespace)).then(|| format!("nvme{controller}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A scratch directory removed when dropped.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(label: &str) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("tamga-hw-linux-{label}-{}", std::process::id()));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn an_identifier_file_over_the_bound_is_an_io_error_not_an_allocation() {
+        let scratch = Scratch::new("big");
+        let big = scratch.0.join("big");
+        fs::write(
+            &big,
+            vec![b'A'; usize::try_from(MAX_FILE_BYTES).unwrap() + 1],
+        )
+        .unwrap();
+        assert_eq!(
+            read_bytes(&big).unwrap_err(),
+            Unavailable::IoError { os_code: None }
+        );
+
+        let fits = scratch.0.join("fits");
+        fs::write(&fits, vec![b'A'; usize::try_from(MAX_FILE_BYTES).unwrap()]).unwrap();
+        assert_eq!(read_bytes(&fits).unwrap().len() as u64, MAX_FILE_BYTES);
+    }
+
+    #[test]
+    fn a_directory_where_a_file_is_expected_is_an_io_error() {
+        let scratch = Scratch::new("dir");
+        assert!(matches!(
+            read_bytes(&scratch.0),
+            Err(Unavailable::IoError { .. })
+        ));
+    }
+
+    #[test]
+    fn a_missing_file_is_missing() {
+        let scratch = Scratch::new("none");
+        assert_eq!(
+            read_bytes(&scratch.0.join("absent")).unwrap_err(),
+            Unavailable::Missing
+        );
+    }
+
+    #[test]
+    fn nvme_controllers_come_only_from_exact_nvme_n_m_names() {
+        assert_eq!(nvme_controller("nvme0n1").as_deref(), Some("nvme0"));
+        assert_eq!(nvme_controller("nvme12n34").as_deref(), Some("nvme12"));
+        for other in [
+            "nvme0c1n1",
+            "nvme0",
+            "nvmen1",
+            "nvme0n",
+            "sda",
+            "nvme0n1p1",
+            "",
+        ] {
+            assert_eq!(nvme_controller(other), None, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn device_numbers_are_two_digit_runs_around_one_colon() {
+        assert_eq!(device_numbers(b" 8:0\n").as_deref(), Ok("8:0"));
+        for bad in [
+            &b""[..],
+            b"8",
+            b"8:",
+            b":0",
+            b"8:0:1",
+            b"a:0",
+            b"../..:0",
+            b"8:0/x",
+        ] {
+            assert_eq!(device_numbers(bad), Err(Unavailable::Missing));
+        }
+    }
 }

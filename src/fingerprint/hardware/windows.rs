@@ -18,8 +18,8 @@ use std::ptr;
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_BUFFER_OVERFLOW, ERROR_FILE_NOT_FOUND,
-    ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, HANDLE,
-    INVALID_HANDLE_VALUE,
+    ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, ERROR_NO_DATA, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,
+    HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
@@ -171,27 +171,39 @@ impl WindowsSystem for Win32 {
     fn firmware_table(&self) -> Result<Zeroizing<Vec<u8>>, Unavailable> {
         // SAFETY: a null buffer with size 0 is the documented way to ask for the
         // required size.
-        let needed = unsafe { GetSystemFirmwareTable(RSMB, 0, ptr::null_mut(), 0) } as usize;
-        if needed == 0 {
-            return Err(last_error());
-        }
-        if needed > MAX_SMBIOS_BYTES {
-            return Err(Unavailable::Missing);
-        }
+        let mut needed = unsafe { GetSystemFirmwareTable(RSMB, 0, ptr::null_mut(), 0) } as usize;
+        // The table can change size between the two calls, so ask again if the
+        // second call reports a larger one than the buffer it was given.
+        for _ in 0..3 {
+            if needed == 0 {
+                return Err(last_error());
+            }
+            if needed > MAX_SMBIOS_BYTES {
+                return Err(Unavailable::Missing);
+            }
 
-        let mut buffer = Zeroizing::new(vec![0u8; needed]);
-        // SAFETY: `buffer` is `needed` writable bytes, and `needed` fits a u32
-        // because it was returned as one.
-        let written =
-            unsafe { GetSystemFirmwareTable(RSMB, 0, buffer.as_mut_ptr(), needed as u32) } as usize;
-        if written == 0 {
-            return Err(last_error());
+            let mut buffer = Zeroizing::new(vec![0u8; needed]);
+            // SAFETY: `buffer` is `needed` writable bytes, and `needed` fits a
+            // u32 because it was returned as one (or is below the cap).
+            let written =
+                unsafe { GetSystemFirmwareTable(RSMB, 0, buffer.as_mut_ptr(), needed as u32) }
+                    as usize;
+            if written == 0 {
+                return Err(last_error());
+            }
+            if written > buffer.len() {
+                // Not filled: `written` is the size now required.
+                needed = written;
+                continue;
+            }
+            // The table may also have shrunk; never hand on more than was
+            // written.
+            buffer.truncate(written);
+            return Ok(buffer);
         }
-        // The table can have shrunk between the two calls; never hand on more
-        // than the second call reported.
-        let used = written.min(buffer.len());
-        buffer.truncate(used);
-        Ok(buffer)
+        Err(Unavailable::IoError {
+            os_code: Some(ERROR_INSUFFICIENT_BUFFER as i32),
+        })
     }
 
     fn volume_extents(&self) -> Result<Zeroizing<Vec<u8>>, Unavailable> {
@@ -269,6 +281,16 @@ impl WindowsSystem for Win32 {
                 )
             };
             if ok != 0 {
+                // A descriptor larger than the buffer is truncated by the driver:
+                // its own `Size` says how much it wanted. Ask again with that,
+                // so a serial near the end is not lost.
+                let wanted = buffer.as_bytes().get(4..8).map_or(0, |size| {
+                    u32::from_le_bytes([size[0], size[1], size[2], size[3]])
+                }) as usize;
+                if wanted > capacity && wanted <= MAX_DESCRIPTOR_BYTES {
+                    capacity = wanted;
+                    continue;
+                }
                 return Ok(buffer.into_returned(returned));
             }
             // SAFETY: only thread-local state is read.
@@ -305,6 +327,8 @@ impl WindowsSystem for Win32 {
             };
             match status {
                 ERROR_SUCCESS => return Ok(collect_adapters(&buffer)),
+                // No adapters at all: nothing to select, not an I/O failure.
+                ERROR_NO_DATA => return Ok(Vec::new()),
                 ERROR_BUFFER_OVERFLOW => {
                     if size_io as usize > MAX_ADAPTER_BYTES {
                         return Err(Unavailable::Missing);
@@ -380,7 +404,7 @@ fn collect_adapters(buffer: &AlignedBuffer) -> Vec<AdapterInfo> {
                 found.push(AdapterInfo {
                     name,
                     if_type: adapter.IfType,
-                    address: adapter.PhysicalAddress[..length].to_vec(),
+                    address: Zeroizing::new(adapter.PhysicalAddress[..length].to_vec()),
                 });
             }
         }
@@ -453,11 +477,13 @@ fn read_machine_guid() -> Result<Zeroizing<String>, Unavailable> {
         return Err(Unavailable::Missing);
     }
     let used = (size as usize).min(data.len());
-    let units: Vec<u16> = data[..used]
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-        .take_while(|unit| *unit != 0)
-        .collect();
+    let units: Zeroizing<Vec<u16>> = Zeroizing::new(
+        data[..used]
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .take_while(|unit| *unit != 0)
+            .collect(),
+    );
     let text = String::from_utf16(&units).map_err(|_| Unavailable::Missing)?;
     Ok(Zeroizing::new(text))
 }

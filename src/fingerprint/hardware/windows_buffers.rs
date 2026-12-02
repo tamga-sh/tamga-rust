@@ -26,14 +26,16 @@ const IF_TYPE_ETHERNET: u32 = 6;
 const IF_TYPE_IEEE80211: u32 = 71;
 
 /// One adapter as `GetAdaptersAddresses` reports it.
-#[derive(Debug, Clone)]
+///
+/// No `Debug`: the address is a raw hardware value.
+#[derive(Clone)]
 pub(super) struct AdapterInfo {
     /// `AdapterName`, a GUID string, as raw bytes.
     pub(super) name: Vec<u8>,
     /// `IfType`.
     pub(super) if_type: u32,
     /// `PhysicalAddress`, trimmed to `PhysicalAddressLength` bytes.
-    pub(super) address: Vec<u8>,
+    pub(super) address: Zeroizing<Vec<u8>>,
 }
 
 fn read_u32(buffer: &[u8], at: usize) -> Option<u32> {
@@ -154,7 +156,11 @@ mod tests {
         ) {
             let adapters: Vec<AdapterInfo> = adapters
                 .into_iter()
-                .map(|(name, if_type, address)| AdapterInfo { name, if_type, address })
+                .map(|(name, if_type, address)| AdapterInfo {
+                    name,
+                    if_type,
+                    address: Zeroizing::new(address),
+                })
                 .collect();
             if let Ok(mac) = select_mac(&adapters) {
                 prop_assert_eq!(mac.len(), 17);

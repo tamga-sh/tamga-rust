@@ -11,8 +11,7 @@ use super::normalise;
 use super::placeholder::gate;
 use super::{Reading, Unavailable};
 
-/// What the walk found.
-#[derive(Debug)]
+/// What the walk found. No `Debug`: the fields are raw hardware values.
 pub(super) struct Fields {
     /// Type 1, UUID at offset `0x08`.
     pub(super) system_uuid: Reading,

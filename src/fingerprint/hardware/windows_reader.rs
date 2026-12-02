@@ -157,12 +157,12 @@ mod tests {
                     AdapterInfo {
                         name: b"{B}".to_vec(),
                         if_type: 6,
-                        address: vec![2, 0, 0, 0, 0, 2],
+                        address: Zeroizing::new(vec![2, 0, 0, 0, 0, 2]),
                     },
                     AdapterInfo {
                         name: b"{A}".to_vec(),
                         if_type: 71,
-                        address: vec![2, 0, 0, 0, 0, 1],
+                        address: Zeroizing::new(vec![2, 0, 0, 0, 0, 1]),
                     },
                 ]),
                 guid: Ok("6A1B2C3D-4E5F-6071-8293-A4B5C6D7E8F9"),
