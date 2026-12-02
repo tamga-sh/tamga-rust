@@ -161,6 +161,12 @@
 //! implement identically would yield two fingerprints for one machine
 //! depending on which SDK the application used.
 //!
+//! For callers who would rather have the SDK pick, [`fingerprint::hardware`]
+//! (feature `hardware-fingerprint`, on by default) reads one hardware
+//! identifier by a fixed order and hashes it with the account UUID —
+//! [`client::Client::detect_fingerprint`] — without spawning a process or
+//! sending any raw value anywhere.
+//!
 //! ## Heartbeat scheduling
 //!
 //! This crate ships no heartbeat scheduler — starting a background task on a
