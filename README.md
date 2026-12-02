@@ -215,7 +215,7 @@ is therefore reserved: `activate_machine` refuses it with an `Api` error coded
 
 ### Sources
 
-| Label | Strength | Where | Readable without root |
+| Label | Strength | Where | Readable without root (research) |
 |---|---|---|---|
 | `smbios-system-uuid` | `hardware` | Windows (default), Linux (pinned only) | Windows yes; Linux usually **no** (`product_uuid` is `0400`; a GitHub-hosted runner could read it, a typical unprivileged account cannot) |
 | `smbios-serial` | `hardware` | Windows, macOS, Linux (pinned only) | Windows, macOS yes; Linux no |
@@ -223,6 +223,13 @@ is therefore reserved: `activate_machine` refuses it with an `Api` error coded
 | `boot-disk-serial` | `hardware` | Linux, Windows | yes, if the disk reports a serial (many VM disks do not) |
 | `permanent-mac` | `hardware-weak` | Linux, Windows | yes |
 | `os-machine-id` | `os-install` | all (opt in) | yes |
+
+The last column is the design research (checked on a Linux VM as an unprivileged
+user), not something this crate's CI proves. In particular the Windows and macOS
+"yes" entries were not measured for an unprivileged account: the GitHub-hosted
+Windows runner's user is an administrator, so a green CI run there does not show
+that a standard user can read them. A source that cannot be read reports
+`permission-denied` instead of failing silently.
 
 Default order, the first usable source wins: Windows `smbios-system-uuid`,
 `smbios-serial`, `boot-disk-serial`, `permanent-mac`; macOS `platform-uuid`,
@@ -261,7 +268,18 @@ let fingerprint = Detector::new("0198a3b1-7c4e-7d21-8f3a-2b6c5d9e1a40")?
 ### Pin the source you first used
 
 1. On first activation, store `fingerprint.source().label()` in your config.
-2. From then on detect with `.sources([Source::from_label(&saved).unwrap()])`.
+2. From then on detect with the saved source. A saved label this version does not
+   know (a config written by a newer SDK, or edited by hand) is not a reason to
+   panic; fall back to the default order or report it:
+
+   ```rust
+   let detector = Detector::new(account_uuid)?;
+   let detector = match Source::from_label(&saved) {
+       Some(source) => detector.sources([source]),
+       None => detector, // unknown label: default order
+   };
+   ```
+
    `detect` refuses a pin that is empty, lists a source twice, or lists
    `os-machine-id` without `allow_os_install_ids(true)` with
    `DetectError::InvalidOptions`, before reading anything: a saved

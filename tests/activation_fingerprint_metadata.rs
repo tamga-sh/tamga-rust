@@ -244,3 +244,71 @@ fn the_client_namespaces_detection_by_its_account_id_and_refuses_a_slug() {
     .unwrap();
     assert!(uuid.detector().is_ok());
 }
+
+/// Every shape of text argument that reached the old `&str` parameter by deref
+/// coercion still compiles and sends the same fingerprint, for both activation
+/// methods. A generic `impl Into<..>` parameter coerces nothing, so each shape
+/// needs an impl; this is the compile-time proof that none was lost.
+macro_rules! every_text_form_activates {
+    ($method:ident) => {{
+        use std::borrow::Cow;
+        use std::rc::Rc;
+        use std::sync::Arc;
+
+        const FP: &str = "fp-form";
+        let server = server().await;
+        let client = client(&server);
+        let license: uuid::Uuid = LICENSE.parse().unwrap();
+        let opts = CreateMachineOptions::default;
+
+        let owned = String::from(FP);
+        let mut owned_mut = String::from(FP);
+        let cow: Cow<'static, str> = Cow::Borrowed(FP);
+        let boxed: Box<str> = Box::from(FP);
+        let arc: Arc<str> = Arc::from(FP);
+        let rc: Rc<str> = Rc::from(FP);
+        let strs = [FP];
+
+        client.$method(license, FP, opts(), None, false).await.unwrap();
+        client.$method(license, owned.clone(), opts(), None, false).await.unwrap();
+        client.$method(license, &owned, opts(), None, false).await.unwrap();
+        client.$method(license, &owned[..], opts(), None, false).await.unwrap();
+        client.$method(license, &mut owned_mut, opts(), None, false).await.unwrap();
+        client.$method(license, &cow, opts(), None, false).await.unwrap();
+        client.$method(license, &boxed, opts(), None, false).await.unwrap();
+        client.$method(license, &arc, opts(), None, false).await.unwrap();
+        client.$method(license, &rc, opts(), None, false).await.unwrap();
+        for text in strs.iter() {
+            // `text` is a `&&str`.
+            client.$method(license, text, opts(), None, false).await.unwrap();
+        }
+        client.$method(license, &&FP, opts(), None, false).await.unwrap();
+
+        let creates: Vec<Value> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path().ends_with("/machines"))
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect();
+        assert_eq!(creates.len(), 11);
+        for body in creates {
+            assert_eq!(body["data"]["attributes"]["fingerprint"], FP);
+            assert_eq!(
+                body["data"]["attributes"]["metadata"],
+                json!({ "fingerprint": { "scheme": "custom" } })
+            );
+        }
+    }};
+}
+
+#[tokio::test]
+async fn every_text_form_that_compiled_before_still_activates() {
+    every_text_form_activates!(activate_machine);
+}
+
+#[tokio::test]
+async fn every_text_form_still_activates_idempotently() {
+    every_text_form_activates!(activate_machine_idempotent);
+}

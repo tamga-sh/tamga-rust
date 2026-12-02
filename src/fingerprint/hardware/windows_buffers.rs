@@ -373,6 +373,39 @@ mod tests {
         );
     }
 
+    /// An offset that points back into the 36-byte header is `missing` even when
+    /// the bytes there are a perfectly good printable string: reading the header
+    /// as if it were the serial would return driver fields as an identifier. The
+    /// shared vectors only reach this rule through a NUL byte, so a mutated bound
+    /// (`< 24` instead of `< 36`) would survive them; this pins it with text.
+    #[test]
+    fn an_offset_inside_the_header_is_missing_even_when_text_is_there() {
+        for offset in [4u32, 24, 28, 30, 33, 35] {
+            let mut buffer = vec![0u8; 48];
+            // Printable text at `offset`, NUL-terminated, entirely inside the
+            // buffer and (for offsets past the offset field itself) not
+            // overwritten by it.
+            let at = usize::try_from(offset).unwrap();
+            buffer[at..at + 4].copy_from_slice(b"ABC\0");
+            buffer[24..28].copy_from_slice(&offset.to_le_bytes());
+            if at < 28 {
+                // The offset field overlaps the text; make the field itself
+                // the only bytes that matter by also placing text after it.
+                buffer[28..32].copy_from_slice(b"XYZ\0");
+            }
+            assert_eq!(
+                descriptor_serial(&buffer).unwrap_err(),
+                Unavailable::Missing,
+                "offset {offset}"
+            );
+        }
+        // The first offset past the header reads normally.
+        let mut buffer = vec![0u8; 48];
+        buffer[24..28].copy_from_slice(&36u32.to_le_bytes());
+        buffer[36..40].copy_from_slice(b"ABC\0");
+        assert_eq!(descriptor_serial(&buffer).unwrap().as_str(), "ABC");
+    }
+
     #[test]
     fn a_firmware_table_above_the_cap_is_missing() {
         assert_eq!(

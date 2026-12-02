@@ -1055,12 +1055,157 @@ mod tests {
         assert_eq!(input.descriptor(), &detected.metadata());
     }
 
+    /// A value the reader really returned, then every way of printing what
+    /// detection reports about it: success, the failure that follows when the
+    /// value is rejected, and the error chain.
     #[test]
-    fn the_error_texts_never_hold_a_read_value() {
-        let reader = Fake::new(LINUX_LIKE, &[(Source::BootDiskSerial, Ok("SN-RAW-VALUE"))]);
+    fn nothing_detection_prints_holds_a_value_that_was_read() {
+        let usable = Fake::new(LINUX_LIKE, &[(Source::BootDiskSerial, Ok("SN-RAW-VALUE"))]);
         let detector = Detector::new(NS).unwrap();
-        let detected = detector.detect_with(&reader).unwrap();
-        assert!(!format!("{detected:?}").contains("SN-RAW-VALUE"));
-        assert!(!format!("{detector:?}").contains("SN-RAW-VALUE"));
+        let detected = detector.detect_with(&usable).unwrap();
+        assert_eq!(*usable.asked.borrow(), [Source::BootDiskSerial]);
+        for text in [
+            format!("{detected:?}"),
+            format!("{detector:?}"),
+            format!("{:?}", detected.source()),
+            format!("{:?}", detected.metadata()),
+            format!("{:?}", FingerprintInput::from(&detected)),
+        ] {
+            assert!(!text.contains("SN-RAW-VALUE"), "{text}");
+        }
+
+        // The same disk, but the reader reports the value as unusable.
+        let rejected = Fake::new(
+            LINUX_LIKE,
+            &[
+                (Source::BootDiskSerial, Err(Unavailable::Placeholder)),
+                (
+                    Source::PermanentMac,
+                    Err(Unavailable::IoError { os_code: Some(5) }),
+                ),
+            ],
+        );
+        let err = detector.detect_with(&rejected).unwrap_err();
+        let mut shown = vec![format!("{err}"), format!("{err:?}")];
+        if let DetectError::NoUsableSource { tried } = &err {
+            for (source, reason) in tried {
+                shown.push(format!("{source} {source:?} {reason} {reason:?}"));
+            }
+        }
+        let mut cause = std::error::Error::source(&err);
+        while let Some(next) = cause {
+            shown.push(format!("{next} {next:?}"));
+            cause = next.source();
+        }
+        for text in shown {
+            assert!(!text.contains("SN-RAW-VALUE"), "{text}");
+            assert!(!text.contains(detected.value()), "{text}");
+        }
+    }
+
+    /// A detected fingerprint sent through `activate_machine` reaches the
+    /// server as the fingerprint attribute plus its descriptor in the metadata,
+    /// whether it is passed by reference or by value.
+    #[tokio::test]
+    async fn a_detected_fingerprint_is_sent_with_its_descriptor() {
+        use serde_json::Value as Json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const LICENSE: &str = "01936f3e-0000-7000-8000-00000000b001";
+        let machine = json!({
+            "type": "machines", "id": "01936f3e-0000-7000-8000-00000000e001",
+            "attributes": {
+                "license_id": LICENSE, "fingerprint": "x", "cores": null, "memory": null,
+                "disk": null, "ip": null, "hostname": null, "platform": null, "name": null,
+                "heartbeat_status": "NOT_STARTED", "last_heartbeat_at": null,
+                "next_heartbeat_at": null, "last_check_out_at": null, "metadata": {},
+                "created": "2026-01-01T00:00:00Z", "updated": "2026-01-01T00:00:00Z"
+            }
+        });
+        let verdict = json!({
+            "data": {
+                "type": "licenses", "id": LICENSE,
+                "attributes": {
+                    "policy_id": "01936f3e-0000-7000-8000-00000000c001",
+                    "product_id": "01936f3e-0000-7000-8000-00000000d001",
+                    "name": null, "key": "k", "status": "ACTIVE", "expiry": null,
+                    "suspended": false, "protected": false, "scheme": null, "encrypted": false,
+                    "strict": false, "floating": false, "max_machines": 1, "max_users": null,
+                    "last_validated_at": null, "last_check_in_at": null,
+                    "last_check_out_at": null, "machines_count": 1, "metadata": {},
+                    "created": "2026-01-01T00:00:00Z", "updated": "2026-01-01T00:00:00Z"
+                }
+            },
+            "meta": { "ts": "2026-01-01T00:00:00Z", "valid": true, "detail": "ok", "code": "VALID" }
+        });
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/accounts/acc-123/machines"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "data": machine })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!(
+                "/v1/accounts/acc-123/licenses/{LICENSE}/actions/validate"
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_json(verdict))
+            .mount(&server)
+            .await;
+        let client = crate::Client::new(
+            crate::ClientConfig::builder("acc-123", server.uri())
+                .auth(crate::transport::AuthTransport::License("k".to_owned()))
+                .max_retries(0)
+                .build(),
+        )
+        .unwrap();
+
+        let reader = Fake::new(
+            LINUX_LIKE,
+            &[(Source::PermanentMac, Ok("aa:bb:cc:dd:ee:ff"))],
+        );
+        let detected = Detector::new(NS)
+            .unwrap()
+            .sources([Source::PermanentMac])
+            .detect_with(&reader)
+            .unwrap();
+        let license: uuid::Uuid = LICENSE.parse().unwrap();
+        let opts = || crate::client::CreateMachineOptions {
+            metadata: Some(json!({ "team": "core" })),
+            ..Default::default()
+        };
+        client
+            .activate_machine(license, &detected, opts(), None, false)
+            .await
+            .unwrap();
+        client
+            .activate_machine_idempotent(license, detected.clone(), opts(), None, false)
+            .await
+            .unwrap();
+
+        let bodies: Vec<Json> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path().ends_with("/machines"))
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect();
+        assert_eq!(bodies.len(), 2);
+        for body in bodies {
+            let attributes = &body["data"]["attributes"];
+            assert_eq!(attributes["fingerprint"], detected.value());
+            assert_eq!(
+                attributes["metadata"],
+                json!({
+                    "team": "core",
+                    "fingerprint": {
+                        "scheme": "tamga-hw-v1",
+                        "source": "permanent-mac",
+                        "strength": "hardware-weak"
+                    }
+                })
+            );
+        }
     }
 }

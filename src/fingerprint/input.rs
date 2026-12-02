@@ -91,24 +91,27 @@ impl std::fmt::Debug for FingerprintInput {
     }
 }
 
-impl From<&str> for FingerprintInput {
-    fn from(value: &str) -> Self {
-        Self::custom(value.to_owned())
+/// Any borrowed text: `&str`, `&String`, `&&str`, `&Cow<str>`, `&Box<str>`,
+/// `&Arc<str>` and so on. Before `activate_machine` took
+/// `impl Into<FingerprintInput>` these all reached its `&str` parameter by deref
+/// coercion, which a generic parameter does not get, so each shape that used to
+/// compile is covered by this one impl.
+impl<T: AsRef<str> + ?Sized> From<&T> for FingerprintInput {
+    fn from(value: &T) -> Self {
+        Self::custom(value.as_ref().to_owned())
+    }
+}
+
+/// A mutable borrow, which also coerced to `&str` before.
+impl<T: AsRef<str> + ?Sized> From<&mut T> for FingerprintInput {
+    fn from(value: &mut T) -> Self {
+        Self::custom((*value).as_ref().to_owned())
     }
 }
 
 impl From<String> for FingerprintInput {
     fn from(value: String) -> Self {
         Self::custom(value)
-    }
-}
-
-// Callers hold the `String` that `compute` returned and pass `&fingerprint`;
-// before this method took `impl Into<FingerprintInput>` that deref-coerced to
-// `&str`. A generic parameter does not coerce, so the reference is spelled out.
-impl From<&String> for FingerprintInput {
-    fn from(value: &String) -> Self {
-        Self::custom(value.clone())
     }
 }
 

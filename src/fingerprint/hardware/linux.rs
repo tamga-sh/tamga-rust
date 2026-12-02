@@ -84,23 +84,45 @@ const MAX_MOUNTINFO_BYTES: u64 = 1 << 23;
 /// A file's bytes, wiped when dropped. `ENOENT` is `missing`, `EACCES`
 /// `permission-denied`, anything else `io-error`.
 ///
-/// Only a regular file is read, and at most `MAX_FILE_BYTES` of it: a symlink to
-/// an endless device or a FIFO must not hang or exhaust memory. A file over the
-/// bound is an `io-error`.
+/// Only a regular file is read, and at most `MAX_FILE_BYTES` of it. A symlink to
+/// an endless device must not exhaust memory, and a FIFO must not hang the
+/// caller: opening a FIFO for reading blocks until a writer appears, so the type
+/// is checked with `stat` **before** the open. A file over the bound is an
+/// `io-error`.
+///
+/// Limit: between the `stat` and the `open` the path could be swapped for a
+/// FIFO. That needs write access to the directory (these are root-owned system
+/// paths), and closing it would need `O_NONBLOCK`, whose value differs per
+/// architecture and cannot be named without a new dependency. The file is
+/// checked again after the open (`fstat`) so a swap to anything else is still
+/// refused.
 fn read_bytes(path: &Path) -> Result<Zeroizing<Vec<u8>>, Unavailable> {
     read_bounded(path, MAX_FILE_BYTES)
 }
 
 fn read_bounded(path: &Path, limit: u64) -> Result<Zeroizing<Vec<u8>>, Unavailable> {
     let io = |err: std::io::Error| Unavailable::from_io(&err);
+    let not_a_regular_file = Unavailable::IoError { os_code: None };
+    if !fs::metadata(path).map_err(io)?.is_file() {
+        return Err(not_a_regular_file);
+    }
     let file = fs::File::open(path).map_err(io)?;
     if !file.metadata().map_err(io)?.is_file() {
-        return Err(Unavailable::IoError { os_code: None });
+        return Err(not_a_regular_file);
     }
-    let mut bytes = Zeroizing::new(Vec::new());
+    // An identifier file is read into a buffer sized for its bound up front, so
+    // the buffer never grows and leaves unwiped copies of a serial behind.
+    // `mountinfo` holds mount paths, not hardware values, and may be megabytes,
+    // so it is allowed to grow.
+    let capacity = if limit <= MAX_FILE_BYTES {
+        usize::try_from(limit + 1).unwrap_or(0)
+    } else {
+        0
+    };
+    let mut bytes = Zeroizing::new(Vec::with_capacity(capacity));
     file.take(limit + 1).read_to_end(&mut bytes).map_err(io)?;
     if bytes.len() as u64 > limit {
-        return Err(Unavailable::IoError { os_code: None });
+        return Err(not_a_regular_file);
     }
     Ok(bytes)
 }
@@ -147,17 +169,13 @@ impl LinuxReader {
             Err(other) => Some(Err(other)),
         };
 
-        let short = || udev_candidate(udev.as_ref(), "ID_SERIAL_SHORT");
-        let scsi = || udev_candidate(udev.as_ref(), "ID_SCSI_SERIAL");
-        let nvme = || {
+        disk_serial(udev.as_ref(), || {
             let controller = nvme_controller(disk_name.as_deref()?)?;
             candidate_file(
                 &self.path("sys/class/nvme").join(controller).join("serial"),
                 |raw| normalise::serial(raw).and_then(gate),
             )
-        };
-
-        first_usable([&short as &dyn Fn() -> Option<Reading>, &scsi, &nvme])
+        })
     }
 
     /// `maj:min` of the filesystem mounted at `/`: field 3 of the **last**
@@ -284,6 +302,19 @@ fn device_numbers(raw: &[u8]) -> Result<String, Unavailable> {
         }
         _ => Err(Unavailable::Missing),
     }
+}
+
+/// The disk's serial from its candidates in order: udev `ID_SERIAL_SHORT`, udev
+/// `ID_SCSI_SERIAL`, then the NVMe controller's `serial` file. A udev record
+/// that exists but could not be read is that candidate's reason, and the next
+/// candidate is still tried.
+fn disk_serial(
+    udev: Option<&Result<Zeroizing<Vec<u8>>, Unavailable>>,
+    nvme: impl Fn() -> Option<Reading>,
+) -> Reading {
+    let short = || udev_candidate(udev, "ID_SERIAL_SHORT");
+    let scsi = || udev_candidate(udev, "ID_SCSI_SERIAL");
+    first_usable([&short as &dyn Fn() -> Option<Reading>, &scsi, &nvme])
 }
 
 /// One udev candidate: `None` when the file or the key is absent, otherwise the
@@ -589,46 +620,29 @@ mod tests {
         );
     }
 
-    /// An NVMe disk whose udev record cannot be read (EACCES) falls through to
-    /// the controller's `serial` file instead of failing the source.
-    #[cfg(unix)]
+    /// A udev record that could not be read (EACCES) is that candidate's reason,
+    /// and the NVMe controller's serial is still tried. The error is injected,
+    /// not produced with file modes, so the test means the same for every user
+    /// (root ignores permission bits).
     #[test]
     fn an_unreadable_udev_record_falls_through_to_the_nvme_serial() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let scratch = Scratch::new("nvme-eacces");
-        let root = &scratch.0;
-        write(
-            root,
-            "proc/self/mountinfo",
-            "28 1 259:0 / / rw - ext4 /dev/nvme0n1 rw\n",
-        );
-        write(root, "sys/devices/pci/nvme/nvme0/nvme0n1/dev", "259:0\n");
-        fs::create_dir_all(root.join("sys/dev/block")).unwrap();
-        std::os::unix::fs::symlink(
-            "../../devices/pci/nvme/nvme0/nvme0n1",
-            root.join("sys/dev/block/259:0"),
-        )
-        .unwrap();
-        write(
-            root,
-            "run/udev/data/b259:0",
-            "E:ID_SERIAL_SHORT=SHOULD-NOT-BE-READ\n",
-        );
-        write(root, "sys/class/nvme/nvme0/serial", "NVME-SERIAL-1\n");
-
-        let udev = root.join("run/udev/data/b259:0");
-        fs::set_permissions(&udev, fs::Permissions::from_mode(0o000)).unwrap();
-        if fs::File::open(&udev).is_ok() {
-            // Running as root: the permission bits do not stop the read, so
-            // there is no EACCES to observe.
-            println!("skipped: permissions are not enforced for this user");
-            return;
-        }
-        let reader = LinuxReader::at(root);
+        let denied = Err(Unavailable::PermissionDenied);
+        let nvme = || Some(Ok(Zeroizing::new("NVME-SERIAL-1".to_owned())));
         assert_eq!(
-            reader.read(Source::BootDiskSerial).unwrap().as_str(),
+            disk_serial(Some(&denied), nvme).unwrap().as_str(),
             "NVME-SERIAL-1"
+        );
+
+        // With nothing usable behind it, the udev error is the reason reported.
+        let nothing = || None;
+        assert_eq!(
+            disk_serial(Some(&denied), nothing).unwrap_err(),
+            Unavailable::PermissionDenied
+        );
+        // No udev file and no NVMe: missing.
+        assert_eq!(
+            disk_serial(None, nothing).unwrap_err(),
+            Unavailable::Missing
         );
     }
 
@@ -654,5 +668,124 @@ mod tests {
             );
         }
         assert_eq!(device_numbers(b"259:0").as_deref(), Ok("259:0"));
+    }
+
+    /// A FIFO where an identifier file should be is refused without being
+    /// opened: opening one for reading would block until a writer appeared.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_is_refused_without_blocking() {
+        let scratch = Scratch::new("fifo");
+        let fifo = scratch.0.join("machine-id");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(
+            made.is_ok_and(|status| status.success()),
+            "mkfifo is needed for this test"
+        );
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let target = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(read_bytes(&target));
+        });
+        let result = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("reading a FIFO must not block");
+        assert_eq!(result.unwrap_err(), Unavailable::IoError { os_code: None });
+
+        // The same through the source: a FIFO at /etc/machine-id is an io-error.
+        write(
+            &scratch.0,
+            "var/lib/dbus/machine-id",
+            "0123456789abcdef0123456789abcdef\n",
+        );
+        fs::create_dir_all(scratch.0.join("etc")).unwrap();
+        let etc_fifo = scratch.0.join("etc/machine-id");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&etc_fifo)
+            .status()
+            .is_ok_and(|status| status.success()));
+        let reader = LinuxReader::at(&scratch.0);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(reader.read(Source::OsMachineId).map(|v| v.to_string()));
+        });
+        let read = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("detect must not hang on a FIFO");
+        // The FIFO is an existing, unusable first candidate; the dbus copy is
+        // still tried and wins.
+        assert_eq!(read.as_deref(), Ok("0123456789abcdef0123456789abcdef"));
+    }
+
+    /// Real files holding recognisable values that every source rejects: what a
+    /// failed detection prints (Display, Debug, the error chain, each reason)
+    /// must not contain any of them.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_detection_never_prints_a_value_it_read() {
+        use crate::fingerprint::hardware::Detector;
+
+        const MARK: &str = "SECRETMARK";
+        let scratch = Scratch::new("redaction");
+        plain_disk(&scratch);
+        let root = &scratch.0;
+        // A control byte in the serial (missing) and a filler in the SCSI one.
+        write(
+            root,
+            "run/udev/data/b8:0",
+            &format!("E:ID_SERIAL_SHORT={MARK}\u{1}RAW\nE:ID_SCSI_SERIAL=To be filled by O.E.M.\n"),
+        );
+        // A NIC whose address file is not a MAC.
+        write(root, "sys/devices/pci/net/eth0/addr_assign_type", "0\n");
+        write(
+            root,
+            "sys/devices/pci/net/eth0/address",
+            &format!("{MARK}-not-a-mac\n"),
+        );
+        fs::create_dir_all(root.join("sys/class/net")).unwrap();
+        std::os::unix::fs::symlink(
+            "../../devices/pci/net/eth0",
+            root.join("sys/class/net/eth0"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("../..", root.join("sys/devices/pci/net/eth0/device")).unwrap();
+        // A machine id with an embedded NUL.
+        fs::create_dir_all(root.join("etc")).unwrap();
+        fs::write(root.join("etc/machine-id"), format!("{MARK}\0tail\n")).unwrap();
+
+        let reader = LinuxReader::at(root);
+        let detector = Detector::new("0198a3b1-7c4e-7d21-8f3a-2b6c5d9e1a40")
+            .unwrap()
+            .allow_os_install_ids(true);
+        let err = detector.detect_with(&reader).unwrap_err();
+
+        let mut shown = vec![
+            format!("{err}"),
+            format!("{err:?}"),
+            format!("{detector:?}"),
+        ];
+        let mut source = std::error::Error::source(&err);
+        while let Some(cause) = source {
+            shown.push(format!("{cause} {cause:?}"));
+            source = cause.source();
+        }
+        for source in [
+            Source::BootDiskSerial,
+            Source::PermanentMac,
+            Source::OsMachineId,
+        ] {
+            let reason = reader.read(source).unwrap_err();
+            shown.push(format!("{reason} {reason:?}"));
+        }
+        for text in &shown {
+            assert!(!text.contains(MARK), "{text}");
+            assert!(!text.contains("O.E.M."), "{text}");
+        }
+        assert!(
+            err.to_string().contains("boot-disk-serial=missing"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("os-machine-id=missing"), "{err}");
     }
 }

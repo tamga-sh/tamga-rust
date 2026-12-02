@@ -8,7 +8,7 @@
 //!
 //! This file only *acquires* raw bytes and text. Interpreting them (walking
 //! SMBIOS structures, reading a descriptor, picking an adapter, normalising)
-//! is the safe code in `smbios.rs`, `windows_buffers.rs` and `readers.rs`.
+//! is the safe code in `smbios.rs`, `windows_buffers.rs` and `windows_reader.rs`.
 
 #![allow(unsafe_code)]
 

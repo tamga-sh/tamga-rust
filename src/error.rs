@@ -706,9 +706,17 @@ impl TamgaError {
     /// break callers' exhaustive matches; this reuses `Api` with a code of its
     /// own.
     pub(crate) fn from_metadata_refusal(err: FingerprintError) -> Self {
+        // Exhaustive on purpose: a new `FingerprintError` variant must choose its
+        // own code here instead of inheriting one by accident.
         let code = match err {
             FingerprintError::ReservedMetadataKey => "FINGERPRINT_METADATA_RESERVED",
-            _ => "METADATA_NOT_AN_OBJECT",
+            FingerprintError::MetadataNotAnObject => "METADATA_NOT_AN_OBJECT",
+            // `compute` refusals never reach this function today.
+            FingerprintError::NoComponents
+            | FingerprintError::EmptyLabel
+            | FingerprintError::InvalidLabel { .. }
+            | FingerprintError::DuplicateLabel { .. }
+            | FingerprintError::ControlCharacterInValue { .. } => "FINGERPRINT_INVALID",
         };
         TamgaError::Api(Box::new(JsonApiError {
             id: "client".to_owned(),
