@@ -126,12 +126,56 @@ fn every_source_reports_a_stable_result() {
     }
 }
 
+/// What the hosted GitHub runners were seen to read (the CI logs of this test
+/// list every source's result per OS). On those runners a source in this list
+/// must read: "some reasoned failure" would pass even if a reader were broken.
+/// A developer's own machine can differ (a Linux laptop without udev data, a VM
+/// without a disk serial), so the strict check runs only under GitHub Actions.
+fn expected_to_read() -> &'static [Source] {
+    if cfg!(target_os = "macos") {
+        &[Source::PlatformUuid, Source::SmbiosSerial]
+    } else if cfg!(windows) {
+        &[
+            Source::SmbiosSystemUuid,
+            Source::SmbiosSerial,
+            Source::BootDiskSerial,
+            Source::PermanentMac,
+            Source::OsMachineId,
+        ]
+    } else if cfg!(target_os = "linux") {
+        // Not `smbios-*`: `product_uuid` is root-only on most machines.
+        &[
+            Source::BootDiskSerial,
+            Source::PermanentMac,
+            Source::OsMachineId,
+        ]
+    } else {
+        &[]
+    }
+}
+
+#[test]
+fn the_sources_a_hosted_runner_offers_actually_read() {
+    if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+        println!("not on GitHub Actions: strict per-source assertions skipped");
+        return;
+    }
+    for source in expected_to_read() {
+        let found = detector()
+            .sources([*source])
+            .allow_os_install_ids(true)
+            .detect()
+            .unwrap_or_else(|err| panic!("{source} should read on this runner: {err}"));
+        assert_eq!(found.source(), *source);
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[test]
-fn the_macos_runner_reads_its_platform_uuid() {
+fn every_mac_reads_its_platform_uuid() {
     let found = detector()
         .sources([Source::PlatformUuid])
         .detect()
-        .expect("IOPlatformUUID should be readable on a macOS runner");
+        .expect("IOPlatformUUID should be readable on a Mac");
     assert_eq!(found.source(), Source::PlatformUuid);
 }

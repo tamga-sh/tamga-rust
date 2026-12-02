@@ -143,6 +143,154 @@ pub(super) fn machine_guid(text: &Zeroizing<String>) -> Reading {
     normalise::machine_id(text.as_bytes()).and_then(gate)
 }
 
+// ── Decisions about the native calls, kept pure so they run on every OS ────
+
+/// Win32 error numbers (`winerror.h`) the reader reacts to.
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_PATH_NOT_FOUND: u32 = 3;
+const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_BUFFER_OVERFLOW: u32 = 111;
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+const ERROR_NO_DATA: u32 = 232;
+const ERROR_MORE_DATA: u32 = 234;
+
+/// Upper bounds on what the OS may ask the reader to allocate. Real values are
+/// a few KiB; the caps keep a misbehaving driver from steering an allocation.
+pub(super) const MAX_SMBIOS_BYTES: usize = 1 << 20;
+pub(super) const MAX_DESCRIPTOR_BYTES: usize = 1 << 16;
+pub(super) const MAX_ADAPTER_BYTES: usize = 1 << 22;
+pub(super) const MAX_VOLUME_EXTENTS: usize = 1024;
+
+/// How the reader names a failed Win32 call: access denied, a missing file or
+/// path, or any other error with its number.
+pub(super) fn win32_reason(code: u32) -> Unavailable {
+    match code {
+        ERROR_ACCESS_DENIED => Unavailable::PermissionDenied,
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Unavailable::Missing,
+        // A DWORD error number fits an i32 in practice, and a wrap would only
+        // change which number is reported.
+        other => Unavailable::IoError {
+            os_code: Some(other as i32),
+        },
+    }
+}
+
+/// `size` if the firmware table may be that large, `missing` if it is above the
+/// cap.
+pub(super) fn firmware_size_within_cap(size: usize) -> Result<usize, Unavailable> {
+    if size > MAX_SMBIOS_BYTES {
+        Err(Unavailable::Missing)
+    } else {
+        Ok(size)
+    }
+}
+
+/// After `GetSystemFirmwareTable` wrote into a buffer of `buffer_len` bytes:
+/// `Some(size)` when the table grew in between and the call must be repeated
+/// with that size, `None` when the buffer holds the table.
+pub(super) fn firmware_size_to_retry(written: usize, buffer_len: usize) -> Option<usize> {
+    (written > buffer_len).then_some(written)
+}
+
+/// The extent capacity to retry with after `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`
+/// failed with `code`. Only `ERROR_MORE_DATA` can be retried, and only to a
+/// larger, bounded count (the header carries the count even on that error).
+pub(super) fn extents_capacity_after_failure(
+    code: u32,
+    count_in_header: usize,
+    capacity: usize,
+) -> Result<usize, Unavailable> {
+    if code != ERROR_MORE_DATA {
+        return Err(win32_reason(code));
+    }
+    if count_in_header <= capacity || count_in_header > MAX_VOLUME_EXTENTS {
+        return Err(Unavailable::Missing);
+    }
+    Ok(count_in_header)
+}
+
+/// The count at the start of a returned `VOLUME_DISK_EXTENTS` buffer, `0` when
+/// the buffer is too short to hold one.
+pub(super) fn extent_count_in_header(buffer: &[u8]) -> usize {
+    read_u32(buffer, 0).map_or(0, |count| usize::try_from(count).unwrap_or(0))
+}
+
+/// After a successful descriptor query: a larger capacity to ask again with
+/// when the descriptor's own `Size` (the `u32` at byte 4) says the driver
+/// wanted more than the buffer held, so a serial near the end is not lost.
+pub(super) fn descriptor_capacity_after_success(buffer: &[u8], capacity: usize) -> Option<usize> {
+    let wanted = read_u32(buffer, 4).and_then(|size| usize::try_from(size).ok())?;
+    (wanted > capacity && wanted <= MAX_DESCRIPTOR_BYTES).then_some(wanted)
+}
+
+/// The capacity to retry a failed descriptor query with: doubled after
+/// `ERROR_INSUFFICIENT_BUFFER` or `ERROR_MORE_DATA` while under the cap,
+/// otherwise the failure.
+pub(super) fn descriptor_capacity_after_failure(
+    code: u32,
+    capacity: usize,
+) -> Result<usize, Unavailable> {
+    let retryable = code == ERROR_INSUFFICIENT_BUFFER || code == ERROR_MORE_DATA;
+    if retryable && capacity < MAX_DESCRIPTOR_BYTES {
+        Ok(capacity * 2)
+    } else {
+        Err(win32_reason(code))
+    }
+}
+
+/// What `GetAdaptersAddresses` returning `code` means.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum AdapterStep {
+    /// The list is in the buffer.
+    Done,
+    /// There are no adapters at all: nothing to select, not an I/O failure.
+    Empty,
+    /// The buffer was too small; retry with this many bytes.
+    Retry(usize),
+}
+
+/// Classifies a `GetAdaptersAddresses` result. `required` is the size the call
+/// wrote back; a request above the cap is `missing`.
+pub(super) fn adapter_step(code: u32, required: usize) -> Result<AdapterStep, Unavailable> {
+    match code {
+        0 => Ok(AdapterStep::Done),
+        ERROR_NO_DATA => Ok(AdapterStep::Empty),
+        ERROR_BUFFER_OVERFLOW if required <= MAX_ADAPTER_BYTES => Ok(AdapterStep::Retry(required)),
+        ERROR_BUFFER_OVERFLOW => Err(Unavailable::Missing),
+        other => Err(win32_reason(other)),
+    }
+}
+
+/// `X:` from the first `written` UTF-16 units of the Windows directory path
+/// (`C:\Windows`). A UNC path or one that did not fit has no boot volume this
+/// reader can open.
+pub(super) fn system_drive_from(units: &[u16], written: usize) -> Result<String, Unavailable> {
+    if written == 0 || written >= units.len() {
+        return Err(Unavailable::Missing);
+    }
+    match (units.first().map(|u| u8::try_from(*u)), units.get(1)) {
+        (Some(Ok(letter)), Some(colon))
+            if *colon == u16::from(b':') && letter.is_ascii_alphabetic() =>
+        {
+            Ok(format!("{}:", char::from(letter)))
+        }
+        _ => Err(Unavailable::Missing),
+    }
+}
+
+/// Whether `size` bytes at `address` lie inside `base..end` and are aligned.
+pub(super) fn region_fits(
+    address: usize,
+    size: usize,
+    base: usize,
+    end: usize,
+    align: usize,
+) -> bool {
+    address % align == 0
+        && address >= base
+        && address.checked_add(size).is_some_and(|last| last <= end)
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
@@ -213,6 +361,136 @@ mod tests {
     }
 
     #[test]
+    fn win32_errors_are_named_by_what_the_caller_can_do() {
+        assert_eq!(win32_reason(5), Unavailable::PermissionDenied);
+        assert_eq!(win32_reason(2), Unavailable::Missing);
+        assert_eq!(win32_reason(3), Unavailable::Missing);
+        assert_eq!(
+            win32_reason(1167),
+            Unavailable::IoError {
+                os_code: Some(1167)
+            }
+        );
+    }
+
+    #[test]
+    fn a_firmware_table_above_the_cap_is_missing() {
+        assert_eq!(
+            firmware_size_within_cap(MAX_SMBIOS_BYTES),
+            Ok(MAX_SMBIOS_BYTES)
+        );
+        assert_eq!(
+            firmware_size_within_cap(MAX_SMBIOS_BYTES + 1),
+            Err(Unavailable::Missing)
+        );
+    }
+
+    #[test]
+    fn a_grown_firmware_table_asks_for_its_new_size() {
+        assert_eq!(firmware_size_to_retry(100, 100), None);
+        assert_eq!(firmware_size_to_retry(60, 100), None);
+        assert_eq!(firmware_size_to_retry(101, 100), Some(101));
+    }
+
+    #[test]
+    fn extents_grow_only_on_more_data_and_only_within_bounds() {
+        assert_eq!(extents_capacity_after_failure(234, 12, 8), Ok(12));
+        assert_eq!(
+            extents_capacity_after_failure(234, 8, 8),
+            Err(Unavailable::Missing)
+        );
+        assert_eq!(
+            extents_capacity_after_failure(234, 1025, 8),
+            Err(Unavailable::Missing)
+        );
+        assert_eq!(
+            extents_capacity_after_failure(5, 12, 8),
+            Err(Unavailable::PermissionDenied)
+        );
+        assert_eq!(extent_count_in_header(&[3, 0, 0, 0, 9]), 3);
+        assert_eq!(extent_count_in_header(&[3, 0]), 0);
+    }
+
+    #[test]
+    fn a_descriptor_grows_by_its_own_size_or_by_doubling_within_the_cap() {
+        let mut buffer = vec![0u8; 8];
+        buffer[4..8].copy_from_slice(&2048u32.to_le_bytes());
+        assert_eq!(descriptor_capacity_after_success(&buffer, 1024), Some(2048));
+        assert_eq!(descriptor_capacity_after_success(&buffer, 2048), None);
+        buffer[4..8].copy_from_slice(&(1u32 << 20).to_le_bytes());
+        assert_eq!(descriptor_capacity_after_success(&buffer, 1024), None);
+        assert_eq!(descriptor_capacity_after_success(&[0; 3], 1024), None);
+
+        assert_eq!(descriptor_capacity_after_failure(122, 1024), Ok(2048));
+        assert_eq!(descriptor_capacity_after_failure(234, 1024), Ok(2048));
+        assert_eq!(
+            descriptor_capacity_after_failure(122, MAX_DESCRIPTOR_BYTES),
+            Err(Unavailable::IoError { os_code: Some(122) })
+        );
+        assert_eq!(
+            descriptor_capacity_after_failure(5, 1024),
+            Err(Unavailable::PermissionDenied)
+        );
+    }
+
+    #[test]
+    fn adapter_results_classify_into_done_empty_retry_or_failure() {
+        assert_eq!(adapter_step(0, 0), Ok(AdapterStep::Done));
+        assert_eq!(adapter_step(232, 0), Ok(AdapterStep::Empty));
+        assert_eq!(adapter_step(111, 20_000), Ok(AdapterStep::Retry(20_000)));
+        assert_eq!(
+            adapter_step(111, MAX_ADAPTER_BYTES + 1),
+            Err(Unavailable::Missing)
+        );
+        assert_eq!(
+            adapter_step(87, 0),
+            Err(Unavailable::IoError { os_code: Some(87) })
+        );
+    }
+
+    #[test]
+    fn the_system_drive_comes_from_a_drive_lettered_path_only() {
+        let path = |text: &str| {
+            let mut units = [0u16; 16];
+            for (slot, unit) in units.iter_mut().zip(text.encode_utf16()) {
+                *slot = unit;
+            }
+            (units, text.encode_utf16().count())
+        };
+        let (units, written) = path("C:\\Windows");
+        assert_eq!(system_drive_from(&units, written).as_deref(), Ok("C:"));
+        let (units, written) = path("\\\\server\\share");
+        assert_eq!(
+            system_drive_from(&units, written),
+            Err(Unavailable::Missing)
+        );
+        let (units, written) = path("1:\\Windows");
+        assert_eq!(
+            system_drive_from(&units, written),
+            Err(Unavailable::Missing)
+        );
+        let (units, _) = path("C:\\Windows");
+        assert_eq!(system_drive_from(&units, 0), Err(Unavailable::Missing));
+        assert_eq!(
+            system_drive_from(&units, units.len()),
+            Err(Unavailable::Missing)
+        );
+        assert_eq!(
+            system_drive_from(&[0x00e9, 0x3a, 0], 2),
+            Err(Unavailable::Missing)
+        );
+    }
+
+    #[test]
+    fn a_region_must_lie_inside_the_buffer_and_be_aligned() {
+        assert!(region_fits(1000, 16, 1000, 1016, 8));
+        assert!(!region_fits(1000, 17, 1000, 1016, 8));
+        assert!(!region_fits(992, 16, 1000, 1016, 8));
+        assert!(!region_fits(1001, 8, 1000, 1016, 8));
+        assert!(!region_fits(usize::MAX - 7, 16, 0, usize::MAX, 1));
+    }
+
+    #[test]
     fn no_adapters_at_all_is_missing() {
         assert_eq!(select_mac(&[]).unwrap_err(), Unavailable::Missing);
     }
@@ -234,8 +512,22 @@ mod tests {
         fn a_descriptor_buffer_never_panics_and_yields_printable_text(
             buffer in proptest::collection::vec(any::<u8>(), 0..200),
         ) {
-            if let Ok(serial) = descriptor_serial(&buffer) {
-                prop_assert!(serial.bytes().all(|b| (0x20..=0x7e).contains(&b)));
+            prop_assert!(descriptor_serial(&buffer)
+                .map_or(true, |serial| serial.bytes().all(|b| (0x20..=0x7e).contains(&b))));
+        }
+
+        #[test]
+        fn a_well_formed_descriptor_yields_its_serial(
+            serial in "[A-Za-z0-9][A-Za-z0-9 ._-]{0,30}[A-Za-z0-9]",
+            padding in 0usize..8,
+        ) {
+            let mut buffer = vec![0u8; 36 + padding];
+            let offset = u32::try_from(36 + padding).unwrap();
+            buffer[24..28].copy_from_slice(&offset.to_le_bytes());
+            buffer.extend(serial.bytes());
+            buffer.push(0);
+            if let Ok(found) = descriptor_serial(&buffer) {
+                prop_assert_eq!(found.as_str(), serial.trim());
             }
         }
 

@@ -454,4 +454,90 @@ mod tests {
             Unavailable::IoError { os_code: None }
         );
     }
+
+    fn write(root: &Path, relative: &str, text: &str) {
+        let path = root.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    /// A plain `/dev/sda` machine whose root filesystem is `8:0`; the udev
+    /// record is left to the caller.
+    #[cfg(unix)]
+    fn plain_disk(scratch: &Scratch) {
+        let root = &scratch.0;
+        write(
+            root,
+            "proc/self/mountinfo",
+            "28 1 8:0 / / rw - ext4 /dev/sda rw\n",
+        );
+        write(root, "sys/devices/pci/sda/dev", "8:0\n");
+        fs::create_dir_all(root.join("sys/dev/block")).unwrap();
+        std::os::unix::fs::symlink("../../devices/pci/sda", root.join("sys/dev/block/8:0"))
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_udev_record_is_the_sources_reason_not_a_fallthrough() {
+        let scratch = Scratch::new("udev-dir");
+        plain_disk(&scratch);
+        // A directory where the udev file should be: readable as nothing.
+        fs::create_dir_all(scratch.0.join("run/udev/data/b8:0")).unwrap();
+        let reader = LinuxReader::at(&scratch.0);
+        assert_eq!(
+            reader.read(Source::BootDiskSerial).unwrap_err(),
+            Unavailable::IoError { os_code: None }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_disk_with_no_udev_record_and_no_nvme_name_is_missing() {
+        let scratch = Scratch::new("no-udev");
+        plain_disk(&scratch);
+        let reader = LinuxReader::at(&scratch.0);
+        assert_eq!(
+            reader.read(Source::BootDiskSerial).unwrap_err(),
+            Unavailable::Missing
+        );
+    }
+
+    #[test]
+    fn a_failed_udev_read_and_a_failed_candidate_file_keep_their_reasons() {
+        let denied = Err(Unavailable::PermissionDenied);
+        assert_eq!(
+            udev_candidate(Some(&denied), "ID_SERIAL_SHORT"),
+            Some(Err(Unavailable::PermissionDenied))
+        );
+        assert!(udev_candidate(None, "ID_SERIAL_SHORT").is_none());
+
+        // A directory where a candidate file should be is an io-error, and it
+        // still counts as an existing candidate.
+        let scratch = Scratch::new("candidate-dir");
+        let found = candidate_file(&scratch.0, |_| unreachable!("nothing was read"));
+        assert!(matches!(found, Some(Err(Unavailable::IoError { .. }))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_interface_whose_device_is_not_a_symlink_is_skipped() {
+        let scratch = Scratch::new("nic-dir");
+        let interface = scratch.0.join("sys/class/net/eth0");
+        write(&scratch.0, "sys/class/net/eth0/addr_assign_type", "0\n");
+        write(
+            &scratch.0,
+            "sys/class/net/eth0/address",
+            "52:54:00:12:34:56\n",
+        );
+        // `device` is a plain directory here, not the link real sysfs has.
+        fs::create_dir_all(interface.join("device")).unwrap();
+        assert!(eligible_mac(&interface).is_none());
+        assert_eq!(
+            LinuxReader::at(&scratch.0)
+                .read(Source::PermanentMac)
+                .unwrap_err(),
+            Unavailable::Missing
+        );
+    }
 }

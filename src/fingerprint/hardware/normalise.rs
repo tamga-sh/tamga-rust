@@ -200,14 +200,21 @@ mod tests {
             if let Ok(id) = machine_id(&bytes) {
                 prop_assert!(id.bytes().all(|b| (0x20..=0x7e).contains(&b) && !b.is_ascii_uppercase()));
             }
-            if let Ok(uuid) = uuid_text(&bytes) {
-                prop_assert_eq!(uuid.len(), 36);
-                prop_assert!(!uuid.bytes().any(|b| b.is_ascii_uppercase()));
-            }
-            if let Ok(mac) = mac_text(&bytes) {
-                prop_assert_eq!(mac.len(), 17);
-                prop_assert!(!mac.bytes().any(|b| b.is_ascii_uppercase()));
-            }
+            prop_assert!(uuid_text(&bytes).map_or(true, |uuid| uuid.len() == 36
+                && !uuid.bytes().any(|b| b.is_ascii_uppercase())));
+            prop_assert!(mac_text(&bytes).map_or(true, |mac| mac.len() == 17
+                && !mac.bytes().any(|b| b.is_ascii_uppercase())));
+        }
+
+        #[test]
+        fn well_formed_uuid_and_mac_text_round_trips_to_lowercase(
+            uuid in "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
+            mac in "[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}",
+        ) {
+            let uuid_text = uuid_text(uuid.as_bytes()).unwrap();
+            prop_assert_eq!(uuid_text.as_str(), uuid.to_ascii_lowercase());
+            let mac_text = mac_text(mac.as_bytes()).unwrap();
+            prop_assert_eq!(mac_text.as_str(), mac.to_ascii_lowercase());
         }
 
         #[test]

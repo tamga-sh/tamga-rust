@@ -978,32 +978,54 @@ mod tests {
     fn io_errors_classify_by_kind_and_keep_only_the_os_code() {
         use std::io::{Error, ErrorKind};
 
+        // OS error numbers mean different things on Unix and Windows (5 is EIO
+        // on one and ACCESS_DENIED on the other), so each OS gets its own.
+        const DENIED: i32 = if cfg!(windows) { 5 } else { 13 };
+        const OTHER: i32 = if cfg!(windows) { 87 } else { 5 };
+
         assert_eq!(
             Unavailable::from_io(&Error::from(ErrorKind::PermissionDenied)),
+            Unavailable::PermissionDenied
+        );
+        assert_eq!(
+            Unavailable::from_io(&Error::from_raw_os_error(DENIED)),
             Unavailable::PermissionDenied
         );
         assert_eq!(
             Unavailable::from_io(&Error::from(ErrorKind::NotFound)),
             Unavailable::Missing
         );
-        // OS error numbers mean different things on Unix and Windows (5 is EIO
-        // on one and ACCESS_DENIED on the other), so the expectation follows
-        // the kind the standard library reports for each code.
-        for code in [1, 5, 33, 87, 1167] {
-            let err = Error::from_raw_os_error(code);
-            let expected = match err.kind() {
-                ErrorKind::PermissionDenied => Unavailable::PermissionDenied,
-                ErrorKind::NotFound => Unavailable::Missing,
-                _ => Unavailable::IoError {
-                    os_code: Some(code),
-                },
-            };
-            assert_eq!(Unavailable::from_io(&err), expected, "os error {code}");
-        }
+        assert_eq!(
+            Unavailable::from_io(&Error::from_raw_os_error(2)),
+            Unavailable::Missing
+        );
+        assert_eq!(
+            Unavailable::from_io(&Error::from_raw_os_error(OTHER)),
+            Unavailable::IoError {
+                os_code: Some(OTHER)
+            }
+        );
         assert_eq!(
             Unavailable::from_io(&Error::other("secret-path-or-value")),
             Unavailable::IoError { os_code: None }
         );
+    }
+
+    #[test]
+    fn the_options_and_namespace_errors_say_what_to_fix() {
+        let namespace = DetectError::InvalidNamespace.to_string();
+        assert!(namespace.starts_with("invalid-namespace"), "{namespace}");
+        let options = DetectError::InvalidOptions.to_string();
+        assert!(options.starts_with("invalid-options"), "{options}");
+        assert!(options.contains("os-machine-id"), "{options}");
+    }
+
+    #[test]
+    fn into_value_gives_the_same_string_as_value() {
+        let reader = Fake::new(LINUX_LIKE, &[(Source::BootDiskSerial, Ok("SN-1"))]);
+        let detected = Detector::new(NS).unwrap().detect_with(&reader).unwrap();
+        let shown = detected.value().to_owned();
+        assert_eq!(detected.into_value(), shown);
     }
 
     #[test]

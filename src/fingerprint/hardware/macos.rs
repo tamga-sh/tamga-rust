@@ -60,10 +60,10 @@ impl Service {
                 Some(CFRetained::cast_unchecked::<CFDictionary>(matching)),
             )
         };
-        if handle == IO_OBJECT_NULL {
-            return Err(Unavailable::IoError { os_code: None });
-        }
-        Ok(Self(handle))
+        // A zero handle means no such service.
+        (handle != IO_OBJECT_NULL)
+            .then_some(Self(handle))
+            .ok_or(Unavailable::IoError { os_code: None })
     }
 
     /// A string property of the service, or `Missing` when the key is absent

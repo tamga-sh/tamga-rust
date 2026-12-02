@@ -197,6 +197,48 @@ mod tests {
             })
     }
 
+    #[test]
+    fn a_string_set_cut_after_one_nul_is_truncated_not_empty() {
+        // Header, formatted area (length 4), then a single NUL: an empty string
+        // set needs two.
+        let table = [1u8, 4, 0, 0, 0];
+        let fields = from_table((2, 6), &table);
+        assert_eq!(fields.system_uuid.unwrap_err(), Unavailable::Missing);
+        assert_eq!(fields.system_serial.unwrap_err(), Unavailable::Missing);
+    }
+
+    /// A well-formed type-1 structure around a chosen serial and UUID bytes,
+    /// then the end-of-table structure.
+    fn table_with(serial: &str, uuid: [u8; 16]) -> Vec<u8> {
+        let mut table = vec![1, 0x1b, 0, 0, 0, 0, 0, 1];
+        table.extend(uuid);
+        table.extend([0, 0, 0]);
+        table.extend(serial.bytes());
+        table.extend([0, 0]);
+        table.extend([127, 4, 0, 0, 0, 0]);
+        table
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1024))]
+
+        #[test]
+        fn a_well_formed_table_yields_exactly_its_serial_and_a_lowercase_uuid(
+            serial in "[A-Za-z0-9][A-Za-z0-9 ._-]{0,30}[A-Za-z0-9]",
+            uuid in proptest::array::uniform16(1u8..=0xfe),
+            minor in 0u8..10,
+        ) {
+            let fields = from_table((2, minor), &table_with(&serial, uuid));
+            assert_well_formed(&fields);
+            // A filler value would be refused; every generated serial here
+            // is longer than one repeated character or contains a different one.
+            if let Ok(found) = &fields.system_serial {
+                prop_assert_eq!(found.as_str(), serial.trim());
+            }
+            prop_assert!(fields.system_uuid.is_ok());
+        }
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(2048))]
 

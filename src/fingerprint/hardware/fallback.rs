@@ -28,8 +28,6 @@ pub(super) fn first_usable<'a>(
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
-
     use zeroize::Zeroizing;
 
     use super::*;
@@ -40,15 +38,10 @@ mod tests {
 
     #[test]
     fn the_first_usable_candidate_wins_and_later_ones_are_not_evaluated() {
-        let later_calls = Cell::new(0);
         let first = || usable("first");
-        let later = || {
-            later_calls.set(later_calls.get() + 1);
-            usable("later")
-        };
+        let later = || -> Option<Reading> { panic!("a later candidate must not be evaluated") };
         let found = first_usable([&first as &dyn Fn() -> Option<Reading>, &later]);
         assert_eq!(found.as_deref().ok().map(String::as_str), Some("first"));
-        assert_eq!(later_calls.get(), 0);
     }
 
     #[test]
