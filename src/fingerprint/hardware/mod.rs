@@ -91,7 +91,7 @@ mod placeholder;
 #[cfg(any(target_os = "linux", windows, test))]
 mod fallback;
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 mod linux;
 
 #[cfg(target_os = "macos")]

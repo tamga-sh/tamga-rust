@@ -9,13 +9,11 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde_json::Value as Json;
 use zeroize::Zeroizing;
 
-use super::fallback::first_usable;
-use super::linux::LinuxReader;
 use super::macos_reader::MACOS_ORDER;
 use super::windows_reader::{smbios_serial_chain, WINDOWS_ORDER};
 use super::{
@@ -133,25 +131,6 @@ fn smbios_raw_vectors() {
     for case in cases(&doc, "cases") {
         let raw = hex_bytes(case["raw_hex"].as_str().unwrap());
         assert_fields(&smbios::from_raw(&raw), &case["expect"], name(case));
-    }
-}
-
-// ── linux-udev.json ──────────────────────────────────────────────────────
-
-#[test]
-fn linux_udev_vectors() {
-    let doc = load("linux-udev.json");
-    for case in cases(&doc, "cases") {
-        let data = match (case.get("text"), case.get("text_hex")) {
-            (Some(text), None) => text.as_str().unwrap().as_bytes().to_vec(),
-            (None, Some(hex)) => hex_bytes(hex.as_str().unwrap()),
-            _ => panic!("{}: exactly one of text, text_hex", name(case)),
-        };
-        let udev = Some(Ok(Zeroizing::new(data)));
-        let short = || super::linux::udev_candidate(udev.as_ref(), "ID_SERIAL_SHORT");
-        let scsi = || super::linux::udev_candidate(udev.as_ref(), "ID_SCSI_SERIAL");
-        let actual = first_usable([&short as &dyn Fn() -> Option<Reading>, &scsi]);
-        assert_reading(&actual, &case["expect"], name(case));
     }
 }
 
@@ -555,8 +534,11 @@ fn detector_vectors() {
 
 #[cfg(unix)]
 mod trees {
+    use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use super::super::fallback::first_usable;
+    use super::super::linux::LinuxReader;
     use super::*;
 
     /// A fake root that is removed when dropped.
@@ -611,6 +593,23 @@ mod trees {
     impl Drop for Root {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn linux_udev_vectors() {
+        let doc = load("linux-udev.json");
+        for case in cases(&doc, "cases") {
+            let data = match (case.get("text"), case.get("text_hex")) {
+                (Some(text), None) => text.as_str().unwrap().as_bytes().to_vec(),
+                (None, Some(hex)) => hex_bytes(hex.as_str().unwrap()),
+                _ => panic!("{}: exactly one of text, text_hex", name(case)),
+            };
+            let udev = Some(Ok(Zeroizing::new(data)));
+            let short = || super::super::linux::udev_candidate(udev.as_ref(), "ID_SERIAL_SHORT");
+            let scsi = || super::super::linux::udev_candidate(udev.as_ref(), "ID_SCSI_SERIAL");
+            let actual = first_usable([&short as &dyn Fn() -> Option<Reading>, &scsi]);
+            assert_reading(&actual, &case["expect"], name(case));
         }
     }
 
