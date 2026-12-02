@@ -261,7 +261,10 @@ pub(super) fn adapter_step(code: u32, required: usize) -> Result<AdapterStep, Un
 }
 
 /// One round of a native call that may need a bigger buffer.
-#[derive(Debug, PartialEq, Eq)]
+///
+/// `Debug` and comparison exist for the tests only: the payload can be a raw
+/// descriptor or firmware table, which has no business in a `{:?}`.
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(super) enum Attempt<T> {
     /// The call produced its result.
     Done(T),
@@ -808,6 +811,75 @@ mod tests {
             "query failed: permission-denied"
         );
         assert!(describe(&Ok(Zeroizing::new(vec![]))).contains("Size=None"));
+    }
+
+    /// The descriptor the OS reported is only the first `returned` bytes of the
+    /// buffer it was given; the rest is the zeroed allocation. A string that is
+    /// not terminated inside the returned bytes must stay unterminated: if the
+    /// whole buffer were handed on, the zero tail would supply the NUL and a
+    /// truncated serial would look valid.
+    #[test]
+    fn a_zero_tail_after_the_returned_bytes_never_terminates_the_serial() {
+        let mut buffer = vec![0u8; 96];
+        buffer[24..28].copy_from_slice(&36u32.to_le_bytes());
+        buffer[36..42].copy_from_slice(b"ABCDEF");
+        // The OS reported 42 bytes: the string ends there, with no NUL.
+        let serial_from = |returned: u32| {
+            descriptor_attempt(true, 0, &buffer, returned, 4096)
+                .map(|bytes| descriptor_serial(&bytes).map(|serial| serial.to_string()))
+        };
+        assert_eq!(serial_from(42), Attempt::Done(Err(Unavailable::Missing)));
+        // With the NUL inside the returned bytes the same string is the serial.
+        assert_eq!(serial_from(43), Attempt::Done(Ok("ABCDEF".to_owned())));
+        // The same holds for the volume extents buffer.
+        assert_eq!(
+            extents_attempt(true, 0, &buffer, 42, 8).map(|bytes| bytes.len()),
+            Attempt::Done(42)
+        );
+    }
+
+    /// Each cap is inclusive: a request exactly at the limit is allowed and one
+    /// byte (or extent) over it is refused.
+    #[test]
+    fn every_cap_is_exact_at_its_boundary() {
+        assert_eq!(
+            extents_capacity_after_failure(234, MAX_VOLUME_EXTENTS, 8),
+            Ok(MAX_VOLUME_EXTENTS)
+        );
+        assert_eq!(
+            extents_capacity_after_failure(234, MAX_VOLUME_EXTENTS + 1, 8),
+            Err(Unavailable::Missing)
+        );
+        assert_eq!(
+            adapter_step(111, MAX_ADAPTER_BYTES),
+            Ok(AdapterStep::Retry(MAX_ADAPTER_BYTES))
+        );
+        assert_eq!(
+            adapter_step(111, MAX_ADAPTER_BYTES + 1),
+            Err(Unavailable::Missing)
+        );
+        let mut size = vec![0u8; 8];
+        size[4..8].copy_from_slice(&u32::try_from(MAX_DESCRIPTOR_BYTES).unwrap().to_le_bytes());
+        assert_eq!(
+            descriptor_capacity_after_success(&size, 1024),
+            Some(MAX_DESCRIPTOR_BYTES)
+        );
+        size[4..8].copy_from_slice(
+            &u32::try_from(MAX_DESCRIPTOR_BYTES + 1)
+                .unwrap()
+                .to_le_bytes(),
+        );
+        assert_eq!(descriptor_capacity_after_success(&size, 1024), None);
+        assert_eq!(
+            descriptor_capacity_after_failure(122, MAX_DESCRIPTOR_BYTES - 1),
+            Ok((MAX_DESCRIPTOR_BYTES - 1) * 2)
+        );
+        assert!(descriptor_capacity_after_failure(122, MAX_DESCRIPTOR_BYTES).is_err());
+        assert_eq!(
+            firmware_size_within_cap(MAX_SMBIOS_BYTES),
+            Ok(MAX_SMBIOS_BYTES)
+        );
+        assert!(firmware_size_within_cap(MAX_SMBIOS_BYTES + 1).is_err());
     }
 
     #[test]
