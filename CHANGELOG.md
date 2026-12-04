@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.8.0](https://github.com/tamga-sh/tamga-rust/compare/v0.7.0...v0.8.0) - 2026-12-04
+
+### Features
+
+- [**breaking**] Read the server's fingerprint provenance and the policy minimum ([#80](https://github.com/tamga-sh/tamga-rust/pull/80)) (c151912)
+
+
+### Testing
+
+- Pin the returned-bytes bound and the exact cap boundaries ([#78](https://github.com/tamga-sh/tamga-rust/pull/78)) (4e3691f)
+
+
+
 ## [0.7.0](https://github.com/tamga-sh/tamga-rust/compare/v0.6.2...v0.7.0) - 2026-12-02
 
 ### Features
