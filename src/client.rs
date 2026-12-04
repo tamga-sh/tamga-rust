@@ -1838,6 +1838,15 @@ impl Client {
         if let Some(ref search) = opts.search {
             builder = builder.query(&[("filter[q]", search.as_str())]);
         }
+        if !opts.fingerprint_strengths.is_empty() {
+            let csv = opts
+                .fingerprint_strengths
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            builder = builder.query(&[("filter[fingerprint_strength]", csv)]);
+        }
         if let Some(number) = opts.page_number {
             builder = builder.query(&[("page[number]", number.to_string())]);
         }
@@ -2902,6 +2911,14 @@ pub struct ListMachinesOptions {
     /// you need one, filter the results yourself (as
     /// [`Client::find_machine_by_fingerprint`] does).
     pub search: Option<String>,
+    /// `filter[fingerprint_strength]` — keep only machines whose fingerprint
+    /// the server rates as one of these (sent as one comma-separated value; an
+    /// empty list sends nothing). To find the weak ones, ask for
+    /// `HardwareWeak`, `OsInstall`, `Custom` and `Unreported` rather than
+    /// reading [`crate::models::machine::MachineAttributes::fingerprint_below_minimum`]
+    /// off every page: that flag follows each machine's policy, this filter
+    /// does not.
+    pub fingerprint_strengths: Vec<crate::models::machine::FingerprintStrength>,
     /// `page[number]`, 1-based. Defaults to 1 server-side.
     pub page_number: Option<i64>,
     /// `page[size]`. Defaults to [`DEFAULT_SERVER_PAGE_SIZE`] server-side and

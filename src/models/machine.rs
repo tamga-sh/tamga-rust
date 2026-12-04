@@ -9,6 +9,10 @@
 //!   server's own column comment says so, and these are the values that
 //!   feed the licence's `machines_memory_count`/`machines_disk_count`
 //!   totals and the `MEMORY_LIMIT_EXCEEDED`/`DISK_LIMIT_EXCEEDED` checks.
+//! - `FingerprintStrength`: how the server rates a machine's fingerprint
+//!   (`HARDWARE`, `HARDWARE_WEAK`, `OS_INSTALL`, `CUSTOM`, `UNREPORTED`), next
+//!   to the `fingerprint_scheme`, `fingerprint_source` and
+//!   `fingerprint_below_minimum` attributes of `MachineResource`.
 //! - `HeartbeatStatus`: `NOT_STARTED` → `ALIVE` → `DEAD` → `RESURRECTED`.
 //!   The server's window **is** `policy.heartbeat_duration`, falling back to
 //!   600s (10 min) only when that column is null; the write responses carry
@@ -120,6 +124,33 @@ pub struct MachineAttributes {
     pub next_heartbeat_at: Option<jiff::Timestamp>,
     /// Timestamp of the last machine-file checkout.
     pub last_check_out_at: Option<jiff::Timestamp>,
+    /// How the fingerprint was derived: `"tamga-hw-v1"` for a hardware
+    /// fingerprint from [`crate::fingerprint::hardware`], `"custom"` for one
+    /// the vendor chose, `None` when the activation reported nothing. A
+    /// self-description the client made, not something the server verified.
+    /// Absent from a response of a server that predates it.
+    #[serde(default)]
+    pub fingerprint_scheme: Option<String>,
+    /// Which hardware source produced the fingerprint (`"boot-disk-serial"`,
+    /// `"smbios-system-uuid"`, `"permanent-mac"`, …), when the scheme is
+    /// `tamga-hw-v1` and the label is one the server knows; `None` otherwise.
+    /// Compare with [`crate::fingerprint::hardware::Source::label`].
+    #[serde(default)]
+    pub fingerprint_source: Option<String>,
+    /// How far the fingerprint can be trusted to identify the hardware. The
+    /// server derives it from [`Self::fingerprint_source`] and never from
+    /// what the client claims, so a patched client cannot talk its way up.
+    /// [`FingerprintStrength::Unreported`] on a machine created before the
+    /// server tracked provenance and on a response from an older server.
+    #[serde(default)]
+    pub fingerprint_strength: FingerprintStrength,
+    /// `true` when [`Self::fingerprint_strength`] ranks below the machine's
+    /// policy's [`crate::models::policy::PolicyAttributes::fingerprint_min_strength`]
+    /// *as it is now*, so editing the policy re-flags machines created under
+    /// the old minimum. Always `false` when the policy sets none. A flag
+    /// only: the server never refuses an activation over it.
+    #[serde(default)]
+    pub fingerprint_below_minimum: bool,
     /// Arbitrary caller-set metadata.
     pub metadata: serde_json::Value,
     /// Creation timestamp.
@@ -158,6 +189,88 @@ impl MachineAttributes {
         // A negative window (clock skew between the two server stamps) is not
         // a window: `try_from` rejects it, so it surfaces as `None`.
         std::time::Duration::try_from(next.duration_since(last)).ok()
+    }
+}
+
+/// How far a machine's fingerprint can be trusted to identify the hardware,
+/// as the **server** rates it (`fingerprint_strength` on a machine,
+/// `fingerprint_min_strength` on a policy, `filter[fingerprint_strength]` on
+/// the machine list).
+///
+/// Distinct from [`crate::fingerprint::hardware::Strength`], which is what this
+/// SDK *claims* in `metadata.fingerprint` when it activates. The server does
+/// not trust that claim: it rates the machine from the source label alone, in
+/// the spelling below.
+///
+/// The decoder is lenient: any other wire value becomes
+/// [`FingerprintStrength::Unknown`] with the string kept, so a level the server
+/// adds later does not make a whole machine or policy resource undecodable.
+/// There is deliberately no ordering here: whether a machine is below its
+/// policy's minimum is the server's verdict,
+/// [`MachineAttributes::fingerprint_below_minimum`], and a client-side
+/// re-derivation would have to guess where an `Unknown` level ranks.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum FingerprintStrength {
+    /// Read from firmware or the boot disk: `smbios-system-uuid`,
+    /// `smbios-serial`, `platform-uuid` or `boot-disk-serial`.
+    Hardware,
+    /// Real hardware, but easy to change: `permanent-mac`.
+    HardwareWeak,
+    /// An id the operating system generated at install time
+    /// (`os-machine-id`): it survives neither a reinstall nor a cloned disk.
+    OsInstall,
+    /// A fingerprint the vendor chose. The server can say nothing about it.
+    Custom,
+    /// The activation reported no provenance, or the machine predates it.
+    /// The server cannot say anything about it either. Also what a response
+    /// that lacks the attribute decodes to.
+    #[default]
+    Unreported,
+    /// Any wire value not matching a known variant.
+    Unknown(String),
+}
+
+impl FingerprintStrength {
+    /// The wire spelling (`"HARDWARE"`, `"HARDWARE_WEAK"`, `"OS_INSTALL"`,
+    /// `"CUSTOM"`, `"UNREPORTED"`), or the unrecognised string itself.
+    ///
+    /// This is what `filter[fingerprint_strength]` takes and what a policy's
+    /// `fingerprint_min_strength` is set with.
+    pub fn as_str(&self) -> &str {
+        match self {
+            FingerprintStrength::Hardware => "HARDWARE",
+            FingerprintStrength::HardwareWeak => "HARDWARE_WEAK",
+            FingerprintStrength::OsInstall => "OS_INSTALL",
+            FingerprintStrength::Custom => "CUSTOM",
+            FingerprintStrength::Unreported => "UNREPORTED",
+            FingerprintStrength::Unknown(s) => s,
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for FingerprintStrength {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        Ok(match s.as_str() {
+            "HARDWARE" => FingerprintStrength::Hardware,
+            "HARDWARE_WEAK" => FingerprintStrength::HardwareWeak,
+            "OS_INSTALL" => FingerprintStrength::OsInstall,
+            "CUSTOM" => FingerprintStrength::Custom,
+            "UNREPORTED" => FingerprintStrength::Unreported,
+            _ => FingerprintStrength::Unknown(s),
+        })
+    }
+}
+
+impl serde::Serialize for FingerprintStrength {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
     }
 }
 
