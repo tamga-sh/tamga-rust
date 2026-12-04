@@ -665,6 +665,18 @@ pub struct PolicyAttributes {
     pub max_processes: Option<i32>,
     /// Associated-user limit, if set.
     pub max_users: Option<i32>,
+    /// The weakest machine fingerprint this policy's vendor wants to see, or
+    /// `None` (the default) for no minimum. The server stores only
+    /// `HARDWARE`, `HARDWARE_WEAK` or `OS_INSTALL` here; a minimum of
+    /// `CUSTOM` or `UNREPORTED` would flag nothing.
+    ///
+    /// **Warn-only.** A machine below it is still activated and still
+    /// validates; it is flagged by
+    /// [`crate::models::machine::MachineAttributes::fingerprint_below_minimum`]
+    /// and by a `machine.fingerprint.weak` webhook raised at activation. Absent
+    /// from a response of a server that predates it.
+    #[serde(default)]
+    pub fingerprint_min_strength: Option<crate::models::machine::FingerprintStrength>,
     /// Arbitrary caller-set metadata.
     pub metadata: serde_json::Value,
     /// Creation timestamp.

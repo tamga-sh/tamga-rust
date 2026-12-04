@@ -400,6 +400,18 @@ exposed as `Client::check_for_upgrade` — see the first bullet for the trap in 
 - `activate_machine` writes `metadata.fingerprint` (also for a plain string, as `{"scheme":"custom"}`) and
   refuses a caller-owned `fingerprint` metadata key. `TamgaError` is not `#[non_exhaustive]`, so that
   refusal is a client-side `TamgaError::Api` (`FINGERPRINT_METADATA_RESERVED`), not a new variant.
+- **The server rates the fingerprint; the SDK only reads the rating** (`tamga-api` 0.5.2). A machine carries
+  `fingerprint_scheme`, `fingerprint_source`, `fingerprint_strength` and `fingerprint_below_minimum`; a policy
+  carries `fingerprint_min_strength`; `GET /machines` takes `filter[fingerprint_strength]` (CSV).
+  `models::machine::FingerprintStrength` is the **server's** spelling (`HARDWARE`, `HARDWARE_WEAK`,
+  `OS_INSTALL`, `CUSTOM`, `UNREPORTED` plus `Unknown(String)`), not
+  `fingerprint::hardware::Strength` (the lower-case label this SDK *claims* in `metadata.fingerprint`;
+  the server ignores that claim and rates from the source). All four machine attributes and the policy one
+  are `#[serde(default)]`: an older server, and a `.mach` file issued before it, omit them and must keep
+  decoding, as `Unreported` / `None` / `false`. There is no ordering on `FingerprintStrength` on purpose;
+  `fingerprint_below_minimum` is the server's verdict against the policy's *current* minimum, and it only
+  flags, never refuses. The proof and machine-file signatures cover the raw payload bytes, not a
+  re-serialised `MachineAttributes`, so adding fields cannot change what verifies.
 
 ## Critical Dependency Notes
 

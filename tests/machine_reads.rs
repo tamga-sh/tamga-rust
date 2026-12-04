@@ -175,6 +175,7 @@ async fn list_machines_sends_offset_params_never_a_keyset_cursor() {
             search: Some("needle".to_string()),
             page_number: Some(3),
             page_size: Some(100),
+            ..Default::default()
         })
         .await
         .unwrap();
