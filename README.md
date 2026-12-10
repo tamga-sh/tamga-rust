@@ -8,6 +8,19 @@
 Official Rust SDK for Tamga. Integrate license activation, offline
 verification, and machine management into your Rust applications.
 
+> **Upgrade note: ML-DSA-87 only.** Every signature Tamga produces is now
+> ML-DSA-87 (FIPS 204), a post-quantum signature: public keys are 2614-byte
+> SPKI DER, signatures are 4627 bytes, and each format is signed under its own
+> FIPS 204 context string. Ed25519, ECDSA and RSA are gone from the server and
+> from this SDK, with no fallback and no transition period. If you embed a
+> public key, **embed the account's new ML-DSA-87 key** from
+> `GET /v1/accounts/{account}/signing-keys` (an entry with
+> `algorithm: "ml_dsa_87"`; `Client::list_signing_keys` returns it). Files,
+> offline proofs, response signatures and keys made by an older server no
+> longer verify: upgrade the server, check licence and machine files out again,
+> and ship a release that carries the new key. See
+> [Upgrading from 0.8](#upgrading-from-08-ed25519--ecdsa--rsa).
+
 ## Install
 
 ```bash
@@ -21,7 +34,10 @@ need 1.89 and `sha2` 0.11.3 needs 1.88, and a consumer on 1.88 fails to build
 (measured, see CONTRIBUTING.md). Releases before 0.7.0 built on 1.85; 0.7.0
 raised the floor because of the dependency versions the hardware-fingerprint
 release moved to. A dependency's own requirement can rise later, so the MSRV job
-pins the lockfile it checks.
+pins the lockfile it checks. The ML-DSA-87 release did not raise it: the
+signature code calls aws-lc through `aws-lc-sys` (MSRV 1.71), the same native
+library the previous releases already built through `aws-lc-rs`, so the build
+needs the same C toolchain as before and nothing new.
 
 TLS backend is selectable: `rustls-tls` is on by default, `native-tls` is
 available instead.
@@ -456,27 +472,32 @@ let pair = verify_license_and_machine(&lic_pem, &mach_pem, &license_key, &finger
    reply has no licence, so it is never product-bound: a client with a pin or
    any scope must use `validate_by_id` (or `validate_by_key`).
 4. **Require signed validation replies** with `ResponseSigning { key_set,
-   require: true }`. Without `require`, anyone who can strip headers can
+   require: true }`. A signed `2xx` reply is a body envelope,
+   `{"meta":{"signed":{"body","content_digest","signature_input","signature"}}}`;
+   the client verifies it with the key its `keyid` names (no other key of the
+   set is tried) and hands you the original body it carries, never the
+   unverified one. Without `require`, anyone who can rewrite the body can
    downgrade the check away. The signature also covers the request body the
    client sent, so a relay that strips `scope.fingerprint` or
    `scope.entitlements` from a validate request cannot pass the server's
-   signed `VALID` on. `require` applies to 2xx replies; an error reply that
-   does carry signature headers is verified too.
+   signed `VALID` on. `require` applies to `2xx` replies; a reply that claims to
+   be signed (it has `meta.signed`) is always verified, and a non-2xx reply is
+   an ordinary error.
 5. **Gate features only on what is signed**: `LicenseAttributes::entitlements`
    and `metadata` from a verified file (`required_entitlements` does this).
    Entitlements under `included` are unsigned. An absent list is
    `ENTITLEMENTS_UNAVAILABLE`, never "none required".
-6. **Offline proofs: use v2**, with a fresh verifier nonce in `dataset` and a
+6. **Offline proofs** (`v3.`): use a fresh verifier nonce in `dataset` and a
    `max_age`:
 
 ```rust
-use tamga::proof_v2::{verify_offline_proof_v2, ExpectedProofV2, MaxAge};
+use tamga::proof_v3::{verify_offline_proof_v3, ExpectedProofV3, MaxAge};
 
 // Vendor side: client.generate_offline_proofs(machine_id, Some(json!({"nonce": nonce})))
-let verified = verify_offline_proof_v2(
-    &proof_v2,
+let verified = verify_offline_proof_v3(
+    &proof,
     &keys,
-    &ExpectedProofV2 {
+    &ExpectedProofV3 {
         account_id,
         machine_id,
         fingerprint,
@@ -489,8 +510,8 @@ let verified = verify_offline_proof_v2(
 )?;
 ```
 
-   The `v1x0` proof (`verify_offline_proof`) binds no time and no licence or
-   product; it is deprecated.
+   `v3.` is the only proof format; any other prefix is
+   `ProofError::MalformedProof`, never verified.
 
 **Trust anchor rule.** A key set fetched at runtime is only trustworthy in a
 backend the vendor controls. An application installed on a customer's machine
@@ -552,7 +573,7 @@ use tamga::checkout::license_file::verify_license_file_with_key_set_options;
 use tamga::checkout::options::LicenseVerifyOptions;
 
 // Compiled into the build; `pem` came from `client.check_out_license(..)`.
-let keys = SigningKeySet::from_public_keys([ACCOUNT_ED25519_PUBKEY_B64])?;
+let keys = SigningKeySet::from_public_keys([ACCOUNT_ML_DSA_PUBKEY_B64])?;
 let options = LicenseVerifyOptions {
     expected_product_id: Some(PRODUCT_ID),
     require_encrypted: true,
@@ -599,20 +620,17 @@ error (`CheckoutError::InvalidJson`), never a pass. A cached file from before
 that date has to be checked out again.
 
 Machine files verify the same way through
-`tamga::checkout::machine_file::verify_machine_file`, with three differences:
-the signature scheme comes from the licence's own `scheme` field rather than
-being fixed to Ed25519, decrypting one needs both the licence key **and** the
-machine fingerprint, and an encrypted `.mach` file's `enc` is
+`tamga::checkout::machine_file::verify_machine_file`, with two differences:
+decrypting one needs both the licence key **and** the machine fingerprint, and
+an encrypted `.mach` file's `enc` is
 `"<nonce_b64>.<cipher_b64>"` — two separately base64-encoded halves, where the
 `.lic` form is a single blob. `verify_machine_file_with_claims` and
 `verify_machine_file_at` mirror their licence-file counterparts, including the
 server-timestamp escape hatch. Proving a `.mach` belongs to a licence needs
 `verify_license_and_machine` (see the checklist).
 
-The lighter-weight machine proofs (`"v1x0.<base64 signature>"`, always RSA-2048
-PKCS#1 v1.5 / SHA-256, `tamga::proof::verify_offline_proof`) are **deprecated**:
-they bind no time and no licence or product, so a proof once issued stays
-valid forever. Use proof v2 (`tamga::proof_v2`).
+Machine proofs are `"v3.<payload>.<signature>"` (`tamga::proof_v3`): signed,
+time-stamped, and bound to a licence and product.
 
 ### Surviving a signing-key rotation
 
@@ -623,8 +641,9 @@ forgery produces, and nothing distinguishes "this build needs the new key" from
 "refuse this customer".
 
 Verify through a key set instead. The `kid` claim inside the signed payload
-names the signer, and `tamga::crypto::ed25519::key_id` computes that id from any
-public key you hold:
+names the signer, and `tamga::crypto::ml_dsa::key_id` (SHA-384 over the SPKI
+DER, first eight bytes, lower-case hex) computes that id from any public key
+you hold:
 
 ```rust
 use tamga::checkout::key_set::SigningKeySet;
@@ -662,32 +681,64 @@ rotating, and by keeping retired keys in the set. Fetching the set
 fine in a vendor backend, and nowhere else. A raw licence key cannot call
 `GET /signing-keys` in any case: it needs `account.read`.
 
-Also worth knowing: **Ed25519 only.** Rotation mints Ed25519 keys and nothing
-else is published, and `.mach` files signed under an RSA or ECDSA scheme carry a
-`kid` naming the account's *Ed25519* key regardless of what actually signed
-them. Verify those with `verify_machine_file` and the licence's own `scheme`; a
-rotation is not a distinguishable outcome for them.
+### Signatures and context strings
 
-### Compatibility warning: both offline formats are v2 only
+Every signature is ML-DSA-87 (FIPS 204, pure, hedged) under the account key,
+and every format has its own FIPS 204 context string. The verifier you call
+fixes the context; it is never read from the input:
 
-`alg` must end in `+v2`, and the signed `meta` claims (`iat`, `exp`, `jti`,
-`kid`) live inside the signature. **A v1-issued `.lic` or `.mach` file is
-rejected outright — there is no fallback path**
-(`src/checkout/license_file.rs::verify_license_file_at`,
-`src/checkout/machine_file.rs::verify_machine_file_at`), so any caller holding
-a v1 file must check out a fresh one. This is a real behavioural break, and it
-is the point of v2: in v1 the requested TTL lived only in the unsigned JSON:API
-envelope around the certificate, so a 24-hour trial file stayed
-cryptographically valid forever, and the AES key was derived by zero-padding
-the licence key rather than through HKDF.
+| Format | Verifier | Context string |
+|---|---|---|
+| licence file (`.lic`) | `checkout::license_file::verify_*` | `tamga/license-file/v1` |
+| machine file (`.mach`) | `checkout::machine_file::verify_*` | `tamga/machine-file/v1` |
+| offline proof `v3.` | `proof_v3::verify_offline_proof_v3` | `tamga/offline-proof/v3` |
+| signed validation reply | `response_signature` / `ResponseSigning` | `tamga/validation-response/v1` |
 
-For machine files this is also a **bug fix**: until now the verifier split
-`alg` at the first `+` and compared the whole remainder (`ed25519+v2`) against
-the bare signing suffix (`ed25519`), so every file the server actually issued
-was refused as an unsupported algorithm, and it read an encrypted `enc` as one
-base64 blob, which this crate's strict base64 engine refuses outright at the
-`.` separator. Nothing that verified before verifies differently now — nothing
-verified before.
+A file's `BEGIN` label must name the kind of the verifier it is handed to
+(`MalformedPem` otherwise), and a genuine machine file relabelled as a licence
+file still fails, because the licence-file context does not verify a
+machine-file signature. The `alg` field is not signed, so it is pinned: only
+`base64+ml-dsa-87` and `aes-256-gcm+ml-dsa-87` are accepted.
+
+### Upgrading from 0.8 (Ed25519 / ECDSA / RSA)
+
+The Tamga API's ML-DSA-87 release made ML-DSA-87 the only asymmetric
+signature, and this SDK dropped every other algorithm with it (the
+`ed25519-dalek` and `aws-lc-rs` dependencies and `crypto::ed25519`,
+`crypto::rsa`, `proof` and `proof_v2` are gone). An unreleased ECDSA P-384
+draft of this change was superseded before it shipped.
+
+- **Server.** Upgrade the server first: an older server signs nothing this
+  release can verify.
+- **Keys.** `verify_*` functions take a `tamga::crypto::ml_dsa::PublicKey`,
+  built with `PublicKey::from_base64` from the 2614-byte SPKI DER the
+  `signing-keys` route publishes (`algorithm: "ml_dsa_87"`). An Ed25519, ECDSA
+  or RSA key, or another ML-DSA parameter set, is rejected when you build it.
+  `SigningKeySet::find` returns that `PublicKey`. The account attribute is
+  `mlDsa87PublicKey`.
+- **Files.** `alg` must be exactly `base64+ml-dsa-87` or
+  `aes-256-gcm+ml-dsa-87`, for licence and machine files alike. There is no
+  `+v2` marker and no per-licence `scheme` argument any more. Any other `alg`
+  is `CheckoutError::UnsupportedAlgorithm`.
+- **Proofs.** Only `v3.` proofs verify (`proof_v3::verify_offline_proof_v3`);
+  `generate_offline_proof` returns that proof, and `OfflineProofs` no longer
+  has a `proof_v2` field.
+- **Signed replies.** The request header is
+  `Tamga-Accept-Signature: algorithm="ml-dsa-87"; nonce="…"`, and the
+  signature travels in the reply body (`meta.signed`), not in headers.
+  `verify_response_signature` takes the envelope body and returns
+  `VerifiedResponse { body, created, kid }`, whose `body` is the original
+  reply; `SignatureHeaders` is gone and `is_signed_envelope` tells a signed
+  reply from an unsigned one.
+- **Scheme.** `LicenseScheme` has one variant, `MlDsa87Sign`
+  (`ML_DSA_87_SIGN`). An unset scheme means the same; use
+  `LicenseScheme::resolve`. An unrecognised string is an unknown scheme.
+- **Verification is strict.** The signature must be exactly 4627 bytes, the
+  key a 2614-byte ML-DSA-87 SPKI with the fixed prefix, and the `alg` is
+  matched exactly before the signature is checked.
+
+Nothing signed by an older server verifies, whatever its `alg`. Check out
+fresh files, and generate fresh proofs, after the server upgrade.
 
 ## Security notes
 
@@ -716,17 +767,18 @@ verified before.
   `verify_license_file_at`/`verify_machine_file_at` rather than trusting a
   local clock a user can wind back.
 - **The signature covers the base64 string, not the decoded bytes.** The
-  Ed25519 signature is verified over the ASCII/UTF-8 bytes of the `enc`
+  ML-DSA-87 signature is verified over the ASCII/UTF-8 bytes of the `enc`
   field's base64 *string* (`src/checkout/license_file.rs` passes
-  `cert.enc.as_bytes()` to `src/crypto/ed25519.rs::verify`). This replicates
+  `cert.enc.as_bytes()` to `src/crypto/ml_dsa.rs::verify`). This replicates
   the server's signing behaviour exactly; verifying against decoded bytes
   rejects every genuine file.
-- **Machine-file algorithm selection never trusts the file.** The signature
-  scheme comes from the caller-supplied `scheme`, because the self-declared
-  `alg` string cannot disambiguate `RSA_2048_PKCS1_SIGN` from
-  `RSA_2048_JWT_RS256` — and letting untrusted input pick a crypto primitive
-  is an algorithm-confusion risk regardless
-  (`src/checkout/machine_file.rs::verify_machine_file`).
+- **There is nothing for an attacker to select.** The verifier is pinned to
+  ML-DSA-87 and to the context string of the function called; the
+  self-declared `alg` only chooses between the plain and the encrypted `enc`
+  layout, and it is compared exactly, so there is no algorithm-confusion
+  surface (`src/checkout/machine_file.rs::parse_alg`). The context string is
+  passed to aws-lc as FIPS 204 encodes it (`src/crypto/ml_dsa.rs`), never
+  emulated by prepending bytes to the message.
 - **`429` is handled, with capped and jittered backoff.** `Retry-After` is
   parsed as delta-seconds (`src/client.rs::Client::parse_retry_after`) and
   clamped to 60 seconds so a hostile or misconfigured proxy cannot park the
@@ -751,9 +803,9 @@ verified before.
 - **Verification errors are deliberately coarse.** "Wrong key" and "tampered
   ciphertext" both surface as `CryptoError::DecryptionFailed`
   (`src/error.rs::CryptoError`) — a finer-grained error would be an oracle.
-- **The `rsa` crate is banned.** RUSTSEC-2023-0071 (Marvin timing attack) is
-  unpatched, so all RSA verification goes through `aws-lc-rs`
-  (`src/crypto/rsa.rs`); the ban is enforced in CI by `deny.toml`.
+- **The `rsa` crate is banned** in `deny.toml` (RUSTSEC-2023-0071, the Marvin
+  timing attack, is unpatched), so it cannot arrive through another
+  dependency.
 
 ## Known gaps
 
@@ -874,10 +926,14 @@ verified before.
   in singleplayer mode it does so even for a path with no account segment — so
   a credential the policy refuses would `401` the one call meant to isolate
   that failure from a host-header misconfiguration.
-- `tests/fixtures/machine-file-v2/` holds server-produced `.mach` files; there
-  is no server-produced `.lic` fixture yet, so licence-file coverage uses files
-  built in-process. The `.mach` fixtures are the server's own files, including
-  the `license_id`/`policy_id` it has signed since 2026-09-06.
+- `tests/fixtures/ml-dsa/` holds the server's own ML-DSA-87 conformance
+  vectors: a licence file, a machine file, certificates signed under the wrong
+  context, proofs and signed replies. Their licence and machine payloads carry
+  only some attributes, so those tests assert that every cryptographic gate
+  passes and the typed parse (or the machine id check) is what refuses them.
+  Full machine files written by the server's real encoder are in
+  `tests/fixtures/machine-file-ml-dsa/` and verify end to end; the rest of the
+  licence and machine coverage uses files built in-process.
 
 ## Documentation
 

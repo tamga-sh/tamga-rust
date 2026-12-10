@@ -4,9 +4,10 @@
 
 `tamga-rust` is the reference implementation for the whole Tamga SDK family — `tamga-c` exposes this exact crate through a C ABI, and `tamga-java`/`tamga-swift` bind to `tamga-c` in turn. A cryptographic bug here propagates to three other SDKs. The highest-risk code lives in:
 
-- [`src/crypto/`](src/crypto/) — Ed25519, RSA-PKCS1/PSS (via `aws-lc-rs`, never the banned `rsa` crate), ECDSA-P256, AES-256-GCM, and the HKDF-SHA256 derivations for both offline file types.
+- [`src/crypto/`](src/crypto/) — ML-DSA-87 (FIPS 204) verification with a per-format context string, through aws-lc via `aws-lc-sys` (`src/crypto/ml_dsa.rs`, the only `unsafe` code outside the hardware readers), AES-256-GCM, and the HKDF-SHA256 derivations for both offline file types.
+- [`src/response_signature.rs`](src/response_signature.rs) — signed validation replies (the `meta.signed` body envelope).
 - [`src/checkout/`](src/checkout/) — `.lic`/`.mach` file parse/verify/decrypt.
-- [`src/proof.rs`](src/proof.rs) — offline proof generate/verify, byte-exact JSON serialization.
+- [`src/proof_v3.rs`](src/proof_v3.rs) — offline `v3.` proof verification.
 
 ## Supported Versions
 
@@ -38,9 +39,13 @@ who wish to be credited.
 Given this SDK's actual attack surface (an offline file/proof verifier, not
 a server), the highest-severity class of bug is **a verifier that accepts
 something it should reject** — for example, a signature check computed over
-the wrong bytes, a scheme dispatch that picks the wrong algorithm, or an
-offline proof that verifies against a differently-serialized (but
-semantically equivalent) payload.
+the wrong bytes, an accepted signature that is not exactly 4627 bytes, an
+`alg` or key of another algorithm that is not refused, a signature accepted
+under another format's FIPS 204 context string (for example a machine file
+accepted by the licence-file verifier), a context chosen from the input
+rather than by the function called, a signed validation reply whose
+unverified body reaches the caller, or an offline proof that verifies against
+a differently-serialized (but semantically equivalent) payload.
 
 ## Known, Deliberate Non-Vulnerabilities
 
@@ -48,7 +53,7 @@ The following are intentional design decisions, not bugs, and reports about
 them will be closed without action (though corrections/clarifications are
 welcome):
 
-- The `.lic`/`.mach` Ed25519 signature is verified over the ASCII/UTF-8 bytes
+- The `.lic`/`.mach` ML-DSA-87 signature is verified over the ASCII/UTF-8 bytes
   of the `enc` field's base64 **string**, not over its decoded bytes
   (`src/checkout/license_file.rs::verify_license_file_at`). This replicates
   the server's signing behaviour exactly; verifying over decoded bytes would
@@ -57,12 +62,18 @@ welcome):
   validate/check-in endpoints (a server-side gap, not a client-side one) —
   this SDK still always sends its configured credentials for
   forward-compatibility.
-- Offline licence files must be format v2. A file whose `alg` does not end in
-  `+v2` is rejected outright with no fallback
-  (`src/checkout/license_file.rs::verify_license_file_at`). Refusing v1 is
-  the fix, not a regression: v1 carried the requested TTL only in the
-  unsigned JSON:API envelope, so a trial file stayed cryptographically valid
-  forever.
+- Files, proofs, replies and keys from a server older than the ML-DSA-87
+  release are rejected outright with no fallback: an `alg` other than
+  `base64+ml-dsa-87` or `aes-256-gcm+ml-dsa-87` is `UnsupportedAlgorithm`, a
+  proof not prefixed `v3.` is malformed, a signature made with an empty or
+  another context string does not verify, and a key that is not a 2614-byte
+  ML-DSA-87 SPKI cannot be constructed. Refusing them is the fix, not a
+  regression: the server no longer signs any other way, and a verifier that
+  kept the old algorithms would be a downgrade target.
+- A signed validation reply is verified only with the key its `keyid` names;
+  the other keys of the set are not tried. Verifying files and proofs, by
+  contrast, tries every key in the set before decoding, and reads the `kid`
+  only to label a failure.
 - `CryptoError` deliberately does not distinguish "wrong key" from "tampered
   ciphertext" (`src/error.rs::CryptoError`) — a finer-grained error would be
   an oracle for an attacker probing for valid inputs.
