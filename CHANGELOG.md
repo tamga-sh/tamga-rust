@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.9.0](https://github.com/tamga-sh/tamga-rust/compare/v0.8.0...v0.9.0) - 2026-12-10
+
+### Features
+
+- Verify signatures with ML-DSA-87 under per-format FIPS 204 contexts ([#82](https://github.com/tamga-sh/tamga-rust/pull/82)) (97e3275)
+
+
+
 ## [0.8.0](https://github.com/tamga-sh/tamga-rust/compare/v0.7.0...v0.8.0) - 2026-12-04
 
 ### Features
