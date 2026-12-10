@@ -423,7 +423,8 @@ use tamga::transport::AuthTransport;
 use tamga::{Client, ClientConfig};
 
 // 1. Keys compiled into the build: the current key and every retired one.
-let keys = SigningKeySet::from_public_keys([CURRENT_KEY_B64, RETIRED_KEY_B64])?;
+let keys = SigningKeySet::from_public_keys([CURRENT_KEY_B64])?
+    .with_retired_public_keys([RETIRED_KEY_B64])?;
 
 // 3 + 4. A product-pinned client that requires signed validation replies.
 let client = Client::new(
@@ -521,6 +522,11 @@ edited config could then inject the attacker's own key and sign any licence.
 Rotation is handled by shipping the new public key in a release *before*
 rotating, and by keeping retired keys in the set. `Client::signing_key_set` and
 `Client::list_signing_keys` are for vendor tooling and backends.
+
+Retired keys verify licence files, machine files and offline proofs, which may
+predate a rotation. A signed validation reply is live and always signed by the
+active key, so `ResponseSigning` never accepts one signed by a key marked
+retired (`with_retired_public_keys`, or `status: "retired"` in the fetched set).
 
 ## Auth transports
 
@@ -634,16 +640,13 @@ time-stamped, and bound to a licence and product.
 
 ### Surviving a signing-key rotation
 
-Verifying against one embedded key collapses two very different outcomes into
-one error. A file signed before the account rotated its signing key is
-authentic — but it fails against the current key with exactly the error a
-forgery produces, and nothing distinguishes "this build needs the new key" from
-"refuse this customer".
+Verifying against one embedded key stops accepting genuine files the day the
+account rotates its signing key: a file signed before the rotation fails
+against the new key.
 
-Verify through a key set instead. The `kid` claim inside the signed payload
-names the signer, and `tamga::crypto::ml_dsa::key_id` (SHA-384 over the SPKI
-DER, first eight bytes, lower-case hex) computes that id from any public key
-you hold:
+Verify through a key set holding the current key and the retired ones instead.
+`tamga::crypto::ml_dsa::key_id` (SHA-384 over the SPKI DER, first eight bytes,
+lower-case hex) computes the `kid` of any public key you hold:
 
 ```rust
 use tamga::checkout::key_set::SigningKeySet;
@@ -651,13 +654,15 @@ use tamga::checkout::license_file::verify_license_file_with_key_set;
 use tamga::error::CheckoutError;
 
 // Keys compiled into the build: the current one and every retired one.
-let keys = SigningKeySet::from_public_keys([KEY_A_B64, KEY_B_B64])?;
+let keys = SigningKeySet::from_public_keys([CURRENT_KEY_B64])?
+    .with_retired_public_keys([RETIRED_KEY_B64])?;
 
 match verify_license_file_with_key_set(&pem, &keys, Some(license_key)) {
     Ok(verified) => { /* authentic and in date */ }
-    Err(CheckoutError::UnknownSigningKey { kid }) => {
-        // Signed by a key this build does not carry: the account rotated and
-        // this release predates it. Report the kid; the remedy is a release
+    Err(CheckoutError::VerificationFailed { trusted_kids }) => {
+        // No key this build carries signed the file: a forgery, or a key the
+        // account rotated to after this release. Log `trusted_kids` and refuse
+        // the file; if genuine files fail after a rotation, ship a release
         // that carries the new public key. Do not fetch keys to repair it.
     }
     Err(e) => { /* tampered, expired, or malformed — refuse it */ }
@@ -665,10 +670,9 @@ match verify_license_file_with_key_set(&pem, &keys, Some(license_key)) {
 ```
 
 Every key in the set is tried against the signature before a byte of the file
-is decoded; the `kid` is read afterwards, only to label a failure. So a set
-that predates a rotation is still `UnknownSigningKey` and a forgery is still
-`VerificationFailed` — and once a signature has verified, `DecryptionFailed`
-can only mean the wrong licence key.
+is decoded, and a file none of them verifies is never opened: the error names
+the set's own `kid`s, never anything the file claims. Once a signature has
+verified, `DecryptionFailed` can only mean the wrong licence key.
 
 **Trust anchor.** A key set fetched at runtime is only trustworthy in a backend
 the vendor controls. An application installed on a customer's machine or site
@@ -677,8 +681,8 @@ fetched keys into that set — a rogue host, a TLS-intercepting proxy or an
 edited config could then inject the attacker's own key and sign any licence.
 Rotation is handled by shipping the new public key in a release *before*
 rotating, and by keeping retired keys in the set. Fetching the set
-(`Client::signing_key_set`) and fetching it again on `UnknownSigningKey` are
-fine in a vendor backend, and nowhere else. A raw licence key cannot call
+(`Client::signing_key_set`) and fetching it again after a rotation are fine in
+a vendor backend, and nowhere else. A raw licence key cannot call
 `GET /signing-keys` in any case: it needs `account.read`.
 
 ### Signatures and context strings
@@ -736,6 +740,14 @@ draft of this change was superseded before it shipped.
 - **Verification is strict.** The signature must be exactly 4627 bytes, the
   key a 2614-byte ML-DSA-87 SPKI with the fixed prefix, and the `alg` is
   matched exactly before the signature is checked.
+- **Key sets.** `CheckoutError::UnknownSigningKey` is gone. A file no key in
+  the set verifies is `CheckoutError::VerificationFailed { trusted_kids }`
+  (a proof: `ProofError::VerificationFailed { trusted_kids }`), whatever `kid`
+  it claims, because the unverified file is no longer decoded or decrypted to
+  read one. `SigningKeySet::from_resources` computes each `kid` itself and
+  skips a row whose `id` differs. Add retired keys with
+  `with_retired_public_keys`: they verify files and proofs, never a signed
+  validation reply. `ResponseSigning::with_nonce_source_for_test` is removed.
 
 Nothing signed by an older server verifies, whatever its `alg`. Check out
 fresh files, and generate fresh proofs, after the server upgrade.

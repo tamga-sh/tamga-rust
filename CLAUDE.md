@@ -341,10 +341,14 @@ exposed as `Client::check_for_upgrade` — see the first bullet for the trap in 
 - **`kid` is SHA-384 over the account's SPKI DER, and everything is signed by ML-DSA-87.** The
   claim is the first 8 bytes of that hash, lower-case hex (`crypto::ml_dsa::key_id`), and
   `GET /signing-keys` publishes only `ml_dsa_87` keys (a row of any other algorithm is skipped when
-  building a key set). The key-set verifiers for files and proofs try every held key against the
-  signature first and read the `kid` only to label a failure — do not reinstate the
-  kid-selects-the-key order there. Signed validation replies are the one place the `keyid` selects
-  the key, because the contract says so.
+  building a key set, and so is a row whose `id` is not the `kid` computed from its key). The
+  key-set verifiers for files and proofs try every held key against the signature first; when none
+  verifies they return `VerificationFailed { trusted_kids }` without decoding or decrypting
+  anything — do not reinstate the kid-selects-the-key order, or a "decode to read the kid and label
+  the failure" step (that was `UnknownSigningKey`, removed in 0.9, as in the JS and Python SDKs). Signed validation
+  replies are the one place the `keyid` selects the key, because the contract says so, and there a
+  key marked retired is never used (`SigningKeySet::find_active`): replies are live and signed by
+  the active key, while files and proofs may predate a rotation and accept retired keys.
 - **A licence key cannot call `GET /signing-keys` either.** Same shape as the `GET /policies/{id}`
   bullet above — `AccountPolicy::can_read` requires `account.read` and `Role::LicenseToken`'s fixed
   permission set (`shared/authz/mod.rs:236-261`) does not include it, so `403` for every raw
@@ -357,8 +361,8 @@ exposed as `Client::check_for_upgrade` — see the first bullet for the trap in 
   into an installed application's set lets a rogue host, a TLS-intercepting proxy or an edited
   config inject the attacker's key and sign any licence. Rotation = ship the new public key in a
   release *before* rotating, keep retired keys. Never present "pinned in the binary" and "fetched
-  from `/signing-keys`" as equivalent, and never advise "on `UnknownSigningKey`, fetch again" to a
-  client app (vendor backends only). `tests/trust_anchor_docs.rs` guards the wording.
+  from `/signing-keys`" as equivalent, and never advise "on a verification failure, fetch again" to
+  a client app (vendor backends only). `tests/trust_anchor_docs.rs` guards the wording.
 - **One account, one signing key set, many products.** A licence file of product A verifies in
   product B unless the caller says which product it expects: `LicenseVerifyOptions::expected_product_id`
   offline, `ClientConfig::product_id` online. The offline verifiers also enforce, always: plain

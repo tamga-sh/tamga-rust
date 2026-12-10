@@ -70,10 +70,16 @@ welcome):
   ML-DSA-87 SPKI cannot be constructed. Refusing them is the fix, not a
   regression: the server no longer signs any other way, and a verifier that
   kept the old algorithms would be a downgrade target.
-- A signed validation reply is verified only with the key its `keyid` names;
-  the other keys of the set are not tried. Verifying files and proofs, by
-  contrast, tries every key in the set before decoding, and reads the `kid`
-  only to label a failure.
+- A signed validation reply is verified only with the key its `keyid` names,
+  and never with a key marked retired: replies are live and signed by the
+  active key. The other keys of the set are not tried. Verifying files and
+  proofs, by contrast, tries every key in the set, retired ones included,
+  before decoding; when none verifies the result is `VerificationFailed` with
+  the set's own `kid`s, and the unverified payload is never decoded or
+  decrypted.
+- `SigningKeySet::from_resources` computes each key's `kid` itself and drops a
+  row whose served `id` differs, so a mislabelled row cannot stand in for
+  another key.
 - `CryptoError` deliberately does not distinguish "wrong key" from "tampered
   ciphertext" (`src/error.rs::CryptoError`) — a finer-grained error would be
   an oracle for an attacker probing for valid inputs.
