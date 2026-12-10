@@ -356,15 +356,13 @@ pub fn verify_machine_file_with_options_at(
 }
 
 /// As [`verify_machine_file`], verifying against a set of keys the caller
-/// trusts rather than one, and labelling a failure by the file's own `kid`
-/// claim.
+/// trusts rather than one.
 ///
-/// Same rotation problem, same two distinct outcomes as
-/// [`crate::checkout::license_file::verify_license_file_with_key_set`]: no
-/// held key verifies and the `kid` is unknown →
-/// [`crate::error::CheckoutError::UnknownSigningKey`] (a key set that predates the rotation); no
-/// held key verifies and the `kid` is held →
-/// [`crate::error::CryptoError::VerificationFailed`] (a forgery). Every held
+/// Same rotation rule as
+/// [`crate::checkout::license_file::verify_license_file_with_key_set`]: when
+/// no held key verifies, the result is
+/// [`crate::error::CheckoutError::VerificationFailed`] with the set's own
+/// `kid`s, and neither half of `enc` is opened. Every held
 /// key is tried before either half of `enc` is decoded; after a verified
 /// signature, [`crate::error::CryptoError::DecryptionFailed`] can only mean
 /// the wrong licence key or fingerprint.
@@ -441,10 +439,8 @@ pub fn verify_machine_file_with_key_set_options_at(
             let plaintext = open_verified(&cert, encoding, license_key, fingerprint, options)?;
             finish(&plaintext, fingerprint, now_unix, options)
         }
-        // No held key signed this: opened only so the `kid` can label it.
-        None => {
-            Err(keys.label_failure(decode_plaintext(&cert, encoding, license_key, fingerprint)))
-        }
+        // No held key signed this: neither half of the payload is opened.
+        None => Err(keys.verification_failed()),
     }
 }
 
@@ -711,29 +707,25 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_kid_on_a_machine_file_is_distinct_from_a_bad_signature() {
+    fn an_unverified_machine_file_fails_alike_whatever_kid_it_names() {
         let signing = TestKey::generate();
         let other = TestKey::generate();
         let keys = key_set(&[&other]);
+        let expected_kids = vec![other.kid()];
 
-        // Names a kid nothing in the set holds.
         let unknown = build_pem(
             &signing,
             &payload_json(None, "0f0f0f0f0f0f0f0f"),
             None,
             None,
         );
-        assert!(matches!(
-            verify_machine_file_with_key_set_at(&unknown, &keys, None, None, ISSUED_AT).unwrap_err(),
-            CheckoutError::UnknownSigningKey { ref kid } if kid == "0f0f0f0f0f0f0f0f"
-        ));
-
-        // Names a kid the set *does* hold — but a different key signed it.
         let forged = build_pem(&signing, &payload_json(None, &other.kid()), None, None);
-        assert!(matches!(
-            verify_machine_file_with_key_set_at(&forged, &keys, None, None, ISSUED_AT).unwrap_err(),
-            CheckoutError::Crypto(CryptoError::VerificationFailed)
-        ));
+        for pem in [&unknown, &forged] {
+            assert!(matches!(
+                verify_machine_file_with_key_set_at(pem, &keys, None, None, ISSUED_AT).unwrap_err(),
+                CheckoutError::VerificationFailed { ref trusted_kids } if *trusted_kids == expected_kids
+            ));
+        }
     }
 
     #[test]
@@ -776,7 +768,8 @@ mod tests {
     fn the_machine_key_set_path_verifies_before_it_decrypts() {
         // After a verified signature, the wrong FINGERPRINT is the same
         // wrong-key report as the wrong licence key; against a set that does
-        // not hold the signer the signature failure stands.
+        // not hold the signer the ciphertext is never opened, whatever keys
+        // the caller passes.
         let signing = TestKey::generate();
         let other = TestKey::generate();
         let pem = build_pem(
@@ -787,17 +780,16 @@ mod tests {
         );
 
         let stale = key_set(&[&other]);
-        assert!(matches!(
-            verify_machine_file_with_key_set_at(
-                &pem,
-                &stale,
-                Some("wrong-key"),
-                Some(FINGERPRINT),
-                ISSUED_AT
-            )
-            .unwrap_err(),
-            CheckoutError::Crypto(CryptoError::VerificationFailed)
-        ));
+        for (key, fp) in [
+            (Some("wrong-key"), Some(FINGERPRINT)),
+            (Some(LICENSE_KEY), Some(FINGERPRINT)),
+            (None, None),
+        ] {
+            assert!(matches!(
+                verify_machine_file_with_key_set_at(&pem, &stale, key, fp, ISSUED_AT).unwrap_err(),
+                CheckoutError::VerificationFailed { ref trusted_kids } if *trusted_kids == [other.kid()]
+            ));
+        }
 
         let held = key_set(&[&signing]);
         for (key, fp) in [("wrong-key", FINGERPRINT), (LICENSE_KEY, "fp-other")] {

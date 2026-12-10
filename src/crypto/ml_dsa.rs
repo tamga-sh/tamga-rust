@@ -208,7 +208,10 @@ pub fn verify(
         return Err(CryptoError::InvalidKey);
     }
     let pkey = Pkey(pkey);
-    let md = MdCtx::new().ok_or(CryptoError::VerificationFailed)?;
+    let Some(md) = MdCtx::new() else {
+        clear_errors();
+        return Err(CryptoError::VerificationFailed);
+    };
     let ctx_str = context.as_bytes();
 
     // SAFETY: `md.0` and `pkey.0` are valid and non-null for the whole block.

@@ -2407,10 +2407,10 @@ impl Client {
     ///
     /// In a vendor backend this is one call, worth holding for the life of the
     /// process: a rotation adds a key rather than invalidating the ones already
-    /// there, and
-    /// [`crate::error::CheckoutError::UnknownSigningKey`] means the set predates
-    /// a rotation, so the backend fetches again. That remedy is for backends
-    /// only; a customer-side application ships a release instead.
+    /// there. If genuine files start failing with
+    /// [`crate::error::CheckoutError::VerificationFailed`] after a rotation,
+    /// the backend fetches again. That remedy is for backends only; a
+    /// customer-side application ships a release instead.
     ///
     /// Carries the same licence-key restriction as
     /// [`Self::list_signing_keys`].

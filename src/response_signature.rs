@@ -30,7 +30,6 @@
 
 use base64::Engine as _;
 use sha2::{Digest, Sha512};
-use std::sync::Arc;
 
 use crate::checkout::key_set::SigningKeySet;
 use crate::crypto::ml_dsa::Context;
@@ -39,10 +38,6 @@ use crate::crypto::ml_dsa::Context;
 /// body's `ts` (`meta.ts`, or the top-level `ts` of quick-validate), in
 /// seconds.
 pub const MAX_CREATED_TS_SKEW_SECS: i64 = 60;
-
-/// A replaceable nonce generator. `RefUnwindSafe` keeps [`ResponseSigning`] (and
-/// so `ClientConfig`) as unwind-safe as it was before it held one.
-type NonceSource = dyn Fn() -> String + Send + Sync + std::panic::RefUnwindSafe;
 
 const NONCE_BYTES: usize = 24;
 const NONCE_MIN_LEN: usize = 16;
@@ -103,9 +98,11 @@ fn invalid(reason: &'static str) -> ResponseSignatureError {
 /// `key_set` must be the account's ML-DSA-87 key set, compiled into your build
 /// (see [`SigningKeySet::from_public_keys`]); a key set fetched at runtime
 /// from the server being verified proves nothing.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ResponseSigning {
-    /// Keys a reply may be signed by.
+    /// Keys a reply may be signed by. Keys marked retired are never used for
+    /// a reply: replies are live and always signed by the active key.
     pub key_set: SigningKeySet,
     /// Fail with [`ResponseSignatureError::Missing`] when a `2xx` reply is not
     /// a signed envelope. When `false`, an unsigned reply passes through
@@ -114,46 +111,18 @@ pub struct ResponseSigning {
     /// Set it to `true` once the server is upgraded: with `false`, anyone who
     /// can rewrite the body can downgrade verification away.
     pub require: bool,
-    nonce_source: Option<Arc<NonceSource>>,
-}
-
-impl std::fmt::Debug for ResponseSigning {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ResponseSigning")
-            .field("key_set", &self.key_set)
-            .field("require", &self.require)
-            .finish_non_exhaustive()
-    }
 }
 
 impl ResponseSigning {
     /// Verify validation replies against `key_set`; `require` refuses
     /// unsigned replies.
     pub fn new(key_set: SigningKeySet, require: bool) -> Self {
-        ResponseSigning {
-            key_set,
-            require,
-            nonce_source: None,
-        }
-    }
-
-    /// Replaces the nonce generator. For tests that replay a fixed vector;
-    /// a constant nonce defeats replay protection, so never use it otherwise.
-    #[doc(hidden)]
-    pub fn with_nonce_source_for_test(
-        mut self,
-        source: impl Fn() -> String + Send + Sync + std::panic::RefUnwindSafe + 'static,
-    ) -> Self {
-        self.nonce_source = Some(Arc::new(source));
-        self
+        ResponseSigning { key_set, require }
     }
 
     /// A fresh nonce: 24 CSPRNG bytes, base64url without padding.
     pub(crate) fn next_nonce(&self) -> Result<String, ResponseSignatureError> {
-        match &self.nonce_source {
-            Some(source) => Ok(source()),
-            None => generate_nonce(),
-        }
+        generate_nonce()
     }
 }
 
@@ -333,7 +302,8 @@ fn body_timestamp(body: &[u8]) -> Option<i64> {
 /// `body`; the `signature_input` form this request calls for; nonce;
 /// `content_digest`; the signature base, built from this request; a 4627-byte
 /// signature verified with **the key whose `kid` equals `keyid` only** (no
-/// fallback to the other keys of the set); and `|created − ts| ≤ 60 s`. The
+/// fallback to the other keys of the set, and never a key marked retired:
+/// replies are live, so only the active key signs them); and `|created − ts| ≤ 60 s`. The
 /// inner body is parsed only after the signature has verified.
 pub fn verify_response_signature(
     keys: &SigningKeySet,
@@ -377,8 +347,8 @@ pub fn verify_response_signature(
     let signature = parse_signature_value(&signed.signature)
         .ok_or_else(|| invalid("signature is not sig1=:<4627 bytes>:"))?;
     let key = keys
-        .find(params.kid)
-        .ok_or_else(|| invalid("keyid names no key in the configured key set"))?;
+        .find_active(params.kid)
+        .ok_or_else(|| invalid("keyid names no active key in the configured key set"))?;
     if crate::crypto::ml_dsa::verify(
         key,
         Context::ValidationResponse,

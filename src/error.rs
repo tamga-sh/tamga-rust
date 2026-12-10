@@ -395,6 +395,16 @@ pub enum ProofError {
     /// Signature verification itself failed — see [`CryptoError`].
     #[error(transparent)]
     Crypto(#[from] CryptoError),
+    /// No key in the supplied key set verifies the proof. The payload is
+    /// never decoded before this is returned.
+    #[error(
+        "proof signature does not verify against any key in the supplied key set (held kids: {})",
+        .trusted_kids.join(", ")
+    )]
+    VerificationFailed {
+        /// The `kid`s the key set holds, in insertion order.
+        trusted_kids: Vec<String>,
+    },
     /// A v3 proof's payload is not the expected JSON. Only reachable after the
     /// signature verified.
     #[error("invalid proof payload: {0}")]
@@ -517,34 +527,28 @@ pub enum CheckoutError {
     /// (`422 TTL_INVALID`), checked before the round trip.
     #[error("ttl out of range: {0}")]
     TtlOutOfRange(String),
-    /// The file's `kid` claim names a signing key the supplied
-    /// [`crate::checkout::key_set::SigningKeySet`] does not hold.
+    /// No key in the supplied [`crate::checkout::key_set::SigningKeySet`]
+    /// verifies the file's signature.
     ///
-    /// **This is not a forgery.** It is the outcome a genuine file signed
-    /// before a key rotation produces against a key set that has not caught up
-    /// — a set that predates the rotation (an application built before the new
-    /// key shipped), or an account whose public key was never published. A
-    /// tampered file whose
-    /// `kid` *is* known fails as
+    /// A forgery, an altered file and a genuine file signed by a key the set
+    /// does not hold (one rotated in after the build) all end here, on
+    /// purpose: telling them apart would mean decoding, and for an encrypted
+    /// file decrypting, bytes no trusted key has vouched for. Nothing of the
+    /// file is opened before this is returned. If genuine files start failing
+    /// after a rotation, a customer-side application needs a release carrying
+    /// the new public key; a vendor backend may fetch the set again.
+    ///
+    /// The single-key verifiers report
     /// [`CheckoutError::Crypto`]`(`[`CryptoError::VerificationFailed`]`)`
-    /// instead, and separating the two is the entire point of verifying
-    /// through a key set: the first calls for a release that carries the new
-    /// public key (a vendor backend may instead fetch the set again; a
-    /// customer-side application must not, see
-    /// [`crate::checkout::key_set::SigningKeySet`]), the second for refusing
-    /// the file.
-    ///
-    /// Nothing about the file has been trusted at this point. Every key the
-    /// caller holds has already been tried against the signature and none
-    /// verified; the `kid` is then read from those still-unverified bytes
-    /// only to label which failure this is — it never selects a key to
-    /// verify against, and it can never introduce one.
-    #[error("no signing key for kid {kid} in the supplied key set")]
-    UnknownSigningKey {
-        /// The `kid` the file claims, verbatim. Log it next to
-        /// [`crate::checkout::key_set::SigningKeySet::kids`] to see what the
-        /// set did hold.
-        kid: String,
+    /// instead.
+    #[error(
+        "signature does not verify against any key in the supplied key set (held kids: {})",
+        .trusted_kids.join(", ")
+    )]
+    VerificationFailed {
+        /// The `kid`s the key set holds, in insertion order. Never anything
+        /// read from the file.
+        trusted_kids: Vec<String>,
     },
     /// The file's signed `product_id` is not the expected product
     /// (`PRODUCT_MISMATCH`).

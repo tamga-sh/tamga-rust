@@ -163,7 +163,9 @@ pub fn verify_offline_proof_v3(
         )?
         .is_none()
     {
-        return Err(CryptoError::VerificationFailed.into());
+        return Err(ProofError::VerificationFailed {
+            trusted_kids: keys.kids().map(str::to_owned).collect(),
+        });
     }
 
     let payload_bytes = B64URL

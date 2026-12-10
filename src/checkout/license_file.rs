@@ -60,15 +60,13 @@
 //!   not be trusted; the authoritative expiry is `meta.exp` inside the signed
 //!   payload, which this module enforces.
 //!
-//! **Key rotation.** The single-key functions take one public key, which
-//! means a file signed before the account rotated its signing key fails with
-//! exactly the error a forged file produces. Where that distinction matters —
-//! and it usually does, since one calls for shipping a build with the new
-//! public key and the other for refusing the customer — verify through a
-//! [`crate::checkout::key_set::SigningKeySet`] instead: every held key is
-//! tried against the signature, and a failure is labelled by the `kid`: not
-//! held is [`crate::error::CheckoutError::UnknownSigningKey`], held is
-//! [`crate::error::CryptoError::VerificationFailed`].
+//! **Key rotation.** The single-key functions take one public key, so a file
+//! signed before the account rotated its signing key stops verifying. Verify
+//! through a [`crate::checkout::key_set::SigningKeySet`] holding the current
+//! and retired keys instead: every held key is tried against the signature
+//! before `enc` is decoded, and a file none of them verifies is
+//! [`crate::error::CheckoutError::VerificationFailed`] without a byte of it
+//! being opened.
 //!
 //! Public API: [`verify_license_file`] orchestrates the full flow above,
 //! [`verify_license_file_with_claims`] additionally returns the signed claims,
@@ -339,18 +337,16 @@ pub fn verify_license_file_with_options_at(
 /// trusts rather than one, and labelling a failure by the file's own `kid`
 /// claim.
 ///
-/// This is what makes a key rotation survivable. Verifying against one
-/// embedded key reports a file signed before the rotation with exactly the
-/// error a forged file produces; through a key set the two are distinct:
-///
-/// - no held key verifies the signature and the `kid` is not in the set →
-///   [`crate::error::CheckoutError::UnknownSigningKey`] — the key set in this
-///   build predates the rotation. In an application on a customer's machine
-///   the remedy is a release carrying the new public key; do **not** fetch
-///   keys at runtime to repair it (see
-///   [`crate::checkout::key_set::SigningKeySet`]);
-/// - no held key verifies and the `kid` *is* in the set →
-///   [`crate::error::CryptoError::VerificationFailed`] — refuse the file.
+/// This is what makes a key rotation survivable: a set holding the retired
+/// keys as well as the current one keeps verifying files signed before the
+/// rotation. Every held key is tried against the signature before `enc` is
+/// decoded; when none verifies, the result is
+/// [`crate::error::CheckoutError::VerificationFailed`] with the set's own
+/// `kid`s, and nothing of the file is opened. A forgery and a genuine file
+/// signed by a key the set lacks fail alike. In an application on a
+/// customer's machine the remedy for the second is a release carrying the new
+/// public key; do **not** fetch keys at runtime to repair it (see
+/// [`crate::checkout::key_set::SigningKeySet`]).
 ///
 /// Build the set from public keys compiled into the binary with
 /// [`crate::checkout::key_set::SigningKeySet::from_public_keys`]. A set built
@@ -427,9 +423,8 @@ pub fn verify_license_file_with_key_set_options_at(
             let plaintext = open_verified(&cert, encoding, license_key, options)?;
             finish(&plaintext, encoding, license_key, now_unix, options)
         }
-        // No held key signed this. `enc` is opened now, and only now, and
-        // only so the `kid` it names can label the failure.
-        None => Err(keys.label_failure(decode_plaintext(&cert, encoding, license_key))),
+        // No held key signed this: `enc` is never opened.
+        None => Err(keys.verification_failed()),
     }
 }
 
@@ -560,28 +555,6 @@ fn decode_plaintext(
             )?)
         }
     }
-}
-
-/// Reads **only** the `kid` claim out of not-yet-verified payload bytes.
-///
-/// Deliberately its own minimal type rather than a full [`DataPayload`] parse:
-/// the one value taken from unverified bytes should be the one value needed to
-/// pick a key, and everything else waits until the signature has passed.
-///
-/// Shared with [`crate::checkout::machine_file`], whose payload carries the
-/// same `meta` block built from the same server-side struct.
-pub(crate) fn probe_kid(plaintext: &[u8]) -> Result<String, crate::error::CheckoutError> {
-    #[derive(serde::Deserialize)]
-    struct KidProbe {
-        meta: KidProbeMeta,
-    }
-    #[derive(serde::Deserialize)]
-    struct KidProbeMeta {
-        kid: String,
-    }
-
-    let probe: KidProbe = serde_json::from_slice(plaintext)?;
-    Ok(probe.meta.kid)
 }
 
 /// Parses the verified payload and applies the checks the options and the
@@ -1006,46 +979,59 @@ mod tests {
         assert!(verify_license_file(&pem, &new_pubkey, None).is_err());
     }
 
-    #[test]
-    fn an_unknown_kid_is_reported_distinctly_from_a_bad_signature() {
-        // The distinction M22 exists to create. Same file, two key sets: one
-        // that has never heard of the signer, and one that has and rejects the
-        // signature. Collapsing these into one error is what left a caller
-        // unable to tell a stale key set from a forgery.
-        let (_pubkey, signing) = gen_keypair();
-        let (other_pubkey, _) = gen_keypair();
-        let other_b64 = pubkey_b64(&other_pubkey);
+    /// The error a set that no key of verifies a file reports.
+    fn verification_failed(
+        keys: &crate::checkout::key_set::SigningKeySet,
+    ) -> crate::error::CheckoutError {
+        crate::error::CheckoutError::VerificationFailed {
+            trusted_kids: keys.kids().map(str::to_owned).collect(),
+        }
+    }
 
-        let pem = build_pem(&payload_json_with_kid("00ff00ff00ff00ff"), &signing, None);
-
-        // 1. The claimed kid is in no key we hold.
-        let stale =
-            crate::checkout::key_set::SigningKeySet::from_public_keys([&other_b64]).unwrap();
-        let err = verify_license_file_with_key_set(&pem, &stale, None).unwrap_err();
+    fn assert_verification_failed(
+        err: crate::error::CheckoutError,
+        keys: &crate::checkout::key_set::SigningKeySet,
+    ) {
+        assert_eq!(err.to_string(), verification_failed(keys).to_string());
         assert!(
             matches!(
                 err,
-                crate::error::CheckoutError::UnknownSigningKey { ref kid }
-                    if kid == "00ff00ff00ff00ff"
+                crate::error::CheckoutError::VerificationFailed { ref trusted_kids }
+                    if trusted_kids.iter().map(String::as_str).eq(keys.kids())
             ),
-            "expected UnknownSigningKey, got {err:?}"
+            "expected VerificationFailed with the set's kids, got {err:?}"
         );
-
-        // 2. The claimed kid resolves — to a key that did not sign this file.
-        let wrong_key_under_the_claimed_kid =
-            build_pem(&payload_json_with_kid(&other_pubkey.kid()), &signing, None);
-        let err = verify_license_file_with_key_set(&wrong_key_under_the_claimed_kid, &stale, None)
-            .unwrap_err();
-        assert!(matches!(
-            err,
-            crate::error::CheckoutError::Crypto(crate::error::CryptoError::VerificationFailed)
-        ));
     }
 
     #[test]
-    fn an_empty_key_set_reports_the_kid_rather_than_a_forgery() {
-        // A fetch that returned nothing, or an application shipped with no
-        // pinned key: honest as "I hold no key for this", never as "forged".
+    fn an_unverified_file_fails_alike_whatever_kid_it_names() {
+        // Telling a stale set from a forgery would mean opening bytes no key
+        // vouched for, so a kid the set lacks and a kid it holds give the
+        // same error, naming the set's own kids and nothing from the file.
+        let (_pubkey, signing) = gen_keypair();
+        let (other_pubkey, _) = gen_keypair();
+        let other_b64 = pubkey_b64(&other_pubkey);
+        let stale =
+            crate::checkout::key_set::SigningKeySet::from_public_keys([&other_b64]).unwrap();
+
+        let unknown_kid = build_pem(&payload_json_with_kid("00ff00ff00ff00ff"), &signing, None);
+        let err = verify_license_file_with_key_set(&unknown_kid, &stale, None).unwrap_err();
+        assert_verification_failed(err, &stale);
+
+        let held_kid = build_pem(&payload_json_with_kid(&other_pubkey.kid()), &signing, None);
+        let err = verify_license_file_with_key_set(&held_kid, &stale, None).unwrap_err();
+        assert_verification_failed(err, &stale);
+        assert!(!err_text(&held_kid, &stale).contains("00ff00ff00ff00ff"));
+    }
+
+    fn err_text(pem: &str, keys: &crate::checkout::key_set::SigningKeySet) -> String {
+        verify_license_file_with_key_set(pem, keys, None)
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[test]
+    fn an_empty_key_set_reports_verification_failed_with_no_kids() {
         let (_pubkey, signing) = gen_keypair();
         let pem = build_pem(&payload_json_with_kid("abcdef0123456789"), &signing, None);
         let empty = crate::checkout::key_set::SigningKeySet::default();
@@ -1053,19 +1039,18 @@ mod tests {
         let err = verify_license_file_with_key_set(&pem, &empty, None).unwrap_err();
         assert!(matches!(
             err,
-            crate::error::CheckoutError::UnknownSigningKey { ref kid } if kid == "abcdef0123456789"
+            crate::error::CheckoutError::VerificationFailed { ref trusted_kids }
+                if trusted_kids.is_empty()
         ));
     }
 
     #[test]
     fn the_key_set_path_verifies_before_it_decrypts() {
         // D16, stated as the order of two checks. Every held key is tried
-        // against the signature BEFORE a byte of `enc` is opened; the kid
-        // inside the ciphertext is read only when none verifies, and only
-        // to label the failure. Two observable consequences:
+        // against the signature BEFORE a byte of `enc` is opened, and when
+        // none verifies the ciphertext is never opened at all:
         // - a set that does not hold the signer, plus the wrong licence key:
-        //   a signature failure. The ciphertext was opened only to read the
-        //   kid, could not be, and the failure stands unlabelled.
+        //   a signature failure, never a decryption one.
         // - a set that holds the signer, plus the wrong licence key:
         //   DecryptionFailed — and since `enc` is inside the signature that
         //   just passed, that can only mean the wrong key, never tampering.
@@ -1079,12 +1064,9 @@ mod tests {
         let stale =
             crate::checkout::key_set::SigningKeySet::from_public_keys([pubkey_b64(&other_pubkey)])
                 .unwrap();
-        assert!(
-            matches!(
-                verify_license_file_with_key_set(&pem, &stale, Some("wrong-key")).unwrap_err(),
-                crate::error::CheckoutError::Crypto(crate::error::CryptoError::VerificationFailed)
-            ),
-            "an unreadable kid leaves the signature failure standing"
+        assert_verification_failed(
+            verify_license_file_with_key_set(&pem, &stale, Some("wrong-key")).unwrap_err(),
+            &stale,
         );
 
         let held = crate::checkout::key_set::SigningKeySet::from_public_keys([&b64]).unwrap();
@@ -1100,9 +1082,8 @@ mod tests {
 
     #[test]
     fn a_held_key_verifies_a_file_whatever_kid_it_names() {
-        // The signature decides; the kid only labels a failure. A file
-        // signed by a held key verifies even when its kid names another
-        // held key — the "no try-every-key" rule is gone on purpose.
+        // The signature decides, never the kid. A file signed by a held key
+        // verifies even when its kid names another held key.
         let (pubkey_a, signing_a) = gen_keypair();
         let (pubkey_b, _) = gen_keypair();
         let a_b64 = pubkey_b64(&pubkey_a);
@@ -1115,11 +1096,10 @@ mod tests {
     }
 
     #[test]
-    fn a_stale_set_with_an_encrypted_file_still_names_the_kid_given_the_licence_key() {
-        // The label needs the kid and the kid is inside the ciphertext: with
-        // the right licence key the probe reads it and names the stale set.
-        // With no licence key at all, the missing argument is reported as
-        // such rather than dressed up as a verdict.
+    fn a_stale_set_never_opens_an_encrypted_file() {
+        // With the right licence key, the wrong one or none, an encrypted
+        // file no held key verifies is the same VerificationFailed: the
+        // ciphertext is not decrypted to tell the cases apart.
         let (_pubkey, signing) = gen_keypair();
         let (other_pubkey, _) = gen_keypair();
         let enc_key = crate::crypto::hkdf::derive_license_file_key("lic-abc123");
@@ -1132,14 +1112,12 @@ mod tests {
             crate::checkout::key_set::SigningKeySet::from_public_keys([pubkey_b64(&other_pubkey)])
                 .unwrap();
 
-        assert!(matches!(
-            verify_license_file_with_key_set(&pem, &stale, Some("lic-abc123")).unwrap_err(),
-            crate::error::CheckoutError::UnknownSigningKey { ref kid } if kid == "abcdef0123456789"
-        ));
-        assert!(matches!(
-            verify_license_file_with_key_set(&pem, &stale, None).unwrap_err(),
-            crate::error::CheckoutError::LicenseKeyMissing
-        ));
+        for licence_key in [Some("lic-abc123"), Some("wrong-key"), None] {
+            assert_verification_failed(
+                verify_license_file_with_key_set(&pem, &stale, licence_key).unwrap_err(),
+                &stale,
+            );
+        }
     }
 
     #[test]

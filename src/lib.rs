@@ -52,14 +52,16 @@
 //!
 //! ## Signing-key rotation and the trust anchor
 //!
-//! Verifying against one embedded public key cannot distinguish a file signed
-//! before the account rotated its key from a forged one — both fail
-//! identically. Verify through a [`checkout::key_set::SigningKeySet`] instead
-//! and the two become distinct outcomes:
-//! [`error::CheckoutError::UnknownSigningKey`] (this build predates the
-//! rotation) versus [`error::CryptoError::VerificationFailed`] (refuse the
-//! file). The `kid` a file names is computable locally with
-//! [`crypto::ml_dsa::key_id`].
+//! Verifying against one embedded public key stops accepting files signed
+//! before the account rotated its key. Verify through a
+//! [`checkout::key_set::SigningKeySet`] instead, holding the current key and
+//! the retired ones ([`checkout::key_set::SigningKeySet::with_retired_public_keys`]):
+//! every held key is tried before anything in the file is decoded, and a file
+//! no held key verifies is
+//! [`error::CheckoutError::VerificationFailed`], carrying the set's own
+//! `kid`s. Retired keys verify files and offline proofs, never a signed
+//! validation reply, which is live and always signed by the active key. The
+//! `kid` of a key is computable locally with [`crypto::ml_dsa::key_id`].
 //!
 //! **Trust anchor.** A key set fetched at runtime is only trustworthy in a
 //! backend the vendor controls. An application installed on a customer's
