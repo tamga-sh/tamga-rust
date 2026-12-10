@@ -260,26 +260,22 @@ impl SigningKeySet {
     /// `context`, returning the first that verifies.
     ///
     /// `Err` only for a signature malformed for *every* key
-    /// ([`crate::error::CryptoError::InvalidSignature`]: not 4627 bytes). A
-    /// plain mismatch under every key is `Ok(None)`, which the caller reports
-    /// as [`SigningKeySet::verification_failed`]. An empty set is `Ok(None)`
-    /// too.
+    /// ([`crate::error::CryptoError::InvalidSignature`]: not 4627 bytes,
+    /// checked before any key, so an empty set reports it too). A plain
+    /// mismatch under every key is `Ok(None)`, which the caller reports as
+    /// [`SigningKeySet::verification_failed`].
     pub(crate) fn find_verifying_key(
         &self,
         context: Context,
         message: &[u8],
         signature: &[u8],
     ) -> Result<Option<&PublicKey>, crate::error::CryptoError> {
-        for key in self.keys() {
-            match crate::crypto::ml_dsa::verify(key, context, message, signature) {
-                Ok(()) => return Ok(Some(key)),
-                Err(crate::error::CryptoError::InvalidSignature) => {
-                    return Err(crate::error::CryptoError::InvalidSignature)
-                }
-                Err(_) => {}
-            }
+        if signature.len() != crate::crypto::ml_dsa::SIGNATURE_LEN {
+            return Err(crate::error::CryptoError::InvalidSignature);
         }
-        Ok(None)
+        Ok(self
+            .keys()
+            .find(|key| crate::crypto::ml_dsa::verify(key, context, message, signature).is_ok()))
     }
 
     /// The error for a file no held key verified: always
@@ -492,12 +488,11 @@ mod tests {
             .with_retired_public_keys([other_key_b64()])
             .unwrap();
         let other_kid = PublicKey::from_base64(&other_key_b64()).unwrap().kid();
-        match set.verification_failed() {
-            crate::error::CheckoutError::VerificationFailed { trusted_kids } => {
-                assert_eq!(trusted_kids, vec![KEY_KID.to_string(), other_kid.clone()]);
-            }
-            other => panic!("{other:?}"),
-        }
+        let expected = vec![KEY_KID.to_string(), other_kid.clone()];
+        assert!(matches!(
+            set.verification_failed(),
+            crate::error::CheckoutError::VerificationFailed { trusted_kids } if trusted_kids == expected
+        ));
         assert!(set
             .verification_failed()
             .to_string()

@@ -28,12 +28,10 @@ use base64::Engine as _;
 
 use crate::checkout::key_set::SigningKeySet;
 use crate::crypto::ml_dsa::Context;
-use crate::error::{CryptoError, ProofError};
+use crate::error::ProofError;
 
 const PROOF_PREFIX: &str = "v3.";
 const PAYLOAD_VERSION: u64 = 3;
-/// An ML-DSA-87 signature is exactly 4627 bytes.
-const SIGNATURE_LEN: usize = crate::crypto::ml_dsa::SIGNATURE_LEN;
 
 /// Tolerance for an `iat` ahead of the verifier's clock, in seconds.
 pub const IAT_FUTURE_TOLERANCE_SECS: i64 = 60;
@@ -152,9 +150,6 @@ pub fn verify_offline_proof_v3(
     let signature = B64URL
         .decode(signature_segment)
         .map_err(|_| ProofError::InvalidBase64)?;
-    if signature.len() != SIGNATURE_LEN {
-        return Err(CryptoError::InvalidSignature.into());
-    }
     if keys
         .find_verifying_key(
             Context::OfflineProof,
