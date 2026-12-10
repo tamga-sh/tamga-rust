@@ -72,7 +72,8 @@ welcome):
   kept the old algorithms would be a downgrade target.
 - A signed validation reply is verified only with the key its `keyid` names,
   and never with a key marked retired: replies are live and signed by the
-  active key. The other keys of the set are not tried. Verifying files and
+  active key. A fetched key is live only when its `status` is exactly
+  `active` and it has no `retired` time; any other status is not. The other keys of the set are not tried. Verifying files and
   proofs, by contrast, tries every key in the set, retired ones included,
   before decoding; when none verifies the result is `VerificationFailed` with
   the set's own `kid`s, and the unverified payload is never decoded or

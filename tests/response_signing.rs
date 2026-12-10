@@ -557,10 +557,13 @@ fn a_reply_signed_by_a_retired_key_is_refused() {
         }))
         .unwrap()
     };
-    let fetched_retired = SigningKeySet::from_resources(&[resource("retired")]);
-    assert_eq!(fetched_retired.len(), 1);
-    let err = verify_case(&fetched_retired, case, None, None, None, None, None).unwrap_err();
-    assert!(no_active_key(err));
+    // Only exactly "active" is live; any other status is not.
+    for status in ["retired", "Active", "unknown", ""] {
+        let fetched = SigningKeySet::from_resources(&[resource(status)]);
+        assert_eq!(fetched.len(), 1, "{status:?}");
+        let err = verify_case(&fetched, case, None, None, None, None, None).unwrap_err();
+        assert!(no_active_key(err), "{status:?}");
+    }
 
     // The same key, active, verifies the same reply.
     let fetched_active = SigningKeySet::from_resources(&[resource("active")]);

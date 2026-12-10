@@ -526,7 +526,9 @@ rotating, and by keeping retired keys in the set. `Client::signing_key_set` and
 Retired keys verify licence files, machine files and offline proofs, which may
 predate a rotation. A signed validation reply is live and always signed by the
 active key, so `ResponseSigning` never accepts one signed by a key marked
-retired (`with_retired_public_keys`, or `status: "retired"` in the fetched set).
+retired. A pinned key is live unless you add it with `with_retired_public_keys`;
+a fetched key is live only when its `status` is exactly `"active"` and it has
+no `retired` time, so an unknown or missing status is never live.
 
 ## Auth transports
 

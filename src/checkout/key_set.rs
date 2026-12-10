@@ -90,8 +90,8 @@ struct Entry {
     retired: bool,
 }
 
-/// The `status` the server writes for a key that no longer signs.
-const RETIRED_STATUS: &str = "retired";
+/// The only `status` that makes a fetched key live for signed replies.
+const ACTIVE_STATUS: &str = "active";
 
 /// The algorithm string the server writes for every key it publishes.
 const ML_DSA_87_ALGORITHM: &str = "ml_dsa_87";
@@ -179,9 +179,10 @@ impl SigningKeySet {
     ///
     /// Each `kid` is computed locally ([`crate::crypto::ml_dsa::key_id`]) and
     /// an entry whose served `id` differs is skipped too, so a mislabelled row
-    /// cannot index a key under another key's `kid`. A key whose `status` is
-    /// `retired`, or that carries a `retired` time, is marked retired (see
-    /// the module's "Retired keys").
+    /// cannot index a key under another key's `kid`. A key counts as live
+    /// only when its `status` is exactly `active` and it carries no `retired`
+    /// time; any other status (`retired`, unknown, missing, differently
+    /// cased) marks it retired (see the module's "Retired keys").
     pub fn from_resources(resources: &[crate::models::signing_key::SigningKeyResource]) -> Self {
         let entries = resources
             .iter()
@@ -196,8 +197,8 @@ impl SigningKeySet {
                 if kid != r.id {
                     return None;
                 }
-                let retired = r.attributes.status.eq_ignore_ascii_case(RETIRED_STATUS)
-                    || r.attributes.retired.is_some();
+                let retired =
+                    r.attributes.status != ACTIVE_STATUS || r.attributes.retired.is_some();
                 Some(Entry { kid, key, retired })
             })
             .collect();
@@ -441,9 +442,39 @@ mod tests {
         assert!(fetched.find_active(&other_kid).is_none());
         assert!(fetched.find_active(KEY_KID).is_some());
 
-        let mut retired_by_status = active;
-        retired_by_status.attributes.status = "RETIRED".into();
-        let fetched = SigningKeySet::from_resources(&[retired_by_status]);
+        // Only exactly "active" is live: retired, unknown, missing and
+        // differently cased statuses are not, though files still verify.
+        for status in [
+            "retired",
+            "RETIRED",
+            "Active",
+            "ACTIVE",
+            "suspended",
+            " active",
+            "",
+        ] {
+            let mut key = active.clone();
+            key.attributes.status = status.into();
+            let fetched = SigningKeySet::from_resources(&[key]);
+            assert!(fetched.find(KEY_KID).is_some(), "{status:?}");
+            assert!(fetched.find_active(KEY_KID).is_none(), "{status:?}");
+        }
+    }
+
+    #[test]
+    fn a_fetched_key_without_a_status_decodes_and_is_not_live() {
+        let key: crate::models::signing_key::SigningKeyResource =
+            serde_json::from_value(serde_json::json!({
+                "type": "signing-keys",
+                "id": KEY_KID,
+                "attributes": {
+                    "algorithm": "ml_dsa_87",
+                    "publicKey": key_b64(),
+                    "created": "2026-01-01T00:00:00Z",
+                }
+            }))
+            .unwrap();
+        let fetched = SigningKeySet::from_resources(&[key]);
         assert!(fetched.find(KEY_KID).is_some());
         assert!(fetched.find_active(KEY_KID).is_none());
     }

@@ -59,7 +59,9 @@ pub struct SigningKeyAttributes {
     /// `"active"` or `"retired"`. An account has at most one active key per
     /// algorithm; everything else it has ever signed with stays here as
     /// `"retired"` so old files keep verifying. Open string for the same
-    /// reason as `algorithm`.
+    /// reason as `algorithm`. Empty when the server omits it; only exactly
+    /// `"active"` makes a key live for signed validation replies.
+    #[serde(default)]
     pub status: String,
     /// When the key was created (wire name `created`).
     pub created: jiff::Timestamp,

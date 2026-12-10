@@ -347,7 +347,8 @@ exposed as `Client::check_for_upgrade` — see the first bullet for the trap in 
   anything — do not reinstate the kid-selects-the-key order, or a "decode to read the kid and label
   the failure" step (that was `UnknownSigningKey`, removed in 0.9, as in the JS and Python SDKs). Signed validation
   replies are the one place the `keyid` selects the key, because the contract says so, and there a
-  key marked retired is never used (`SigningKeySet::find_active`): replies are live and signed by
+  key marked retired is never used (`SigningKeySet::find_active`; a fetched key is live only for
+  `status == "active"` with no `retired` time, an allowlist): replies are live and signed by
   the active key, while files and proofs may predate a rotation and accept retired keys.
 - **A licence key cannot call `GET /signing-keys` either.** Same shape as the `GET /policies/{id}`
   bullet above — `AccountPolicy::can_read` requires `account.read` and `Role::LicenseToken`'s fixed
