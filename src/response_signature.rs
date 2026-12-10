@@ -376,6 +376,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_verified_reply_never_prints_its_body() {
+        let reply = VerifiedResponse {
+            body: br#"{"key":"SECRET-LICENCE-KEY"}"#.to_vec(),
+            created: 1_764_460_800,
+            kid: "b3ff80b967190625".into(),
+        };
+        let printed = format!("{reply:?}");
+        assert!(!printed.contains("SECRET-LICENCE-KEY"), "{printed}");
+        assert_eq!(
+            printed,
+            "VerifiedResponse { body_len: 28, created: 1764460800, kid: \"b3ff80b967190625\" }"
+        );
+    }
+
+    #[test]
     fn nonces_are_32_unpadded_base64url_characters_and_fresh() {
         let signing = ResponseSigning::new(SigningKeySet::default(), true);
         let a = signing.next_nonce().unwrap();

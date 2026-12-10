@@ -294,7 +294,7 @@ fn clear_errors() {
 /// verifies; the server signs.
 #[cfg(test)]
 pub(crate) mod testing {
-    use super::{clear_errors, Context, MdCtx, Pkey, PublicKey, SIGNATURE_LEN, SPKI_PREFIX};
+    use super::{Context, MdCtx, Pkey, PublicKey, SIGNATURE_LEN, SPKI_PREFIX};
     use aws_lc_sys::{
         EVP_DigestSign, EVP_DigestSignInit, EVP_PKEY_CTX_free, EVP_PKEY_CTX_new_id,
         EVP_PKEY_CTX_pqdsa_set_params, EVP_PKEY_CTX_set1_signature_context_string,
@@ -366,9 +366,6 @@ pub(crate) mod testing {
                         message.len(),
                     ) == 1
             };
-            if !ok {
-                clear_errors();
-            }
             assert!(ok && sig_len == SIGNATURE_LEN, "ML-DSA-87 signing failed");
             sig
         }
@@ -500,11 +497,11 @@ mod tests {
             Vec::new(),
             vec![0u8; 96],
         ] {
+            let len = bad.len();
             assert_eq!(
                 verify(&key.public, Context::MachineFile, b"data", &bad),
                 Err(CryptoError::InvalidSignature),
-                "len {}",
-                bad.len()
+                "len {len}"
             );
         }
     }
