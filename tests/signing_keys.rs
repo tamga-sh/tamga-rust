@@ -157,10 +157,10 @@ async fn a_file_signed_before_the_rotation_still_verifies_through_the_fetched_se
 }
 
 #[tokio::test]
-async fn a_key_set_fetched_before_a_rotation_names_the_kid_it_is_missing() {
-    // The other half of the distinction. The client's cached set predates the
-    // rotation, so a freshly issued file names a key it has never seen — that
-    // is a refresh signal, not a tampered file, and the error says so.
+async fn a_key_set_fetched_before_a_rotation_refuses_the_file_without_opening_it() {
+    // The client's cached set predates the rotation, so a freshly issued file
+    // is signed by a key it has never seen. The file is not opened to find
+    // out which key it names: the error carries the set's own kids only.
     let server = MockServer::start().await;
     let (_stale_signing, stale_b64) = gen_key();
     let (fresh_signing, fresh_b64) = gen_key();
@@ -178,11 +178,10 @@ async fn a_key_set_fetched_before_a_rotation_names_the_kid_it_is_missing() {
     let pem = build_lic(&fresh_signing, &fresh_kid);
 
     match verify_license_file_with_key_set_at(&pem, &keys, None, NOW).unwrap_err() {
-        CheckoutError::UnknownSigningKey { kid } => {
-            assert_eq!(kid, fresh_kid);
-            assert!(!keys.kids().any(|k| k == kid));
+        CheckoutError::VerificationFailed { trusted_kids } => {
+            assert_eq!(trusted_kids, [kid_of(&stale_b64)]);
         }
-        other => panic!("expected UnknownSigningKey, got {other:?}"),
+        other => panic!("expected VerificationFailed, got {other:?}"),
     }
 }
 

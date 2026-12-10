@@ -304,7 +304,7 @@ async fn an_unusable_url_fails_signature_setup_before_anything_is_sent() {
 }
 
 #[tokio::test]
-async fn an_injected_nonce_source_is_what_the_client_sends() {
+async fn every_validation_request_sends_a_fresh_random_nonce() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/accounts/acc-123/licenses/actions/validate-key"))
@@ -312,23 +312,42 @@ async fn an_injected_nonce_source_is_what_the_client_sends() {
         .mount(&server)
         .await;
     let keys = tamga::checkout::key_set::SigningKeySet::default();
-    let signing = tamga::response_signature::ResponseSigning::new(keys, false)
-        .with_nonce_source_for_test(|| "N".repeat(32));
+    let signing = tamga::response_signature::ResponseSigning::new(keys, false);
     let config = ClientConfig::builder("acc-123", server.uri())
         .auth(AuthTransport::License("lic-abc123".to_string()))
         .response_signing(signing)
         .max_retries(0)
         .build();
-    let _ = Client::new(config)
-        .unwrap()
-        .validate_by_key("lic-abc123", None)
-        .await;
+    let client = Client::new(config).unwrap();
+    for _ in 0..2 {
+        let _ = client.validate_by_key("lic-abc123", None).await;
+    }
     let sent = server.received_requests().await.unwrap();
-    let header = sent[0].headers.get("tamga-accept-signature").unwrap();
-    assert_eq!(
-        header.to_str().unwrap(),
-        format!("algorithm=\"ml-dsa-87\"; nonce=\"{}\"", "N".repeat(32))
-    );
+    let nonces: Vec<String> = sent
+        .iter()
+        .map(|request| {
+            let header = request
+                .headers
+                .get("tamga-accept-signature")
+                .unwrap()
+                .to_str()
+                .unwrap();
+            let nonce = header
+                .strip_prefix("algorithm=\"ml-dsa-87\"; nonce=\"")
+                .and_then(|rest| rest.strip_suffix('"'))
+                .unwrap_or_else(|| panic!("unexpected header {header}"));
+            assert_eq!(nonce.len(), 32, "{nonce}");
+            assert!(
+                nonce
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'),
+                "{nonce}"
+            );
+            nonce.to_string()
+        })
+        .collect();
+    assert_eq!(nonces.len(), 2);
+    assert_ne!(nonces[0], nonces[1]);
 }
 
 #[tokio::test]

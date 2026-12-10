@@ -54,6 +54,12 @@ fn nonce_of_request(accept: &str) -> String {
         .to_string()
 }
 
+fn kid_of(public_b64: &str) -> String {
+    tamga::crypto::ml_dsa::PublicKey::from_base64(public_b64)
+        .unwrap()
+        .kid()
+}
+
 fn digest_of(bytes: &[u8]) -> String {
     format!("sha-512=:{}:", B64.encode(Sha512::digest(bytes)))
 }
@@ -304,18 +310,36 @@ fn a_reply_signed_by_another_key_is_refused() {
         SigningKeySet::from_public_keys([v["other_public_key_b64"].as_str().unwrap()]).unwrap();
     let case = &v["cases"][0];
     let err = verify_case(&other, case, None, None, None, None, None).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ResponseSignatureError::Invalid {
+                reason: "keyid names no active key in the configured key set"
+            }
+        ),
+        "{err:?}"
+    );
     assert_eq!(err.code(), "RESPONSE_SIGNATURE_INVALID");
     // And an empty key set verifies nothing.
-    assert!(verify_case(
+    let err = verify_case(
         &SigningKeySet::default(),
         case,
         None,
         None,
         None,
         None,
-        None
+        None,
     )
-    .is_err());
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ResponseSignatureError::Invalid {
+                reason: "keyid names no active key in the configured key set"
+            }
+        ),
+        "{err:?}"
+    );
 }
 
 #[test]
@@ -496,6 +520,55 @@ fn anything_beside_the_envelope_is_refused_and_never_read() {
 }
 
 #[test]
+fn a_reply_signed_by_a_retired_key_is_refused() {
+    // Replies are live and always signed by the active key, so a key the set
+    // marks retired never verifies one, though it still verifies files.
+    let v = vectors();
+    let case = &v["cases"][0];
+    let key_b64 = v["public_key_b64"].as_str().unwrap();
+    let other_b64 = v["other_public_key_b64"].as_str().unwrap();
+    let no_active_key = |err: ResponseSignatureError| {
+        matches!(
+            err,
+            ResponseSignatureError::Invalid {
+                reason: "keyid names no active key in the configured key set"
+            }
+        )
+    };
+
+    let embedded = SigningKeySet::from_public_keys([other_b64])
+        .unwrap()
+        .with_retired_public_keys([key_b64])
+        .unwrap();
+    assert!(embedded.find(&kid_of(key_b64)).is_some());
+    let err = verify_case(&embedded, case, None, None, None, None, None).unwrap_err();
+    assert!(no_active_key(err));
+
+    let resource = |status: &str| -> tamga::models::signing_key::SigningKeyResource {
+        serde_json::from_value(serde_json::json!({
+            "type": "signing-keys",
+            "id": kid_of(key_b64),
+            "attributes": {
+                "algorithm": "ml_dsa_87",
+                "publicKey": key_b64,
+                "status": status,
+                "created": "2026-01-01T00:00:00Z",
+            }
+        }))
+        .unwrap()
+    };
+    let fetched_retired = SigningKeySet::from_resources(&[resource("retired")]);
+    assert_eq!(fetched_retired.len(), 1);
+    let err = verify_case(&fetched_retired, case, None, None, None, None, None).unwrap_err();
+    assert!(no_active_key(err));
+
+    // The same key, active, verifies the same reply.
+    let fetched_active = SigningKeySet::from_resources(&[resource("active")]);
+    verify_case(&fetched_active, case, None, None, None, None, None).unwrap();
+    verify_case(&vector_keys(&v), case, None, None, None, None, None).unwrap();
+}
+
+#[test]
 fn a_changed_status_or_method_breaks_the_signature() {
     let v = vectors();
     let case = &v["cases"][0];
@@ -505,8 +578,18 @@ fn a_changed_status_or_method_breaks_the_signature() {
     };
     assert!(verify("POST", 200).is_ok());
     assert!(verify("post", 200).is_ok(), "the method is uppercased");
-    assert!(verify("GET", 200).is_err());
-    assert!(verify("POST", 201).is_err());
+    for (method, status) in [("GET", 200), ("POST", 201)] {
+        let err = verify(method, status).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ResponseSignatureError::Invalid {
+                    reason: "signature does not verify"
+                }
+            ),
+            "{method} {status}: {err:?}"
+        );
+    }
 }
 
 #[test]

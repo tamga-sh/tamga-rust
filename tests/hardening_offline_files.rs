@@ -178,8 +178,8 @@ fn the_encryption_requirement_applies_after_the_signature_not_before() {
     .unwrap_err();
     assert!(
         matches!(
-            err,
-            CheckoutError::UnknownSigningKey { .. } | CheckoutError::Crypto(_)
+            &err,
+            CheckoutError::VerificationFailed { trusted_kids } if *trusted_kids == [signer.kid()]
         ),
         "{err:?}"
     );

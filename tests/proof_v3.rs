@@ -168,10 +168,7 @@ fn signed_by_unknown_key() {
         CREATED,
     )
     .unwrap_err();
-    assert!(matches!(
-        err,
-        ProofError::Crypto(CryptoError::VerificationFailed)
-    ));
+    assert_no_key_verified(&err, &keys(&v));
 }
 
 #[test]
@@ -187,10 +184,7 @@ fn payload_swapped_signature_kept() {
     .unwrap_err();
     // Verified before decoding: a swapped payload is a signature failure, not a
     // dataset mismatch.
-    assert!(matches!(
-        err,
-        ProofError::Crypto(CryptoError::VerificationFailed)
-    ));
+    assert_no_key_verified(&err, &keys(&v));
 }
 
 #[test]
@@ -308,13 +302,18 @@ fn a_proof_signed_under_another_context_is_refused() {
         b"tamga/validation-response/v1",
         b"tamga/offline-proof/v2",
     ] {
-        assert!(
-            matches!(
-                run(ctx),
-                Err(ProofError::Crypto(CryptoError::VerificationFailed))
-            ),
-            "{}",
-            String::from_utf8_lossy(ctx)
-        );
+        assert_no_key_verified(&run(ctx).unwrap_err(), &keys(&v));
     }
+}
+
+/// No key of `keys` verified the proof: the error names the set's own kids.
+fn assert_no_key_verified(err: &ProofError, keys: &SigningKeySet) {
+    assert!(
+        matches!(
+            err,
+            ProofError::VerificationFailed { trusted_kids }
+                if trusted_kids.iter().map(String::as_str).eq(keys.kids())
+        ),
+        "{err:?}"
+    );
 }

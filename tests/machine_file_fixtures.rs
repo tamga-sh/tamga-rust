@@ -253,12 +253,23 @@ fn a_retired_or_mismatched_alg_is_refused_although_the_signature_is_genuine() {
             );
         }
         // The other, still-supported mode: the file is not that shape, so it
-        // must not verify either way round.
+        // must not verify either way round. `nonce.cipher` is not one base64
+        // string; a plain file read as encrypted needs the licence key that a
+        // plain fixture does not carry.
         let pem = repack(&fx.pem(), "MACHINE FILE", |c| c["alg"] = other_mode.into());
-        assert!(
-            fx.verify_at(&pem, AT_FIXTURE_ISSUE_TIME).is_err(),
-            "{name}: verified under {other_mode}"
-        );
+        let err = fx.verify_at(&pem, AT_FIXTURE_ISSUE_TIME).unwrap_err();
+        if fx.encrypted {
+            assert!(
+                matches!(err, CheckoutError::InvalidBase64),
+                "{name} under {other_mode}: {err:?}"
+            );
+        } else {
+            assert!(fx.license_key.is_none(), "{name}");
+            assert!(
+                matches!(err, CheckoutError::LicenseKeyMissing),
+                "{name} under {other_mode}: {err:?}"
+            );
+        }
     }
 }
 

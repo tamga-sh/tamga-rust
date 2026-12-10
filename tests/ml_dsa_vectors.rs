@@ -181,10 +181,16 @@ impl Artefact {
     }
 }
 
-fn is_signature_failure(outcome: &Result<(), CheckoutError>) -> bool {
+/// The single-key verifier's signature failure, then the key set's, which
+/// names the set's own kids.
+fn are_signature_failures(outcomes: &[Result<(), CheckoutError>; 2], keys: &SigningKeySet) -> bool {
     matches!(
-        outcome,
+        outcomes[0],
         Err(CheckoutError::Crypto(CryptoError::VerificationFailed))
+    ) && matches!(
+        &outcomes[1],
+        Err(CheckoutError::VerificationFailed { trusted_kids })
+            if trusted_kids.iter().map(String::as_str).eq(keys.kids())
     )
 }
 
@@ -423,12 +429,11 @@ fn every_wrong_context_certificate_is_rejected() {
         };
         // The verifier of the kind its label claims, which is the only one a
         // caller would hand it to.
-        for outcome in run_as(kind, pem, None, None, &public_key(&v), &key_set(&v)) {
-            assert!(
-                is_signature_failure(&outcome),
-                "{name} ({kind:?}): {outcome:?}"
-            );
-        }
+        let outcomes = run_as(kind, pem, None, None, &public_key(&v), &key_set(&v));
+        assert!(
+            are_signature_failures(&outcomes, &key_set(&v)),
+            "{name} ({kind:?}): {outcomes:?}"
+        );
         seen += 1;
     }
     assert_eq!(seen, 3, "the vector file's wrong_context set changed");
@@ -454,8 +459,9 @@ fn every_wrong_context_offline_proof_is_a_signature_failure() {
         );
         assert!(
             matches!(
-                outcome,
-                Err(ProofError::Crypto(CryptoError::VerificationFailed))
+                &outcome,
+                Err(ProofError::VerificationFailed { trusted_kids })
+                    if trusted_kids.iter().map(String::as_str).eq(key_set(&v).kids())
             ),
             "{name}: {outcome:?}"
         );
@@ -531,13 +537,12 @@ fn a_genuine_file_of_one_kind_is_refused_by_the_verifier_of_the_other() {
         // The label forged to match: the context is the verifier's, so the
         // genuine signature does not verify.
         let forged = relabel(&a.pem, other.frame());
-        for outcome in run_as(other, &forged, lk, fp, &public_key(&v), &key_set(&v)) {
-            assert!(
-                is_signature_failure(&outcome),
-                "{} relabelled as {other:?}: {outcome:?}",
-                a.name
-            );
-        }
+        let outcomes = run_as(other, &forged, lk, fp, &public_key(&v), &key_set(&v));
+        assert!(
+            are_signature_failures(&outcomes, &key_set(&v)),
+            "{} relabelled as {other:?}: {outcomes:?}",
+            a.name
+        );
     }
 }
 
@@ -558,9 +563,12 @@ fn a_file_re_signed_with_an_empty_or_foreign_context_is_rejected() {
                     .encode(s.sign_with_context_bytes(ctx, enc.as_bytes()))
                     .into();
             });
-            for outcome in a.run(&pem, &public_key(&v), &key_set(&v)) {
-                assert!(is_signature_failure(&outcome), "{}: {outcome:?}", a.name);
-            }
+            let outcomes = a.run(&pem, &public_key(&v), &key_set(&v));
+            assert!(
+                are_signature_failures(&outcomes, &key_set(&v)),
+                "{}: {outcomes:?}",
+                a.name
+            );
         }
     }
 }
@@ -578,9 +586,12 @@ fn a_tampered_message_is_a_signature_failure() {
             let flipped = if enc.starts_with('A') { 'B' } else { 'A' };
             cert["enc"] = format!("{flipped}{}", &enc[1..]).into();
         });
-        for outcome in a.run(&pem, &public_key(&v), &key_set(&v)) {
-            assert!(is_signature_failure(&outcome), "{}: {outcome:?}", a.name);
-        }
+        let outcomes = a.run(&pem, &public_key(&v), &key_set(&v));
+        assert!(
+            are_signature_failures(&outcomes, &key_set(&v)),
+            "{}: {outcomes:?}",
+            a.name
+        );
     }
 }
 
@@ -593,9 +604,12 @@ fn a_tampered_signature_is_a_signature_failure() {
             sig[40] ^= 0x01;
             cert["sig"] = B64.encode(sig).into();
         });
-        for outcome in a.run(&pem, &public_key(&v), &key_set(&v)) {
-            assert!(is_signature_failure(&outcome), "{}: {outcome:?}", a.name);
-        }
+        let outcomes = a.run(&pem, &public_key(&v), &key_set(&v));
+        assert!(
+            are_signature_failures(&outcomes, &key_set(&v)),
+            "{}: {outcomes:?}",
+            a.name
+        );
     }
 }
 
@@ -606,15 +620,47 @@ fn another_accounts_key_does_not_verify_the_vectors() {
         SigningKeySet::from_public_keys([v["other_public_key_spki_b64"].as_str().unwrap()])
             .unwrap();
     for a in artefacts(&v) {
-        let [single, set] = a.run(&a.pem, &other_key(&v), &other_set);
-        assert!(is_signature_failure(&single), "{}: {single:?}", a.name);
-        // Through a key set the file's `kid` is the thing that is missing.
+        // The file is never opened, so the error names only the set's own
+        // kid, never the one the file claims.
+        let outcomes = a.run(&a.pem, &other_key(&v), &other_set);
         assert!(
-            matches!(set, Err(CheckoutError::UnknownSigningKey { .. })),
-            "{}: {set:?}",
+            are_signature_failures(&outcomes, &other_set),
+            "{}: {outcomes:?}",
             a.name
         );
+        let set_error = outcomes[1].as_ref().unwrap_err().to_string();
+        assert!(
+            !set_error.contains(v["key"]["kid"].as_str().unwrap()),
+            "{set_error}"
+        );
     }
+}
+
+#[test]
+fn a_retired_key_still_verifies_files_and_offline_proofs() {
+    // Files and proofs may predate a rotation, so a key the set marks retired
+    // verifies them; only signed validation replies need the active key.
+    let v = vectors();
+    let retired =
+        SigningKeySet::from_public_keys([v["other_public_key_spki_b64"].as_str().unwrap()])
+            .unwrap()
+            .with_retired_public_keys([spki_b64(&v)])
+            .unwrap();
+    assert!(retired
+        .find_active(v["key"]["kid"].as_str().unwrap())
+        .is_none());
+    for a in artefacts(&v) {
+        let [_, set] = a.run(&a.pem, &public_key(&v), &retired);
+        set.unwrap_or_else(|e| panic!("{}: {e:?}", a.name));
+    }
+    verify_offline_proof_v3(
+        v["offline_proof"]["proof"].as_str().unwrap(),
+        &retired,
+        &expected_proof(&v),
+        MaxAge::Unlimited,
+        NOW,
+    )
+    .unwrap();
 }
 
 #[test]
