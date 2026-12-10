@@ -17,7 +17,6 @@ use tamga::checkout::machine_file::{
 use tamga::checkout::options::{LicenseVerifyOptions, MachineVerifyOptions};
 use tamga::checkout::pair::verify_license_and_machine_at;
 use tamga::error::CheckoutError;
-use tamga::models::policy::LicenseScheme;
 
 const IDS: [&str; 2] = ["license_id", "policy_id"];
 
@@ -73,22 +72,13 @@ fn the_complete_file_verifies_at_every_entry_point() {
     let signer = Signer1::new();
     for encrypted in [false, true] {
         let pem = build_mach(&signer, &machine_payload(&signer.kid()), encrypted);
-        let pubkey = signer.signing.verifying_key().to_bytes();
+        let pubkey = signer.public_key();
         let keys = signer.key_set();
         let (lk, fp) = (Some(LICENSE_KEY), Some(FINGERPRINT));
-        let scheme = LicenseScheme::Ed25519Sign;
-        verify_machine_file_at(&pem, scheme, &pubkey, lk, fp, NOW).unwrap();
+        verify_machine_file_at(&pem, &pubkey, lk, fp, NOW).unwrap();
         verify_machine_file_with_key_set_at(&pem, &keys, lk, fp, NOW).unwrap();
-        verify_machine_file_with_options_at(
-            &pem,
-            scheme,
-            &pubkey,
-            lk,
-            fp,
-            &Default::default(),
-            NOW,
-        )
-        .unwrap();
+        verify_machine_file_with_options_at(&pem, &pubkey, lk, fp, &Default::default(), NOW)
+            .unwrap();
         verify_machine_file_with_key_set_options_at(&pem, &keys, lk, fp, &Default::default(), NOW)
             .unwrap();
     }
@@ -97,9 +87,8 @@ fn the_complete_file_verifies_at_every_entry_point() {
 #[test]
 fn a_machine_file_without_a_usable_id_is_a_payload_error_at_every_standalone_entry_point() {
     let signer = Signer1::new();
-    let pubkey = signer.signing.verifying_key().to_bytes();
+    let pubkey = signer.public_key();
     let keys = signer.key_set();
-    let scheme = LicenseScheme::Ed25519Sign;
     let (lk, fp) = (Some(LICENSE_KEY), Some(FINGERPRINT));
     for field in IDS {
         for (how, payload) in broken_payloads(&signer, field) {
@@ -108,13 +97,12 @@ fn a_machine_file_without_a_usable_id_is_a_payload_error_at_every_standalone_ent
                 let outcomes: Vec<(&str, Result<(), CheckoutError>)> = vec![
                     (
                         "at",
-                        verify_machine_file_at(&pem, scheme, &pubkey, lk, fp, NOW).map(|_| ()),
+                        verify_machine_file_at(&pem, &pubkey, lk, fp, NOW).map(|_| ()),
                     ),
                     (
                         "with_options_at",
                         verify_machine_file_with_options_at(
                             &pem,
-                            scheme,
                             &pubkey,
                             lk,
                             fp,
@@ -153,7 +141,7 @@ fn a_machine_file_without_a_usable_id_is_a_payload_error_at_every_standalone_ent
 fn the_system_clock_entry_points_refuse_it_too() {
     // Dated against the real clock so the only thing wrong is the id.
     let signer = Signer1::new();
-    let pubkey = signer.signing.verifying_key().to_bytes();
+    let pubkey = signer.public_key();
     let keys = signer.key_set();
     for field in IDS {
         let mut payload = machine_payload(&signer.kid());
@@ -164,11 +152,9 @@ fn the_system_clock_entry_points_refuse_it_too() {
             .unwrap()
             .remove(field);
         let pem = build_mach(&signer, &payload, false);
-        let scheme = LicenseScheme::Ed25519Sign;
         for err in [
-            verify_machine_file(&pem, scheme, &pubkey, None, Some(FINGERPRINT)).map(|_| ()),
-            verify_machine_file_with_claims(&pem, scheme, &pubkey, None, Some(FINGERPRINT))
-                .map(|_| ()),
+            verify_machine_file(&pem, &pubkey, None, Some(FINGERPRINT)).map(|_| ()),
+            verify_machine_file_with_claims(&pem, &pubkey, None, Some(FINGERPRINT)).map(|_| ()),
             verify_machine_file_with_key_set(&pem, &keys, None, Some(FINGERPRINT)).map(|_| ()),
         ] {
             assert_names_field(&err.unwrap_err(), field, "absent");

@@ -256,9 +256,12 @@ async fn a_non_limit_create_failure_propagates_unchanged() {
 // ── an untrusted validate reply ──────────────────────────────────────────────
 
 fn signing_client(server: &MockServer) -> Client {
-    let keys = tamga::checkout::key_set::SigningKeySet::from_public_keys([
-        "AQAg/HkMCKUVnpDfZAVDWheJo2UmA6fiBHTUDgCFC0g=",
-    ])
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/ml-dsa/response-signature.json")).unwrap();
+    let keys = tamga::checkout::key_set::SigningKeySet::from_public_keys([vectors
+        ["public_key_b64"]
+        .as_str()
+        .unwrap()])
     .unwrap();
     Client::new(
         ClientConfig::builder("acc-123", server.uri())

@@ -1,14 +1,18 @@
-//! Contract A5/B5: signed validation replies, verified against the shared
-//! golden vectors and against replies this file signs with the vector key.
+//! Signed validation replies, verified against the shared golden vectors
+//! (version 4, the `meta.signed` body envelope) and against replies this file
+//! signs with the vector key.
 
 use base64::Engine as _;
-use ed25519_dalek::{Signer, SigningKey};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha512};
+mod common;
+use common::Signer1;
 use tamga::checkout::key_set::SigningKeySet;
+use tamga::crypto::ml_dsa::Context;
 use tamga::error::TamgaError;
 use tamga::models::validation::ValidationCode;
 use tamga::response_signature::{
-    verify_response_signature, ResponseSignatureError, ResponseSigning, SignatureHeaders,
+    is_signed_envelope, verify_response_signature, ResponseSignatureError, ResponseSigning,
+    VerifiedResponse,
 };
 use tamga::transport::AuthTransport;
 use tamga::{Client, ClientConfig};
@@ -23,9 +27,12 @@ const PRODUCT: &str = "01936f3e-0000-7000-8000-00000000d001";
 const OTHER_PRODUCT: &str = "01936f3e-0000-7000-8000-00000000d999";
 const CREATED: i64 = 1_764_460_800;
 const TS: &str = "2025-11-30T00:00:00.000Z";
+const NO_BODY_COMPONENTS: &str = "\"@status\" \"content-digest\" \"@method\";req \"@path\";req";
+const BODY_COMPONENTS: &str =
+    "\"@status\" \"content-digest\" \"@method\";req \"@path\";req \"content-digest\";req";
 
 fn vectors() -> serde_json::Value {
-    let raw = include_str!("fixtures/security-hardening/response-signature.json");
+    let raw = include_str!("fixtures/ml-dsa/response-signature.json");
     serde_json::from_str(raw).unwrap()
 }
 
@@ -33,9 +40,9 @@ fn vector_keys(v: &serde_json::Value) -> SigningKeySet {
     SigningKeySet::from_public_keys([v["public_key_b64"].as_str().unwrap()]).unwrap()
 }
 
-fn vector_signing_key() -> SigningKey {
-    let seed: Vec<u8> = (1u8..=32).collect();
-    SigningKey::from_bytes(&seed.try_into().unwrap())
+/// The signer behind the vectors: the PKCS#8 key the vector file publishes.
+fn vector_signing_key() -> Signer1 {
+    Signer1::from_pkcs8_b64(vectors()["private_key_pkcs8_b64"].as_str().unwrap())
 }
 
 fn nonce_of_request(accept: &str) -> String {
@@ -47,25 +54,89 @@ fn nonce_of_request(accept: &str) -> String {
         .to_string()
 }
 
-// ── A5 vectors (version 2), straight through the verifier ───────────────────
+fn digest_of(bytes: &[u8]) -> String {
+    format!("sha-512=:{}:", B64.encode(Sha512::digest(bytes)))
+}
+
+/// What a signed reply is built from, as the server builds it.
+struct Envelope<'a> {
+    signer: &'a Signer1,
+    kid: String,
+    context: Context,
+    status: u16,
+    method: &'a str,
+    path: &'a str,
+    /// `Some` binds the request body (the 5-component form).
+    bound_request_body: Option<&'a [u8]>,
+    body: &'a str,
+    created: i64,
+    nonce: &'a str,
+}
+
+impl Envelope<'_> {
+    fn build(&self) -> String {
+        let digest = digest_of(self.body.as_bytes());
+        let components = if self.bound_request_body.is_some() {
+            BODY_COMPONENTS
+        } else {
+            NO_BODY_COMPONENTS
+        };
+        let params = format!(
+            "({components});created={};keyid=\"{}\";alg=\"ml-dsa-87\";nonce=\"{}\"",
+            self.created, self.kid, self.nonce
+        );
+        let request_line = self
+            .bound_request_body
+            .map(|bytes| format!("\n\"content-digest\";req: {}", digest_of(bytes)))
+            .unwrap_or_default();
+        let base = format!(
+            "\"@status\": {}\n\"content-digest\": {digest}\n\"@method\";req: {}\n\"@path\";req: {}{request_line}\n\"@signature-params\": {params}",
+            self.status, self.method, self.path,
+        );
+        let signature = B64.encode(self.signer.sign(self.context, base.as_bytes()));
+        serde_json::json!({"meta": {"signed": {
+            "body": B64.encode(self.body),
+            "content_digest": digest,
+            "signature_input": format!("sig1={params}"),
+            "signature": format!("sig1=:{signature}:"),
+        }}})
+        .to_string()
+    }
+}
+
+// ── shared vectors (version 4), straight through the verifier ───────────────
 
 #[test]
-fn the_vector_key_is_the_documented_seed() {
+fn the_vector_key_is_the_one_the_file_publishes() {
     let v = vectors();
-    assert_eq!(v["version"], 2);
-    let derived = B64.encode(vector_signing_key().verifying_key().to_bytes());
-    assert_eq!(derived, v["public_key_b64"].as_str().unwrap());
+    assert_eq!(v["version"], 4);
+    assert_eq!(v["algorithm"], "ml-dsa-87");
+    let signer = vector_signing_key();
+    assert_eq!(signer.pubkey_b64, v["public_key_b64"].as_str().unwrap());
+    assert_eq!(signer.kid(), v["kid"].as_str().unwrap());
 }
 
-fn run_case(v: &serde_json::Value, case: &serde_json::Value) -> Result<(), ResponseSignatureError> {
-    run_case_with_keys(&vector_keys(v), case)
+fn status_of(case: &serde_json::Value) -> u16 {
+    let status = &case["response"]["status"];
+    status
+        .as_u64()
+        .map(|n| n as u16)
+        .or_else(|| status.as_str().and_then(|s| s.parse().ok()))
+        .unwrap()
 }
 
-fn run_case_with_keys(
+/// Verifies a vector case as the SDK would after sending `request.body`
+/// (never `signed_request_body`, which is what the server claims it got),
+/// with the method, path and status optionally changed.
+fn verify_case(
     keys: &SigningKeySet,
     case: &serde_json::Value,
-) -> Result<(), ResponseSignatureError> {
-    let headers = &case["response"]["headers"];
+    method: Option<&str>,
+    path: Option<&str>,
+    request_body: Option<Option<&[u8]>>,
+    status: Option<u16>,
+    envelope: Option<&[u8]>,
+) -> Result<VerifiedResponse, ResponseSignatureError> {
     let request = &case["request"];
     verify_response_signature(
         keys,
@@ -74,19 +145,19 @@ fn run_case_with_keys(
                 .as_str()
                 .unwrap(),
         ),
-        request["method"].as_str().unwrap(),
-        request["path"].as_str().unwrap(),
-        // Exactly the bytes the SDK sends for this case, or none.
-        request["body"].as_str().map(str::as_bytes),
-        case["response"]["status"].as_u64().unwrap() as u16,
-        SignatureHeaders {
-            content_digest: headers["Content-Digest"].as_str(),
-            signature_input: headers["Signature-Input"].as_str(),
-            signature: headers["Signature"].as_str(),
-        },
-        case["response"]["body"].as_str().unwrap().as_bytes(),
+        method.unwrap_or_else(|| request["method"].as_str().unwrap()),
+        path.unwrap_or_else(|| request["path"].as_str().unwrap()),
+        request_body.unwrap_or_else(|| request["body"].as_str().map(str::as_bytes)),
+        status.unwrap_or_else(|| status_of(case)),
+        envelope.unwrap_or_else(|| case["response"]["envelope"].as_str().unwrap().as_bytes()),
     )
-    .map(|_| ())
+}
+
+fn run_case(
+    v: &serde_json::Value,
+    case: &serde_json::Value,
+) -> Result<VerifiedResponse, ResponseSignatureError> {
+    verify_case(&vector_keys(v), case, None, None, None, None, None)
 }
 
 #[test]
@@ -98,10 +169,20 @@ fn all_eleven_vector_cases_give_the_documented_verdicts() {
     for case in cases {
         let name = case["name"].as_str().unwrap();
         assert!(names.insert(name.to_string()), "duplicate case {name}");
+        let envelope = case["response"]["envelope"].as_str().unwrap();
+        assert!(is_signed_envelope(envelope.as_bytes()), "{name}");
         let outcome = run_case(&v, case);
         match case["outcome"]["verification"].as_str().unwrap() {
             "OK" => {
-                outcome.unwrap_or_else(|e| panic!("{name}: {e}"));
+                let verified = outcome.unwrap_or_else(|e| panic!("{name}: {e}"));
+                // What the caller gets is the original body, not the envelope.
+                assert_eq!(
+                    verified.body,
+                    case["response"]["body"].as_str().unwrap().as_bytes(),
+                    "{name}"
+                );
+                assert_eq!(verified.kid, v["kid"].as_str().unwrap(), "{name}");
+                assert_eq!(verified.created, CREATED, "{name}");
             }
             "RESPONSE_SIGNATURE_INVALID" => {
                 let err = outcome.expect_err(name);
@@ -123,33 +204,22 @@ fn each_negative_vector_fails_at_the_step_it_names() {
         let step = case["outcome"]["failed_step"].as_str();
         let name = case["name"].as_str().unwrap();
         let err = run_case(&v, case);
+        let reason = match &err {
+            Err(ResponseSignatureError::Invalid { reason }) => *reason,
+            _ => "",
+        };
         match step {
             None => assert!(err.is_ok(), "{name}"),
-            Some("form") => assert!(
-                matches!(&err, Err(ResponseSignatureError::Invalid { reason })
-                    if reason.contains("form")),
-                "{name}: {err:?}"
-            ),
-            Some("nonce") => assert!(
-                matches!(&err, Err(ResponseSignatureError::Invalid { reason })
-                    if reason.contains("nonce")),
-                "{name}: {err:?}"
-            ),
-            Some("content_digest") => assert!(
-                matches!(&err, Err(ResponseSignatureError::Invalid { reason })
-                    if reason.contains("Content-Digest")),
-                "{name}: {err:?}"
-            ),
+            Some("form") => assert!(reason.contains("form"), "{name}: {err:?}"),
+            Some("nonce") => assert!(reason.contains("nonce"), "{name}: {err:?}"),
+            Some("content_digest") => {
+                assert!(reason.contains("content_digest"), "{name}: {err:?}")
+            }
             Some("signature") => assert!(
-                matches!(&err, Err(ResponseSignatureError::Invalid { reason })
-                    if reason.contains("signature does not verify")),
+                reason.contains("signature does not verify"),
                 "{name}: {err:?}"
             ),
-            Some("skew") => assert!(
-                matches!(&err, Err(ResponseSignatureError::Invalid { reason })
-                    if reason.contains("created")),
-                "{name}: {err:?}"
-            ),
+            Some("skew") => assert!(reason.contains("created"), "{name}: {err:?}"),
             Some(other) => panic!("{name}: unknown step {other}"),
         }
     }
@@ -232,37 +302,206 @@ fn a_reply_signed_by_another_key_is_refused() {
     let v = vectors();
     let other =
         SigningKeySet::from_public_keys([v["other_public_key_b64"].as_str().unwrap()]).unwrap();
-    let err = run_case_with_keys(&other, &v["cases"][0]).unwrap_err();
+    let case = &v["cases"][0];
+    let err = verify_case(&other, case, None, None, None, None, None).unwrap_err();
     assert_eq!(err.code(), "RESPONSE_SIGNATURE_INVALID");
     // And an empty key set verifies nothing.
-    assert!(run_case_with_keys(&SigningKeySet::default(), &v["cases"][0]).is_err());
+    assert!(verify_case(
+        &SigningKeySet::default(),
+        case,
+        None,
+        None,
+        None,
+        None,
+        None
+    )
+    .is_err());
+}
+
+#[test]
+fn only_the_key_the_keyid_names_is_tried() {
+    // A reply signed by a key that *is* in the set, but whose `keyid` names
+    // another key of the set, is refused: there is no fallback to the rest.
+    let v = vectors();
+    let case = &v["cases"][0];
+    let request = &case["request"];
+    let second = Signer1::new();
+    let keys = SigningKeySet::from_public_keys([
+        v["public_key_b64"].as_str().unwrap(),
+        &second.pubkey_b64,
+    ])
+    .unwrap();
+    let nonce = nonce_of_request(
+        request["headers"]["Tamga-Accept-Signature"]
+            .as_str()
+            .unwrap(),
+    );
+    let sent = request["body"].as_str().unwrap().as_bytes();
+    let envelope = |kid: String| {
+        Envelope {
+            signer: &second,
+            kid,
+            context: Context::ValidationResponse,
+            status: 200,
+            method: "POST",
+            path: request["path"].as_str().unwrap(),
+            bound_request_body: Some(sent),
+            body: case["response"]["body"].as_str().unwrap(),
+            created: CREATED,
+            nonce: &nonce,
+        }
+        .build()
+    };
+    let honest = envelope(second.kid());
+    verify_case(&keys, case, None, None, None, None, Some(honest.as_bytes()))
+        .expect("signed by the key its keyid names");
+    let mislabelled = envelope(v["kid"].as_str().unwrap().to_string());
+    let err = verify_case(
+        &keys,
+        case,
+        None,
+        None,
+        None,
+        None,
+        Some(mislabelled.as_bytes()),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, ResponseSignatureError::Invalid { reason } if reason.contains("signature does not verify")),
+        "{err:?}"
+    );
+    let unknown = envelope("0123456789abcdef".to_string());
+    let err = verify_case(
+        &keys,
+        case,
+        None,
+        None,
+        None,
+        None,
+        Some(unknown.as_bytes()),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, ResponseSignatureError::Invalid { reason } if reason.contains("keyid")),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn a_reply_signed_under_another_context_is_refused() {
+    let v = vectors();
+    let case = &v["cases"][0];
+    let request = &case["request"];
+    let signer = vector_signing_key();
+    let nonce = nonce_of_request(
+        request["headers"]["Tamga-Accept-Signature"]
+            .as_str()
+            .unwrap(),
+    );
+    for (context, ok) in [
+        (Context::ValidationResponse, true),
+        (Context::LicenseFile, false),
+        (Context::MachineFile, false),
+        (Context::OfflineProof, false),
+    ] {
+        let envelope = Envelope {
+            signer: &signer,
+            kid: signer.kid(),
+            context,
+            status: 200,
+            method: "POST",
+            path: request["path"].as_str().unwrap(),
+            bound_request_body: Some(request["body"].as_str().unwrap().as_bytes()),
+            body: case["response"]["body"].as_str().unwrap(),
+            created: CREATED,
+            nonce: &nonce,
+        }
+        .build();
+        let outcome = verify_case(
+            &vector_keys(&v),
+            case,
+            None,
+            None,
+            None,
+            None,
+            Some(envelope.as_bytes()),
+        );
+        assert_eq!(outcome.is_ok(), ok, "{context:?}: {outcome:?}");
+    }
+}
+
+#[test]
+fn anything_beside_the_envelope_is_refused_and_never_read() {
+    let v = vectors();
+    let case = &v["cases"][0];
+    let genuine: serde_json::Value =
+        serde_json::from_str(case["response"]["envelope"].as_str().unwrap()).unwrap();
+    let forged_body: serde_json::Value =
+        serde_json::from_str(case["response"]["body"].as_str().unwrap()).unwrap();
+    let mut with_data = genuine.clone();
+    with_data["data"] = forged_body["data"].clone();
+    let mut with_meta_member = genuine.clone();
+    with_meta_member["meta"]["valid"] = true.into();
+    let mut with_signed_member = genuine.clone();
+    with_signed_member["meta"]["signed"]["keyid"] = "x".into();
+    let mut missing_member = genuine.clone();
+    missing_member["meta"]["signed"]
+        .as_object_mut()
+        .unwrap()
+        .remove("content_digest");
+    let mut wrapped_body = genuine.clone();
+    wrapped_body["meta"]["signed"]["body"] = format!(
+        "{}\n",
+        B64.encode(case["response"]["body"].as_str().unwrap())
+    )
+    .into();
+    let text = genuine.to_string();
+    let duplicated = text.replacen(
+        "{\"meta\":",
+        &format!("{{\"meta\":{},\"meta\":", genuine["meta"]),
+        1,
+    );
+    for (what, envelope) in [
+        ("data beside meta", with_data.to_string()),
+        ("a member beside meta.signed", with_meta_member.to_string()),
+        ("an extra signed member", with_signed_member.to_string()),
+        ("a missing signed member", missing_member.to_string()),
+        ("a body that is not strict base64", wrapped_body.to_string()),
+        ("a duplicated meta", duplicated),
+    ] {
+        let err = verify_case(
+            &vector_keys(&v),
+            case,
+            None,
+            None,
+            None,
+            None,
+            Some(envelope.as_bytes()),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "RESPONSE_SIGNATURE_INVALID", "{what}");
+    }
+    // The unsigned body itself is not an envelope at all.
+    let err = verify_case(
+        &vector_keys(&v),
+        case,
+        None,
+        None,
+        None,
+        None,
+        Some(case["response"]["body"].as_str().unwrap().as_bytes()),
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), "RESPONSE_SIGNATURE_INVALID");
 }
 
 #[test]
 fn a_changed_status_or_method_breaks_the_signature() {
     let v = vectors();
     let case = &v["cases"][0];
-    let headers = &case["response"]["headers"];
-    let request = &case["request"];
+    let keys = vector_keys(&v);
     let verify = |method: &str, status: u16| {
-        verify_response_signature(
-            &vector_keys(&v),
-            &nonce_of_request(
-                request["headers"]["Tamga-Accept-Signature"]
-                    .as_str()
-                    .unwrap(),
-            ),
-            method,
-            request["path"].as_str().unwrap(),
-            request["body"].as_str().map(str::as_bytes),
-            status,
-            SignatureHeaders {
-                content_digest: headers["Content-Digest"].as_str(),
-                signature_input: headers["Signature-Input"].as_str(),
-                signature: headers["Signature"].as_str(),
-            },
-            case["response"]["body"].as_str().unwrap().as_bytes(),
-        )
+        verify_case(&keys, case, Some(method), None, None, Some(status), None)
     };
     assert!(verify("POST", 200).is_ok());
     assert!(verify("post", 200).is_ok(), "the method is uppercased");
@@ -274,26 +513,26 @@ fn a_changed_status_or_method_breaks_the_signature() {
 fn a_gateway_prefix_before_v1_still_matches() {
     let v = vectors();
     let case = &v["cases"][0];
-    let headers = &case["response"]["headers"];
-    let request = &case["request"];
-    let prefixed = format!("/gateway{}", request["path"].as_str().unwrap());
-    verify_response_signature(
+    let prefixed = format!("/gateway{}", case["request"]["path"].as_str().unwrap());
+    verify_case(
         &vector_keys(&v),
-        &nonce_of_request(
-            request["headers"]["Tamga-Accept-Signature"]
-                .as_str()
-                .unwrap(),
-        ),
-        "POST",
-        &prefixed,
-        request["body"].as_str().map(str::as_bytes),
-        200,
-        SignatureHeaders {
-            content_digest: headers["Content-Digest"].as_str(),
-            signature_input: headers["Signature-Input"].as_str(),
-            signature: headers["Signature"].as_str(),
-        },
-        case["response"]["body"].as_str().unwrap().as_bytes(),
+        case,
+        None,
+        Some(&prefixed),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let with_query = format!("{}?x=1", case["request"]["path"].as_str().unwrap());
+    verify_case(
+        &vector_keys(&v),
+        case,
+        None,
+        Some(&with_query),
+        None,
+        None,
+        None,
     )
     .unwrap();
 }
@@ -304,25 +543,14 @@ fn an_empty_request_body_counts_as_no_body() {
     let v = vectors();
     let case = &v["cases"][2]; // quick-validate: no body, 4-component
     assert_eq!(case["name"], "valid_quick_validate_no_body_flat_reply");
-    let headers = &case["response"]["headers"];
-    let request = &case["request"];
-    verify_response_signature(
+    verify_case(
         &vector_keys(&v),
-        &nonce_of_request(
-            request["headers"]["Tamga-Accept-Signature"]
-                .as_str()
-                .unwrap(),
-        ),
-        "GET",
-        request["path"].as_str().unwrap(),
-        Some(b""),
-        200,
-        SignatureHeaders {
-            content_digest: headers["Content-Digest"].as_str(),
-            signature_input: headers["Signature-Input"].as_str(),
-            signature: headers["Signature"].as_str(),
-        },
-        case["response"]["body"].as_str().unwrap().as_bytes(),
+        case,
+        None,
+        None,
+        Some(Some(b"")),
+        None,
+        None,
     )
     .unwrap();
 }
@@ -361,45 +589,34 @@ impl Respond for SignedReply {
             .expect("the client must send Tamga-Accept-Signature");
         let nonce = nonce_of_request(&accept);
         let body = serde_json::to_string(&self.body).unwrap();
-        let digest = format!("sha-256=:{}:", B64.encode(Sha256::digest(body.as_bytes())));
         let received = self.signed_request_body.as_ref().unwrap_or(&request.body);
-        let bound = !received.is_empty() && !self.downgrade;
-        let components = if bound {
-            "\"@status\" \"content-digest\" \"@method\";req \"@path\";req \"content-digest\";req"
+        let bound = (!received.is_empty() && !self.downgrade).then_some(received.as_slice());
+        let signer = vector_signing_key();
+        let envelope = Envelope {
+            signer: &signer,
+            kid: signer.kid(),
+            context: Context::ValidationResponse,
+            status: 200,
+            method: &request.method.as_str().to_uppercase(),
+            path: request.url.path(),
+            bound_request_body: bound,
+            body: &body,
+            created: self.created,
+            nonce: &nonce,
+        }
+        .build();
+        let sent = if self.tamper_after_signing {
+            // Swap the carried body for a tampered one; the digest and
+            // signature stay the genuine ones.
+            let mut parsed: serde_json::Value = serde_json::from_str(&envelope).unwrap();
+            parsed["meta"]["signed"]["body"] = B64
+                .encode(body.replace("\"valid\":true", "\"valid\":false"))
+                .into();
+            parsed.to_string()
         } else {
-            "\"@status\" \"content-digest\" \"@method\";req \"@path\";req"
+            envelope
         };
-        let params = format!(
-            "({components});created={};keyid=\"{}\";alg=\"ed25519\";nonce=\"{nonce}\"",
-            self.created,
-            tamga::crypto::ed25519::key_id(
-                &B64.encode(vector_signing_key().verifying_key().to_bytes())
-            ),
-        );
-        let request_line = if bound {
-            format!(
-                "\n\"content-digest\";req: sha-256=:{}:",
-                B64.encode(Sha256::digest(received))
-            )
-        } else {
-            String::new()
-        };
-        let base = format!(
-            "\"@status\": 200\n\"content-digest\": {digest}\n\"@method\";req: {}\n\"@path\";req: {}{request_line}\n\"@signature-params\": {params}",
-            request.method.as_str().to_uppercase(),
-            request.url.path(),
-        );
-        let signature = B64.encode(vector_signing_key().sign(base.as_bytes()).to_bytes());
-        let sent_body = if self.tamper_after_signing {
-            body.replace("\"valid\":true", "\"valid\":false")
-        } else {
-            body
-        };
-        ResponseTemplate::new(200)
-            .insert_header("Content-Digest", digest.as_str())
-            .insert_header("Signature-Input", format!("sig1={params}").as_str())
-            .insert_header("Signature", format!("sig1=:{signature}:").as_str())
-            .set_body_raw(sent_body.into_bytes(), "application/vnd.api+json")
+        ResponseTemplate::new(200).set_body_raw(sent.into_bytes(), "application/vnd.api+json")
     }
 }
 
@@ -498,7 +715,7 @@ async fn a_signed_reply_verifies_and_the_nonce_is_fresh_per_request() {
         .unwrap()
         .to_string();
     assert!(
-        header.starts_with("algorithm=\"ed25519\"; nonce=\""),
+        header.starts_with("algorithm=\"ml-dsa-87\"; nonce=\""),
         "{header}"
     );
 }
@@ -625,22 +842,21 @@ impl Respond for ForcedForm {
                 .unwrap(),
         );
         let body = r#"{"ts":"2025-11-30T00:00:00.000Z","valid":true,"detail":"d","code":"VALID"}"#;
-        let digest = format!("sha-256=:{}:", B64.encode(Sha256::digest(body.as_bytes())));
-        let params = format!(
-            "(\"@status\" \"content-digest\" \"@method\";req \"@path\";req \"content-digest\";req);created={CREATED};keyid=\"{}\";alg=\"ed25519\";nonce=\"{nonce}\"",
-            tamga::crypto::ed25519::key_id(&B64.encode(vector_signing_key().verifying_key().to_bytes())),
-        );
-        let empty = format!("sha-256=:{}:", B64.encode(Sha256::digest(b"")));
-        let base = format!(
-            "\"@status\": 200\n\"content-digest\": {digest}\n\"@method\";req: GET\n\"@path\";req: {}\n\"content-digest\";req: {empty}\n\"@signature-params\": {params}",
-            request.url.path(),
-        );
-        let signature = B64.encode(vector_signing_key().sign(base.as_bytes()).to_bytes());
-        ResponseTemplate::new(200)
-            .insert_header("Content-Digest", digest.as_str())
-            .insert_header("Signature-Input", format!("sig1={params}").as_str())
-            .insert_header("Signature", format!("sig1=:{signature}:").as_str())
-            .set_body_raw(body.as_bytes().to_vec(), "application/json")
+        let signer = vector_signing_key();
+        let envelope = Envelope {
+            signer: &signer,
+            kid: signer.kid(),
+            context: Context::ValidationResponse,
+            status: 200,
+            method: "GET",
+            path: request.url.path(),
+            bound_request_body: Some(b""),
+            body,
+            created: CREATED,
+            nonce: &nonce,
+        }
+        .build();
+        ResponseTemplate::new(200).set_body_raw(envelope.into_bytes(), "application/json")
     }
 }
 
@@ -705,15 +921,15 @@ async fn an_unsigned_reply_is_missing_when_required_and_passes_otherwise() {
 }
 
 #[tokio::test]
-async fn a_partly_signed_reply_is_invalid_even_when_not_required() {
+async fn a_reply_that_claims_to_be_signed_is_verified_even_when_not_required() {
+    // Anything with a `meta.signed` member is held to the envelope rules, so a
+    // half-built or padded envelope cannot slip through as "unsigned".
     let server = MockServer::start().await;
+    let mut body = validation_body(PRODUCT, true, "VALID");
+    body["meta"]["signed"] = serde_json::json!({"signature": "sig1=:AAAA:"});
     Mock::given(method("POST"))
         .and(path(VALIDATE_KEY))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header("Signature", "sig1=:AAAA:")
-                .set_body_json(validation_body(PRODUCT, true, "VALID")),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
         .mount(&server)
         .await;
     let err = client(&server, Some(signing(false)), None)
@@ -723,6 +939,32 @@ async fn a_partly_signed_reply_is_invalid_even_when_not_required() {
     assert!(matches!(
         err,
         TamgaError::ResponseSignature(ResponseSignatureError::Invalid { .. })
+    ));
+}
+
+#[tokio::test]
+async fn old_style_signature_headers_are_not_a_signature() {
+    // Signatures travel in the body now. A reply with the RFC 9421 headers but
+    // a plain body is unsigned: Missing when required.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(VALIDATE_KEY))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Signature", "sig1=:AAAA:")
+                .insert_header("Signature-Input", "sig1=()")
+                .insert_header("Content-Digest", "sha-512=:AAAA:")
+                .set_body_json(validation_body(PRODUCT, true, "VALID")),
+        )
+        .mount(&server)
+        .await;
+    let err = client(&server, Some(signing(true)), None)
+        .validate_by_key("lic-abc123", None)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        TamgaError::ResponseSignature(ResponseSignatureError::Missing)
     ));
 }
 
@@ -955,28 +1197,27 @@ async fn an_unsigned_error_reply_is_a_normal_error_even_when_signing_is_required
 }
 
 #[tokio::test]
-async fn an_error_reply_that_carries_a_bad_signature_is_refused_as_forged() {
+async fn a_non_2xx_reply_is_an_error_whatever_its_body_carries() {
+    // Only a 2xx is ever signed, so only a 2xx is ever unwrapped: a non-2xx
+    // whose body is a genuine envelope is still an error, never a verdict.
     let server = MockServer::start().await;
+    let v = vectors();
+    let envelope = v["cases"][0]["response"]["envelope"]
+        .as_str()
+        .unwrap()
+        .to_string();
     Mock::given(method("POST"))
         .and(path(VALIDATE_KEY))
-        .respond_with(
-            ResponseTemplate::new(422)
-                .insert_header("Content-Digest", "sha-256=:AAAA:")
-                .insert_header("Signature-Input", "sig1=(garbage)")
-                .insert_header("Signature", "sig1=:AAAA:")
-                .set_body_json(error_body()),
-        )
+        .respond_with(ResponseTemplate::new(422).set_body_raw(envelope, "application/vnd.api+json"))
         .mount(&server)
         .await;
-    let err = client(&server, Some(signing(false)), None)
+    let err = client(&server, Some(signing(true)), None)
         .validate_by_key("lic-abc123", None)
         .await
         .unwrap_err();
+    assert!(!matches!(err, TamgaError::ResponseSignature(_)), "{err:?}");
     assert!(
-        matches!(
-            err,
-            TamgaError::ResponseSignature(ResponseSignatureError::Invalid { .. })
-        ),
+        err.json_api_error().is_some_and(|e| e.status == "422"),
         "{err:?}"
     );
 }

@@ -358,7 +358,7 @@ async fn a_numeric_status_is_parsed_rather_than_collapsed_to_unknown() {
                 "status": 422,
                 "code": "SIGNING_KEY_MISSING",
                 "title": "Unprocessable Entity",
-                "detail": "the account has no Ed25519 signing key",
+                "detail": "the account has no signing key",
             }]
         })))
         .mount(&mock_server)

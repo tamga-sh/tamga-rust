@@ -5,7 +5,6 @@ mod common;
 
 use base64::Engine as _;
 use common::*;
-use ed25519_dalek::Signer;
 use tamga::checkout::license_file::{
     verify_license_file_with_key_set_options, verify_license_file_with_options,
 };
@@ -15,7 +14,6 @@ use tamga::checkout::machine_file::{
 use tamga::checkout::options::{LicenseVerifyOptions, MachineVerifyOptions};
 use tamga::checkout::pair::verify_license_and_machine;
 use tamga::error::{CheckoutError, CryptoError, ProofError};
-use tamga::models::policy::LicenseScheme;
 use tamga::transport::AuthTransport;
 use tamga::{Client, ClientConfig, TamgaError};
 use wiremock::matchers::{method, path};
@@ -48,7 +46,7 @@ fn mach_payload_now(signer: &Signer1) -> serde_json::Value {
 fn the_license_entry_points_that_read_the_system_clock_apply_the_options() {
     let signer = Signer1::new();
     let pem = build_lic(&signer, &lic_payload_now(&signer), true);
-    let pubkey = signer.signing.verifying_key().to_bytes();
+    let pubkey = signer.public_key();
     let options = LicenseVerifyOptions {
         require_encrypted: true,
         require_expiry: true,
@@ -75,7 +73,7 @@ fn the_license_entry_points_that_read_the_system_clock_apply_the_options() {
 fn the_machine_entry_points_that_read_the_system_clock_apply_the_options() {
     let signer = Signer1::new();
     let pem = build_mach(&signer, &mach_payload_now(&signer), true);
-    let pubkey = signer.signing.verifying_key().to_bytes();
+    let pubkey = signer.public_key();
     let options = MachineVerifyOptions {
         require_encrypted: true,
         require_expiry: true,
@@ -84,7 +82,6 @@ fn the_machine_entry_points_that_read_the_system_clock_apply_the_options() {
     };
     let verified = verify_machine_file_with_options(
         &pem,
-        LicenseScheme::Ed25519Sign,
         &pubkey,
         Some(LICENSE_KEY),
         Some(FINGERPRINT),
@@ -204,76 +201,60 @@ fn an_activation_error_shows_both_failures_and_exposes_the_delete_as_its_source(
 }
 
 #[test]
-fn signature_headers_know_when_none_are_present() {
-    use tamga::response_signature::SignatureHeaders;
-    assert!(SignatureHeaders::default().is_absent());
-    assert!(!SignatureHeaders {
-        signature: Some("sig1=:AA==:"),
-        ..Default::default()
-    }
-    .is_absent());
+fn only_a_body_with_meta_signed_counts_as_a_signed_envelope() {
+    use tamga::response_signature::is_signed_envelope;
+    assert!(is_signed_envelope(br#"{"meta":{"signed":{}}}"#));
+    assert!(!is_signed_envelope(br#"{"meta":{"valid":true}}"#));
+    assert!(!is_signed_envelope(br#"[1,2]"#));
+    assert!(!is_signed_envelope(b""));
 }
 
-// ── proof v2: a signed payload with another version ──────────────────────────
+// ── proof v3: a signed payload with another version ──────────────────────────
 
 #[test]
 fn a_signed_proof_with_an_unsupported_payload_version_is_refused() {
-    use tamga::proof_v2::{verify_offline_proof_v2, ExpectedProofV2, MaxAge};
-    let seed: Vec<u8> = (1u8..=32).collect();
-    let key = ed25519_dalek::SigningKey::from_bytes(&seed.try_into().unwrap());
-    let b64 = B64.encode(key.verifying_key().to_bytes());
-    let keys = tamga::checkout::key_set::SigningKeySet::from_public_keys([b64]).unwrap();
+    use tamga::proof_v3::{verify_offline_proof_v3, ExpectedProofV3, MaxAge};
+    let signer = Signer1::new();
+    let keys = signer.key_set();
+    let url = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let expected = || ExpectedProofV3 {
+        account_id: uuid::Uuid::nil(),
+        machine_id: uuid::Uuid::nil(),
+        fingerprint: String::new(),
+        license_id: None,
+        product_id: None,
+        dataset: None,
+    };
+    let sign = |payload: &str| {
+        let segment = url.encode(payload);
+        format!(
+            "v3.{segment}.{}",
+            url.encode(signer.sign(
+                tamga::crypto::ml_dsa::Context::OfflineProof,
+                segment.as_bytes()
+            ))
+        )
+    };
 
     let payload = serde_json::json!({
-        "v": 3, "iat": 0, "kid": "k", "account": {"id": LICENSE_ID},
+        "v": 2, "iat": 0, "kid": "k", "account": {"id": LICENSE_ID},
         "license": {"id": LICENSE_ID, "policy_id": POLICY_ID, "product_id": PRODUCT_ID,
                      "status": "ACTIVE", "expiry": null, "suspended": false},
         "machine": {"id": MACHINE_ID, "fingerprint": FINGERPRINT}, "dataset": {}
     });
-    let url = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    let segment = url.encode(payload.to_string());
-    let proof = format!(
-        "v2.{segment}.{}",
-        url.encode(key.sign(segment.as_bytes()).to_bytes())
-    );
-    let err = verify_offline_proof_v2(
-        &proof,
+    let err = verify_offline_proof_v3(
+        &sign(&payload.to_string()),
         &keys,
-        &ExpectedProofV2 {
-            account_id: uuid::Uuid::nil(),
-            machine_id: uuid::Uuid::nil(),
-            fingerprint: String::new(),
-            license_id: None,
-            product_id: None,
-            dataset: None,
-        },
+        &expected(),
         MaxAge::Unlimited,
         0,
     )
     .unwrap_err();
-    assert!(matches!(err, ProofError::UnsupportedVersion(3)), "{err:?}");
+    assert!(matches!(err, ProofError::UnsupportedVersion(2)), "{err:?}");
 
     // A signed payload that is not the proof shape at all.
-    let segment = url.encode(b"{\"v\":2}");
-    let proof = format!(
-        "v2.{segment}.{}",
-        url.encode(key.sign(segment.as_bytes()).to_bytes())
-    );
-    let err = verify_offline_proof_v2(
-        &proof,
-        &keys,
-        &ExpectedProofV2 {
-            account_id: uuid::Uuid::nil(),
-            machine_id: uuid::Uuid::nil(),
-            fingerprint: String::new(),
-            license_id: None,
-            product_id: None,
-            dataset: None,
-        },
-        MaxAge::Unlimited,
-        0,
-    )
-    .unwrap_err();
+    let err = verify_offline_proof_v3(&sign("{\"v\":3}"), &keys, &expected(), MaxAge::Unlimited, 0)
+        .unwrap_err();
     assert!(matches!(err, ProofError::InvalidPayload(_)), "{err:?}");
 }
 
@@ -346,7 +327,7 @@ async fn an_injected_nonce_source_is_what_the_client_sends() {
     let header = sent[0].headers.get("tamga-accept-signature").unwrap();
     assert_eq!(
         header.to_str().unwrap(),
-        format!("algorithm=\"ed25519\"; nonce=\"{}\"", "N".repeat(32))
+        format!("algorithm=\"ml-dsa-87\"; nonce=\"{}\"", "N".repeat(32))
     );
 }
 

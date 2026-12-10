@@ -110,9 +110,9 @@ fn the_classifiers_are_false_for_other_errors() {
 
 #[tokio::test]
 async fn signed_requests_ask_for_an_unencoded_body() {
-    // Signed replies carry no content-coding, so the digest covers exactly the
-    // received bytes. Say so explicitly, so a build in which another crate has
-    // enabled reqwest's gzip/brotli/deflate does not advertise them.
+    // The crate has no response decoders, so a signed request asks for an
+    // unencoded body explicitly, even in a build in which another crate has
+    // enabled reqwest's gzip/brotli/deflate.
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path(VALIDATE_KEY))
@@ -131,7 +131,7 @@ async fn signed_requests_ask_for_an_unencoded_body() {
 #[tokio::test]
 async fn the_http_stack_has_no_transparent_decompression() {
     // A body the server labelled gzip is handed over as is: the build enables none
-    // of reqwest's decoders, so a signature is checked over the received bytes.
+    // of reqwest's decoders.
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/v1/health"))
