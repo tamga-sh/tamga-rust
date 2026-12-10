@@ -157,8 +157,8 @@ pub enum TamgaError {
     /// normally only reachable if the client-side check was bypassed.
     #[error("ttl invalid: {detail}", detail = .0.detail)]
     TtlInvalidApi(Box<JsonApiError>),
-    /// `422 SCHEME_NOT_SUPPORTED` — the server rejected a machine checkout
-    /// because the license's scheme is `RSA_2048_JWT_RS256`.
+    /// `422 SCHEME_NOT_SUPPORTED` — the policy or licence names a signing
+    /// scheme other than `ML_DSA_87_SIGN` (the only one the server accepts).
     #[error("scheme not supported: {detail}", detail = .0.detail)]
     SchemeNotSupportedApi(Box<JsonApiError>),
     /// `409 FINGERPRINT_TAKEN` — a machine (or component) with this
@@ -223,7 +223,7 @@ pub enum TamgaError {
     /// not assumed).
     #[error("meter limit exceeded: {detail}", detail = .0.detail)]
     MeterLimitExceeded(Box<JsonApiError>),
-    /// A `"v1x0."` offline proof failed to parse or verify — see
+    /// A `"v3."` offline proof failed to parse or verify — see
     /// [`ProofError`].
     #[error(transparent)]
     Proof(#[from] ProofError),
@@ -381,24 +381,35 @@ impl LicenseAuthCode {
 }
 
 /// Failures while parsing or verifying a machine offline proof string
-/// (`"v1x0.<base64 signature>"`) — see `src/proof.rs`'s module doc comment
+/// (`"v3.<payload>.<signature>"`) — see `src/proof_v3.rs`'s module doc comment
 /// for the full verification flow this maps onto.
 #[derive(Debug, thiserror::Error)]
 pub enum ProofError {
-    /// Input didn't start with the expected `"v1x0."` prefix.
-    #[error("malformed proof: missing v1x0. prefix")]
+    /// Input is not `v3.<payload>.<signature>`: another prefix (the retired
+    /// `v1x0.` and `v2.` proofs included), or the wrong number of segments.
+    #[error("malformed proof: expected v3.<payload>.<signature>")]
     MalformedProof,
-    /// The signature portion (after the prefix) wasn't valid base64.
-    #[error("invalid base64 in proof signature")]
+    /// The payload or signature segment wasn't valid base64url.
+    #[error("invalid base64 in proof")]
     InvalidBase64,
     /// Signature verification itself failed — see [`CryptoError`].
     #[error(transparent)]
     Crypto(#[from] CryptoError),
-    /// A v2 proof's payload is not the expected JSON. Only reachable after the
+    /// No key in the supplied key set verifies the proof. The payload is
+    /// never decoded before this is returned.
+    #[error(
+        "proof signature does not verify against any key in the supplied key set (held kids: {})",
+        .trusted_kids.join(", ")
+    )]
+    VerificationFailed {
+        /// The `kid`s the key set holds, in insertion order.
+        trusted_kids: Vec<String>,
+    },
+    /// A v3 proof's payload is not the expected JSON. Only reachable after the
     /// signature verified.
     #[error("invalid proof payload: {0}")]
     InvalidPayload(String),
-    /// A v2 proof's payload version is not `2`.
+    /// A v3 proof's payload version is not `3`.
     #[error("unsupported proof payload version {0}")]
     UnsupportedVersion(u64),
     /// The proof is not the one the verifier expected (`PROOF_MISMATCH`): its
@@ -481,12 +492,15 @@ pub enum CheckoutError {
     /// decrypted/decoded payload wasn't valid `{"data": ...}` JSON.
     #[error("invalid JSON in certificate payload: {0}")]
     InvalidJson(#[from] serde_json::Error),
-    /// `alg` wasn't one of the two license-file values this SDK
-    /// understands (`"base64+ed25519+v2"`, `"aes-256-gcm+ed25519+v2"`).
+    /// `alg` wasn't one of the two values this SDK understands
+    /// (`"base64+ml-dsa-87"`, `"aes-256-gcm+ml-dsa-87"`),
+    /// for a licence file and a machine file alike.
     ///
-    /// A v1 file (no `+v2` suffix) lands here too, and that is deliberate:
-    /// v1 carried no expiry inside the signature, so accepting one would
-    /// hand back the permanent-file problem v2 exists to close.
+    /// A file issued before the server's ML-DSA-87 release (any other
+    /// algorithm, or the retired `+v2` suffix) lands here, and that is
+    /// deliberate: `alg` is not covered by the signature, so it is pinned, and
+    /// there is no fallback verifier to hand such a file to. Check the file out
+    /// again.
     #[error("unsupported algorithm: {0}")]
     UnsupportedAlgorithm(String),
     /// The file's signed `exp` claim is in the past.
@@ -508,45 +522,33 @@ pub enum CheckoutError {
     /// *and* the target machine's fingerprint to decrypt).
     #[error("machine fingerprint is required to decrypt an encrypted machine file")]
     FingerprintMissing,
-    /// `RSA_2048_JWT_RS256` was passed as the verification scheme for a
-    /// `.mach` file — this scheme is not supported for machine file
-    /// checkout (the server itself rejects generating one with `422
-    /// SCHEME_NOT_SUPPORTED`); rejected up front, before any parsing.
-    #[error("scheme not supported for machine file checkout: RSA_2048_JWT_RS256")]
-    SchemeNotSupported,
     /// Client-side pre-check failure: `ttl` must be `> 0` and
     /// `<= 31536000` (365 days) — mirrors the server's own validated range
     /// (`422 TTL_INVALID`), checked before the round trip.
     #[error("ttl out of range: {0}")]
     TtlOutOfRange(String),
-    /// The file's `kid` claim names a signing key the supplied
-    /// [`crate::checkout::key_set::SigningKeySet`] does not hold.
+    /// No key in the supplied [`crate::checkout::key_set::SigningKeySet`]
+    /// verifies the file's signature.
     ///
-    /// **This is not a forgery.** It is the outcome a genuine file signed
-    /// before a key rotation produces against a key set that has not caught up
-    /// — a set that predates the rotation (an application built before the new
-    /// key shipped), or an account whose public key was never published. A
-    /// tampered file whose
-    /// `kid` *is* known fails as
+    /// A forgery, an altered file and a genuine file signed by a key the set
+    /// does not hold (one rotated in after the build) all end here, on
+    /// purpose: telling them apart would mean decoding, and for an encrypted
+    /// file decrypting, bytes no trusted key has vouched for. Nothing of the
+    /// file is opened before this is returned. If genuine files start failing
+    /// after a rotation, a customer-side application needs a release carrying
+    /// the new public key; a vendor backend may fetch the set again.
+    ///
+    /// The single-key verifiers report
     /// [`CheckoutError::Crypto`]`(`[`CryptoError::VerificationFailed`]`)`
-    /// instead, and separating the two is the entire point of verifying
-    /// through a key set: the first calls for a release that carries the new
-    /// public key (a vendor backend may instead fetch the set again; a
-    /// customer-side application must not, see
-    /// [`crate::checkout::key_set::SigningKeySet`]), the second for refusing
-    /// the file.
-    ///
-    /// Nothing about the file has been trusted at this point. Every key the
-    /// caller holds has already been tried against the signature and none
-    /// verified; the `kid` is then read from those still-unverified bytes
-    /// only to label which failure this is — it never selects a key to
-    /// verify against, and it can never introduce one.
-    #[error("no signing key for kid {kid} in the supplied key set")]
-    UnknownSigningKey {
-        /// The `kid` the file claims, verbatim. Log it next to
-        /// [`crate::checkout::key_set::SigningKeySet::kids`] to see what the
-        /// set did hold.
-        kid: String,
+    /// instead.
+    #[error(
+        "signature does not verify against any key in the supplied key set (held kids: {})",
+        .trusted_kids.join(", ")
+    )]
+    VerificationFailed {
+        /// The `kid`s the key set holds, in insertion order. Never anything
+        /// read from the file.
+        trusted_kids: Vec<String>,
     },
     /// The file's signed `product_id` is not the expected product
     /// (`PRODUCT_MISMATCH`).
@@ -793,7 +795,7 @@ impl TamgaError {
 
     /// Whether this is the server's `422 SIGNING_KEY_MISSING`: a signature was
     /// requested (or a signed file asked for) and the account has no usable
-    /// Ed25519 signing key.
+    /// ML-DSA-87 signing key.
     ///
     /// The server answers this instead of an unsigned success, so it is a
     /// visible server-side fault and never a silent downgrade: it surfaces the
@@ -1192,7 +1194,7 @@ mod tests {
                 "status": 422,
                 "code": "SIGNING_KEY_MISSING",
                 "title": "Unprocessable Entity",
-                "detail": "the account has no Ed25519 signing key",
+                "detail": "the account has no ML-DSA-87 signing key",
                 "source": null,
             }]
         });

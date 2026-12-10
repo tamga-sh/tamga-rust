@@ -12,15 +12,17 @@
 //! camelCase field in an otherwise snake_case resource.
 
 use base64::Engine as _;
-use ed25519_dalek::{Signer, SigningKey};
 use tamga::checkout::key_set::SigningKeySet;
 use tamga::checkout::license_file::verify_license_file_with_key_set_at;
-use tamga::crypto::ed25519::key_id;
+use tamga::crypto::ml_dsa::key_id;
 use tamga::error::CheckoutError;
 use tamga::transport::AuthTransport;
 use tamga::{Client, ClientConfig, TamgaError};
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+
+mod common;
+use common::{Signer1, ALG_PLAIN};
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 const PEM_HEADER: &str = "-----BEGIN LICENSE FILE-----";
@@ -35,19 +37,20 @@ fn client(server: &MockServer) -> Client {
     Client::new(config).unwrap()
 }
 
-fn gen_key() -> (SigningKey, String) {
-    use rand::rngs::SysRng;
-    use rand::TryRng;
-    let mut secret = [0u8; 32];
-    SysRng.try_fill_bytes(&mut secret).expect("OS entropy");
-    let signing_key = SigningKey::from_bytes(&secret);
-    let public_b64 = B64.encode(signing_key.verifying_key().to_bytes());
-    (signing_key, public_b64)
+fn gen_key() -> (Signer1, String) {
+    let signer = Signer1::new();
+    let public_b64 = signer.pubkey_b64.clone();
+    (signer, public_b64)
+}
+
+/// The kid of a base64 SPKI public key, as the server derives it.
+fn kid_of(public_b64: &str) -> String {
+    key_id(&B64.decode(public_b64).unwrap())
 }
 
 /// A `.lic` PEM built the way the server's encoder builds one: the signature
 /// covers the base64 `enc` **string**, and the claims live inside it.
-fn build_lic(signing_key: &SigningKey, kid: &str) -> String {
+fn build_lic(signing_key: &Signer1, kid: &str) -> String {
     let payload = serde_json::json!({
         "data": {
             "type": "licenses",
@@ -69,15 +72,16 @@ fn build_lic(signing_key: &SigningKey, kid: &str) -> String {
     .to_string();
 
     let enc = B64.encode(payload.as_bytes());
-    let sig = B64.encode(signing_key.sign(enc.as_bytes()).to_bytes());
-    let cert = serde_json::json!({ "enc": enc, "sig": sig, "alg": "base64+ed25519+v2" });
+    let sig =
+        B64.encode(signing_key.sign(tamga::crypto::ml_dsa::Context::LicenseFile, enc.as_bytes()));
+    let cert = serde_json::json!({ "enc": enc, "sig": sig, "alg": ALG_PLAIN });
     let pem_body = B64.encode(serde_json::to_string(&cert).unwrap().as_bytes());
     format!("{PEM_HEADER}\n{pem_body}\n{PEM_FOOTER}")
 }
 
 fn key_resource(kid: &str, public_key: &str, active: bool) -> serde_json::Value {
     let mut attributes = serde_json::json!({
-        "algorithm": "ed25519",
+        "algorithm": "ml_dsa_87",
         // camelCase — the single renamed field in this resource.
         "publicKey": public_key,
         "status": if active { "active" } else { "retired" },
@@ -127,13 +131,13 @@ async fn a_file_signed_before_the_rotation_still_verifies_through_the_fetched_se
     let server = MockServer::start().await;
     let (old_signing, old_b64) = gen_key();
     let (_new_signing, new_b64) = gen_key();
-    let old_kid = key_id(&old_b64);
+    let old_kid = kid_of(&old_b64);
 
     Mock::given(method("GET"))
         .and(path("/v1/accounts/acc-123/signing-keys"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "data": [
-                key_resource(&key_id(&new_b64), &new_b64, true),
+                key_resource(&kid_of(&new_b64), &new_b64, true),
                 key_resource(&old_kid, &old_b64, false),
             ]
         })))
@@ -153,19 +157,19 @@ async fn a_file_signed_before_the_rotation_still_verifies_through_the_fetched_se
 }
 
 #[tokio::test]
-async fn a_key_set_fetched_before_a_rotation_names_the_kid_it_is_missing() {
-    // The other half of the distinction. The client's cached set predates the
-    // rotation, so a freshly issued file names a key it has never seen — that
-    // is a refresh signal, not a tampered file, and the error says so.
+async fn a_key_set_fetched_before_a_rotation_refuses_the_file_without_opening_it() {
+    // The client's cached set predates the rotation, so a freshly issued file
+    // is signed by a key it has never seen. The file is not opened to find
+    // out which key it names: the error carries the set's own kids only.
     let server = MockServer::start().await;
     let (_stale_signing, stale_b64) = gen_key();
     let (fresh_signing, fresh_b64) = gen_key();
-    let fresh_kid = key_id(&fresh_b64);
+    let fresh_kid = kid_of(&fresh_b64);
 
     Mock::given(method("GET"))
         .and(path("/v1/accounts/acc-123/signing-keys"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "data": [key_resource(&key_id(&stale_b64), &stale_b64, true)]
+            "data": [key_resource(&kid_of(&stale_b64), &stale_b64, true)]
         })))
         .mount(&server)
         .await;
@@ -174,11 +178,10 @@ async fn a_key_set_fetched_before_a_rotation_names_the_kid_it_is_missing() {
     let pem = build_lic(&fresh_signing, &fresh_kid);
 
     match verify_license_file_with_key_set_at(&pem, &keys, None, NOW).unwrap_err() {
-        CheckoutError::UnknownSigningKey { kid } => {
-            assert_eq!(kid, fresh_kid);
-            assert!(!keys.kids().any(|k| k == kid));
+        CheckoutError::VerificationFailed { trusted_kids } => {
+            assert_eq!(trusted_kids, [kid_of(&stale_b64)]);
         }
-        other => panic!("expected UnknownSigningKey, got {other:?}"),
+        other => panic!("expected VerificationFailed, got {other:?}"),
     }
 }
 
@@ -223,7 +226,7 @@ async fn keys_pinned_in_the_binary_verify_with_no_network_at_all() {
     // application.
     let (old_signing, old_b64) = gen_key();
     let (_new_signing, new_b64) = gen_key();
-    let old_kid = key_id(&old_b64);
+    let old_kid = kid_of(&old_b64);
 
     let keys = SigningKeySet::from_public_keys([&new_b64, &old_b64]).unwrap();
     let pem = build_lic(&old_signing, &old_kid);

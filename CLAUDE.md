@@ -47,14 +47,13 @@ tamga-rust/
 │   ├── error.rs                     # TamgaError, JsonApiError, typed error codes
 │   ├── models/                      # license, validation, machine, entitlement, policy,
 │   │                                #   page (offset), release, health
-│   ├── crypto/                      # ed25519, rsa, ecdsa, aes_gcm, hkdf, naive_key — primitives only
+│   ├── crypto/                      # ml_dsa (ML-DSA-87 via aws-lc-sys), aes_gcm, hkdf — primitives only
 │   ├── checkout/                    # license_file.rs (.lic), machine_file.rs (.mach), options.rs, pair.rs
 │   ├── fingerprint/                 # compute (v1 canonical hash), FingerprintInput, hardware/ (feature
 │   │                                #   `hardware-fingerprint`: Detector + per-OS readers, tamga-hw-v1)
-│   ├── proof.rs                     # v1x0 machine offline proof (deprecated; RSA verify)
-│   ├── proof_v2.rs                  # v2 proof: Ed25519, signed iat + licence/product binding
-│   └── response_signature.rs        # RFC 9421 subset: signed validation replies
-├── tests/fixtures/                  # known-good offline files; machine-file-v2/ captured, .lic + proof pending
+│   ├── proof_v3.rs                  # v3. offline proof: ML-DSA-87, signed iat + licence/product binding
+│   └── response_signature.rs        # RFC 9421 subset: signed validation replies (meta.signed envelope)
+├── tests/fixtures/                  # ml-dsa/ = the server's ML-DSA-87 vectors; machine-file-ml-dsa/ (verify-only)
 └── examples/                        # validate_license.rs, verify_license_file.rs
 ```
 
@@ -291,8 +290,7 @@ exposed as `Client::check_for_upgrade` — see the first bullet for the trap in 
   in the account. That is an extension of the same upstream issue; do not attempt a client-side
   fix, and do not word any doc as if the surface were scoped.
   A machine resource carries `license_id`/`policy_id` since 2026-09-06
-  (`machines/serializer.rs`), and a `.mach` signs them; the fixtures under
-  `tests/fixtures/machine-file-v2/` predate that. `verify_license_and_machine` is how to prove a
+  (`machines/serializer.rs`), and a `.mach` signs them. `verify_license_and_machine` is how to prove a
   `.mach` belongs to a licence; against an older server, `filter[license]` is still the only way.
 - **A licence key cannot call `GET /policies/{id}`.** `PolicyResourcePolicy::can_read` requires
   `policy.read`, and `Role::LicenseToken`'s fixed permission set does not include it. Permissions
@@ -308,13 +306,20 @@ exposed as `Client::check_for_upgrade` — see the first bullet for the trap in 
   destroying the one diagnostic the route exists for. `Client::health` therefore sends no
   `Authorization` header and no `?token=` — the single deliberate exception to this crate's
   "always send credentials" rule.
-- **Validation replies can be signed (RFC 9421 subset, Ed25519), on request.** The three
-  validation endpoints sign the reply when the request carries `Tamga-Accept-Signature`;
-  `response_signature.rs` verifies it and `ClientConfig::response_signing` switches it on for every
-  validation call. Whether a given deployment signs yet is a server rollout question: an unsigned
-  reply passes through unless `require` is set. `quick_validate`'s flat body carries `ts` at the top
-  level, not under `meta`. Contract: `docs/plans/2026-11-30-security-hardening/00-common-contract.md`
-  (A5), vectors in `tests/fixtures/security-hardening/`.
+- **Validation replies can be signed (RFC 9421 subset, ML-DSA-87), on request, in the body.** The
+  three validation endpoints sign the reply when the request carries
+  `Tamga-Accept-Signature: algorithm="ml-dsa-87"; nonce="…"`. A signed `2xx` body is exactly
+  `{"meta":{"signed":{"body","content_digest","signature_input","signature"}}}` (the original body
+  std-base64 in `body`); there are no signature headers any more, because ~6 KB of base64 overflows a
+  proxy's response-header buffer. `response_signature.rs` parses the envelope strictly (serde
+  `deny_unknown_fields`, which also refuses a duplicated key), verifies with the key the `keyid`
+  names **only** (no fallback to the rest of the set, unlike files and proofs), under the context
+  `tamga/validation-response/v1`, and returns the decoded inner body; the unverified body never
+  reaches a caller. `ClientConfig::response_signing` switches it on for every validation call. A
+  body without `meta.signed` is unsigned and passes through unless `require` is set; one with it is
+  always verified; a non-2xx is an ordinary API error. `quick_validate`'s flat body carries `ts` at
+  the top level, not under `meta`. Contract: `tamga-api/docs/sdk.md` §2a; vectors (version 4) in
+  `tests/fixtures/ml-dsa/response-signature.json`.
 - **`Tamga-Environment` request header is not implemented server-side** (planned EE feature, no
   read path yet). Don't add it to the request builder.
 - **`x-ratelimit-*` IS set — the old "CORS allowlist only" note was wrong.** The rate-limit
@@ -333,19 +338,18 @@ exposed as `Client::check_for_upgrade` — see the first bullet for the trap in 
   ⚠️ `ResponseInfo` is still **not** attached to successful responses or to non-`429` API errors in
   this crate, so proactive backoff off `remaining` is not possible yet; that needs every method's
   return type to change and is deliberately not in scope here.
-- **`kid` is an Ed25519-only concept, and the key set only publishes Ed25519 keys.**
-  `check_out_license.rs:92` and `check_out_machine.rs:125` both compute the claim as
-  `key_id(account.ed25519_public_key.unwrap_or_default())` — **whatever scheme signed the file**.
-  So an ECDSA- or RSA-signed `.mach` file carries a `kid` naming a key that did not sign it, and
-  `rotate_ed25519` never touches the account's RSA/ECDSA keys or publishes them. Hence
-  `verify_machine_file_with_key_set` takes no `scheme` and refuses anything but `ed25519`;
-  `.lic` files are unaffected, being Ed25519-signed always. Note the `unwrap_or_default()`: on
-  a pre-patch server an account whose public-key column was never backfilled signed every file
-  with `key_id("")` = `e3b0c44298fc1c14`; post-patch, every account publishes a key from
-  creation and the sweep repairs the public half, so `GET /signing-keys` is non-empty for every
-  account and only pre-patch files carry that kid. The key-set verifiers try every held key
-  against the signature first and read the `kid` only to label a failure — do not reinstate the
-  kid-selects-the-key order, and do not re-add the "no try-every-key fallback" note it replaced.
+- **`kid` is SHA-384 over the account's SPKI DER, and everything is signed by ML-DSA-87.** The
+  claim is the first 8 bytes of that hash, lower-case hex (`crypto::ml_dsa::key_id`), and
+  `GET /signing-keys` publishes only `ml_dsa_87` keys (a row of any other algorithm is skipped when
+  building a key set, and so is a row whose `id` is not the `kid` computed from its key). The
+  key-set verifiers for files and proofs try every held key against the signature first; when none
+  verifies they return `VerificationFailed { trusted_kids }` without decoding or decrypting
+  anything — do not reinstate the kid-selects-the-key order, or a "decode to read the kid and label
+  the failure" step (that was `UnknownSigningKey`, removed in 0.9, as in the JS and Python SDKs). Signed validation
+  replies are the one place the `keyid` selects the key, because the contract says so, and there a
+  key marked retired is never used (`SigningKeySet::find_active`; a fetched key is live only for
+  `status == "active"` with no `retired` time, an allowlist): replies are live and signed by
+  the active key, while files and proofs may predate a rotation and accept retired keys.
 - **A licence key cannot call `GET /signing-keys` either.** Same shape as the `GET /policies/{id}`
   bullet above — `AccountPolicy::can_read` requires `account.read` and `Role::LicenseToken`'s fixed
   permission set (`shared/authz/mod.rs:236-261`) does not include it, so `403` for every raw
@@ -358,8 +362,8 @@ exposed as `Client::check_for_upgrade` — see the first bullet for the trap in 
   into an installed application's set lets a rogue host, a TLS-intercepting proxy or an edited
   config inject the attacker's key and sign any licence. Rotation = ship the new public key in a
   release *before* rotating, keep retired keys. Never present "pinned in the binary" and "fetched
-  from `/signing-keys`" as equivalent, and never advise "on `UnknownSigningKey`, fetch again" to a
-  client app (vendor backends only). `tests/trust_anchor_docs.rs` guards the wording.
+  from `/signing-keys`" as equivalent, and never advise "on a verification failure, fetch again" to
+  a client app (vendor backends only). `tests/trust_anchor_docs.rs` guards the wording.
 - **One account, one signing key set, many products.** A licence file of product A verifies in
   product B unless the caller says which product it expects: `LicenseVerifyOptions::expected_product_id`
   offline, `ClientConfig::product_id` online. The offline verifiers also enforce, always: plain
@@ -367,19 +371,17 @@ exposed as `Client::check_for_upgrade` — see the first bullet for the trap in 
   `suspended`/`expiry` (`enforce_license_state`).
 - **`.mach` ids are required on every verified file.** `license_id`/`policy_id` stay `Option` on
   the model (online replies) but every public verifier refuses a `.mach` without them (payload
-  error); there is no code path that skips this. The 12 server-minted fixtures
-  (`tests/fixtures/machine-file-v2/`, regenerated by the server's own encoder with the ids) are
-  asserted against the manifest ids; files built with the test signer (`tests/common`) cover the
+  error); there is no code path that skips this. Files built with the test signer (`tests/common`) cover the
   missing/null/malformed id cases (`tests/machine_ids_required.rs`).
 - **`activate_machine` fails closed.** Any verdict other than `VALID` deletes the machine it just
   created and returns `TamgaError::ActivationRefused` (a failed delete is
   `ActivationRollbackFailed`); `auto_delete_on_overage` is ignored. `HEARTBEAT_NOT_STARTED` is the
   one exception (keeps the machine, returns `Ok`): a fresh machine cannot have pinged yet.
 - **Validation replies are bound to the request body (contract A5, 2026-12-01).** A request with a
-  body gets the 5-component `Signature-Input` and a sixth base line `"content-digest";req`,
-  recomputed from the exact bytes sent (`send_validation` serialises once; never compress); a
-  body-less request (quick-validate) gets the 4-component form; the other form is refused. Vectors:
-  `tests/fixtures/security-hardening/response-signature.json` (version 2, 11 cases).
+  body gets the 5-component `signature_input` and a sixth base line `"content-digest";req`,
+  recomputed from the exact bytes sent (`send_validation` serialises once; never compress the
+  request); a body-less request (quick-validate) gets the 4-component form; the other form is
+  refused. Vectors: `tests/fixtures/ml-dsa/response-signature.json` (version 4, 11 cases).
 - **B3 check order:** signature, encryption, decode, shape, key, product/policy, exp/iat, state,
   entitlements. Entitlements match exactly and case-sensitively. The scope assertion is
   fail-closed (an absent `product_id`/`policy_id` under a set scope is a mismatch).
@@ -416,9 +418,26 @@ exposed as `Client::check_for_upgrade` — see the first bullet for the trap in 
 ## Critical Dependency Notes
 
 **`rsa` crate is banned**, enforced by `deny.toml`'s `bans.deny`. RUSTSEC-2023-0071 (Marvin timing
-attack on PKCS#1 v1.5 decryption) is unpatched. All RSA operations (`src/crypto/rsa.rs`, and the
-machine offline proof in `src/proof.rs`, which is always RSA-2048 PKCS#1 v1.5/SHA-256 regardless of
-the license's own signing scheme) go through `aws-lc-rs` instead. Run `cargo deny check` before
+attack on PKCS#1 v1.5 decryption) is unpatched. The only signature is ML-DSA-87, so the ban is a
+guard against the crate arriving transitively.
+
+**ML-DSA-87 goes through `aws-lc-sys`, not `aws-lc-rs`.** aws-lc-rs's safe API verifies with an empty
+FIPS 204 context only, and every Tamga signature has a context string, so `src/crypto/ml_dsa.rs`
+calls `EVP_DigestVerify*` with `EVP_PKEY_CTX_set1_signature_context_string` itself, exactly as the
+server signs. It is the only `unsafe` outside the hardware readers (`#![allow(unsafe_code)]` on that
+module, a `SAFETY` comment on every block, RAII wrappers for every aws-lc object). Never emulate the
+context by prepending bytes to the message: FIPS 204 encodes it, and a home-made encoding is a
+different signature. `tests/common/mod.rs` signs through the same FFI (test-only). Keep `aws-lc-sys`
+on the version aws-lc-rs links (0.47 with aws-lc-rs 1.19, the pair 0.8.0 shipped), so a consumer that
+also uses aws-lc-rs builds one copy of aws-lc, not two (the crate declares a `links` key). Interop
+with the server is pinned by the independent vectors, not by matching the server's aws-lc version.
+
+**The context comes from the function called, never from the input.** `verify_license_file*` uses
+`tamga/license-file/v1`, `verify_machine_file*` `tamga/machine-file/v1`, `verify_offline_proof_v3`
+`tamga/offline-proof/v3`, and response verification `tamga/validation-response/v1`. A certificate's
+`BEGIN` label must match the kind of the function (`MalformedPem` otherwise); it never selects a
+context. `tests/ml_dsa_vectors.rs` pins that a genuine machine file is refused by the licence-file
+verifier, relabelled or not, and the other way round. Run `cargo deny check` before
 adding any new dependency — it is not part of `cargo test` or `cargo build`, only CI (and this repo
 has no `just check` equivalent yet to bundle it locally).
 
@@ -453,22 +472,26 @@ be present.
 
 **Whether that misreading actually *fails* depends on how strict the SDK's base64 decoder is, which
 is why it went unnoticed for so long.** Both halves are separately padded to a multiple of four (16
-and 896 chars on `ed25519_encrypted_valid`), so a decoder that silently skips non-alphabet
+and 896 chars on the old captured fixtures), so a decoder that silently skips non-alphabet
 characters decodes `nonce_b64 . cipher_b64` as one stream and reconstructs `nonce ‖ ciphertext ‖
 tag` byte-for-byte — the wrong parse lands on the right bytes by accident. That is what CPython and
 Node do. Rust's `base64` STANDARD engine is strict and refuses at the separator (`Invalid symbol 46,
-offset 16`), so here it was an outright failure rather than a latent one. Measured, not assumed: the
-probe is reproducible against `tests/fixtures/machine-file-v2/ed25519_encrypted_valid.machine`. The
-fix is the same either way; only the severity differs per language.
+offset 16`), so here it was an outright failure rather than a latent one. The fix is the same either
+way; only the severity differs per language.
 
-**`alg` on a machine file is three `+`-separated fields, and two of them contain hyphens.**
-`<encoding>+<signing suffix>+v2`, where encoding is `base64` or `aes-256-gcm` and the suffix is one
-of `ed25519` / `ecdsa-p256` / `rsa-sha256` / `rsa-pss-sha256`. Cut at the **first** and the **last**
-`+`. A `split_once('+')` whose remainder is compared against the bare suffix rejects every genuine
-file — that was this crate's bug — and a `contains()` test accepts `base64+ed25519+v3` and
-`xbase64+ed25519+v2junk`. `rsa-sha256` is emitted for **both** `RSA_2048_PKCS1_SIGN` and
-`RSA_2048_JWT_RS256`, so `alg` can never select the primitive; the caller-supplied `scheme` is
-authoritative and `alg` is a cross-check only.
+**`alg` is one of exactly two strings, matched whole.** `base64+ml-dsa-87` or
+`aes-256-gcm+ml-dsa-87`, for `.lic` and `.mach` alike (`machine_file::parse_alg`,
+`license_file::validate_alg`). There is no `+v2` marker, no per-licence `scheme` argument and
+nothing to cut at a `+`: a `contains()` or prefix test would accept `base64+ml-dsa-87+v2`
+or `xbase64+ml-dsa-87junk`. `alg` is **not signed**, so it only picks the plain versus
+encrypted layout; the primitive is fixed, which is what removes algorithm confusion. An old `alg`
+is `UnsupportedAlgorithm`, never a fallback.
+
+**Verifier hardening that must stay.** `PublicKey::from_spki_der` requires exactly 2614 bytes that
+start with the fixed 22-byte prefix `30820a32300b060960864801650304031303820a2100` (OID
+`id-ml-dsa-87`, no parameters). `ml_dsa::verify` rejects any signature that is not exactly 4627
+bytes before calling aws-lc. Do not add a second key type or a "lenient" parse. Unit tests in
+`crypto/ml_dsa.rs` pin each case.
 
 **Machine files carry the same signed `meta` claims as licence files, and `exp` is enforced.**
 `check_out_machine.rs:119-133` builds `{"data": <MachineResource>, "meta": <LicenseFileClaims>}`.
@@ -478,23 +501,11 @@ a missing `exp` as an error. When present it is checked against
 surfaces as `CheckoutError::Expired`. `verify_machine_file_at` takes a caller-supplied timestamp for
 the same reason `verify_license_file_at` does: on an offline path the local clock is the attacker's.
 
-**RSA public keys here are DER `RSAPublicKey`, not SPKI.** `crypto::rsa::verify_pkcs1`/`verify_pss`
-and `proof::verify_offline_proof` all take the bare
-`SEQUENCE { modulus, publicExponent }` that `aws-lc-rs` accepts and that the server's
-`extract_public_key` produces. Their doc comments said SubjectPublicKeyInfo until 2026-08-21;
-feeding an actual SPKI blob makes every genuine signature report `VerificationFailed`.
-
-**Byte-exact JSON for offline proof** (`src/proof.rs`) — the signed payload's field order must match
-the server's exactly. The server builds it via `serde_json::json!(...)`, and `serde_json::Map` is
-`BTreeMap`-backed (alphabetically sorted output) unless the `preserve_order` feature is enabled —
-which it is **not**, on either side (confirmed: no `indexmap` next to `serde_json` in either repo's
-`Cargo.lock`). So the actual wire bytes are alphabetically sorted at every nesting level, **not** the
-literal `account, machine, dataset` order the source code is written in. Build the payload with
-`serde_json::Value`/`json!()` (as `proof.rs` does) so it self-normalizes to the same order the server
-produces — a fixed-field-order `serde` struct declared in the server's literal source order would
-actually be wrong here. Never use a `HashMap` (non-deterministic iteration order). See `proof.rs`'s
-module doc comment and its `payload_json_matches_a_known_good_server_produced_fixture` test, which
-acts as a drift canary if a future dependency bump ever flips `preserve_order` on asymmetrically.
+**Offline proofs are `v3.<payload>.<signature>`** (`src/proof_v3.rs`). The signature is over the
+ASCII bytes of the base64url payload segment and is verified before anything is decoded, so there
+is no byte-exact JSON re-serialisation to get right on the verifier side. The context string is
+`tamga/offline-proof/v3` and the payload's `v` must be 3. Any other prefix is
+`ProofError::MalformedProof`.
 
 ## Testing
 
@@ -504,17 +515,20 @@ acts as a drift canary if a future dependency bump ever flips `preserve_order` o
   `tests/*.rs`, one file per feature area (`tests/license_validation.rs`,
   `tests/checkout_license_file.rs`, etc.) and mock the HTTP layer with `wiremock` — no live server
   required.
-- `tests/fixtures/` holds known-good `.lic`/`.mach` files captured from a real Tamga API instance.
-  These must come from a real server response, not be hand-constructed — the point of these tests is
-  confirming this SDK's verifier reproduces the server's *actual* signing/serialization behavior
-  (notably the base64-string-vs-decoded-bytes gotcha above), which a hand-built fixture matching this
-  SDK's own assumptions cannot catch. `tests/fixtures/machine-file-v2/` is the first set that
-  actually exists: 12 files from the server's `encode_machine_file`, driven by a `manifest.json` that
-  `tests/machine_file_v2_fixtures.rs` **iterates** rather than naming files, so new schemes and
-  variants extend coverage by being dropped in. Never add a fixture this crate generated — a
-  self-built machine-file fixture is precisely how three verification defects survived two years of
-  green CI in all eight SDKs at once.
-- **`src/crypto/`, `src/checkout/` and `src/proof.rs` require a `security-reviewer` pass before
+- `tests/fixtures/ml-dsa/` holds the Tamga API's own ML-DSA-87 conformance vectors (see its
+  `PROVENANCE.md`), generated by Python `cryptography`, an implementation independent of aws-lc.
+  `tests/fixtures/machine-file-ml-dsa/` holds machine files written by the server's real encoder
+  (its README has the command). They must come from the server, not be generated by this crate: a
+  fixture that matches this SDK's own assumptions cannot catch an interop bug, which is how three
+  verification defects survived two years of green CI in all eight SDKs at once. ML-DSA signing is
+  randomised, so they are **verify-only**: never assert that a signature this crate produces equals
+  a committed one. `tests/ml_dsa_vectors.rs` runs the licence/machine vectors, every `wrong_context`
+  certificate, the cross-kind cases and the other negative cases; `tests/machine_file_fixtures.rs`
+  runs the server's machine files end to end; `tests/proof_v3.rs` and `tests/response_signing.rs`
+  run every proof and reply case. The licence and machine vectors carry every attribute the server
+  serializes, so they must pass the whole verify path (pass the plain licence's key and the machine's
+  fingerprint: a plain file is compared with what the caller holds).
+- **`src/crypto/`, `src/checkout/` and `src/proof_v3.rs` require a `security-reviewer` pass before
   merge.** Do not batch multiple crypto areas into one PR; each covers materially different
   primitives.
 

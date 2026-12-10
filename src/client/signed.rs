@@ -4,7 +4,7 @@
 
 use crate::models::validation::{ScopeObject, ValidationCode, ValidationMeta, ValidationResult};
 use crate::response_signature::{
-    accept_signature_value, verify_response_signature, ResponseSignatureError, SignatureHeaders,
+    accept_signature_value, is_signed_envelope, verify_response_signature, ResponseSignatureError,
     ACCEPT_SIGNATURE_HEADER,
 };
 use crate::TamgaError;
@@ -31,9 +31,11 @@ impl Client {
     /// Sends a validation request and returns the reply body.
     ///
     /// With response signing configured the request carries
-    /// `Tamga-Accept-Signature` with a fresh nonce and the reply is verified
-    /// before its body is returned; a reply that fails never reaches the
-    /// caller. A non-2xx reply is an ordinary API error.
+    /// `Tamga-Accept-Signature` with a fresh nonce, and a `2xx` reply's
+    /// `meta.signed` envelope is verified before the original body it carries
+    /// is returned; a reply that fails never reaches the caller, and neither
+    /// does the unverified inner body. A non-2xx reply is an ordinary API
+    /// error: the server signs only `2xx`.
     pub(super) async fn send_validation(
         &self,
         method: reqwest::Method,
@@ -64,10 +66,10 @@ impl Client {
         };
         if let Some((_, nonce)) = &signing {
             builder = builder.header(ACCEPT_SIGNATURE_HEADER, accept_signature_value(nonce));
-            // A signed reply carries no content-coding, so its digest covers the
-            // bytes received. Ask for exactly that, so a build in which another
-            // crate has switched on reqwest's gzip/brotli/deflate does not
-            // advertise them (reqwest would then decode before this check).
+            // The signature covers the decoded `meta.signed.body`, so a content
+            // coding would not weaken it; but this crate enables none of
+            // reqwest's decoders, so ask for a body it can parse, even in a
+            // build where another crate switched one on.
             builder = builder.header(reqwest::header::ACCEPT_ENCODING, "identity");
         }
 
@@ -76,33 +78,31 @@ impl Client {
         let headers = response.headers().clone();
         let body = response.bytes().await?.to_vec();
 
-        if let (Some((signing, nonce)), Some(requested_path)) = (signing, requested_path) {
-            let verify = |require: bool| {
-                verify_reply(
-                    signing,
-                    require,
+        if !status.is_success() {
+            return Err(Self::api_error_from_parts(status, &headers, &body));
+        }
+        match (signing, requested_path) {
+            (Some((signing, nonce)), Some(requested_path)) => {
+                if !is_signed_envelope(&body) {
+                    return if signing.require {
+                        Err(ResponseSignatureError::Missing.into())
+                    } else {
+                        Ok(body)
+                    };
+                }
+                let verified = verify_response_signature(
+                    &signing.key_set,
                     &nonce,
                     method.as_str(),
                     &requested_path,
                     request_body.as_deref(),
                     status.as_u16(),
-                    &headers,
                     &body,
-                )
-            };
-            if status.is_success() {
-                verify(signing.require)?;
-            } else {
-                // The server only guarantees a signature on 2xx, so `require`
-                // does not apply here; but an error reply that does carry
-                // signature headers has to verify, or it is a forgery.
-                verify(false)?;
+                )?;
+                Ok(verified.body)
             }
+            _ => Ok(body),
         }
-        if !status.is_success() {
-            return Err(Self::api_error_from_parts(status, &headers, &body));
-        }
-        Ok(body)
     }
 
     /// The path this client requests for `path`, as the server sees it.
@@ -145,47 +145,6 @@ impl Client {
         }
         Ok(result)
     }
-}
-
-/// Applies the `require` policy, then verifies whatever the reply carries.
-#[allow(clippy::too_many_arguments)]
-fn verify_reply(
-    signing: &crate::response_signature::ResponseSigning,
-    require: bool,
-    nonce: &str,
-    method: &str,
-    requested_path: &str,
-    request_body: Option<&[u8]>,
-    status: u16,
-    headers: &reqwest::header::HeaderMap,
-    body: &[u8],
-) -> Result<(), ResponseSignatureError> {
-    let text = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
-    let present = |name: &str| headers.contains_key(name);
-    let any_present =
-        present("content-digest") || present("signature-input") || present("signature");
-    if !any_present {
-        return if require {
-            Err(ResponseSignatureError::Missing)
-        } else {
-            Ok(())
-        };
-    }
-    verify_response_signature(
-        &signing.key_set,
-        nonce,
-        method,
-        requested_path,
-        request_body,
-        status,
-        SignatureHeaders {
-            content_digest: text("content-digest"),
-            signature_input: text("signature-input"),
-            signature: text("signature"),
-        },
-        body,
-    )
-    .map(|_| ())
 }
 
 /// Whether a verdict lets an activation stand: `VALID`, or

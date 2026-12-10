@@ -1,4 +1,4 @@
-//! `.mach` file parsing and verification (format v2 only).
+//! `.mach` file parsing and verification.
 //!
 //! Same shape as `.lic` (see [`crate::checkout::license_file`]) with these
 //! machine-specific differences:
@@ -8,12 +8,15 @@
 //! - `ttl` is **validated server-side**: must be `> 0` and `<= 31536000`
 //!   (365 days) or `422 TTL_INVALID`. The client should pre-check this range
 //!   before the round-trip, in addition to handling the server error.
-//! - Signing scheme is taken from the **license's** `scheme` field
-//!   (Ed25519/RSA-PKCS1/RSA-PSS/ECDSA-P256 — see `src/models/policy.rs`
-//!   `LicenseScheme`), not hardcoded to Ed25519 like license checkout.
-//!   ⚠️ `RSA_2048_JWT_RS256` is explicitly rejected for machine files (the
-//!   server returns `422 SCHEME_NOT_SUPPORTED`) — this SDK's local verifier
-//!   must reject that scheme up front rather than attempt JWT parsing.
+//! - Signed exactly like a licence file: ML-DSA-87 with the
+//!   account's active key, whatever the licence's own `scheme` says. There is
+//!   no per-licence scheme to pass, and so no scheme argument to the verifiers.
+//! - The FIPS 204 context string is `tamga/machine-file/v1`
+//!   ([`crate::crypto::ml_dsa::Context::MachineFile`]), fixed by these
+//!   functions and never read from the file. The `BEGIN` label is outside the
+//!   signed bytes, so it is only required to say `MACHINE FILE` (anything else
+//!   is [`crate::error::CheckoutError::MalformedPem`]); a genuine licence file
+//!   handed to a machine-file verifier is refused whatever its label says.
 //! - Encryption key (when encrypted) is **HKDF-SHA256** derived (see
 //!   [`crate::crypto::hkdf::derive_machine_file_key`]):
 //!   `salt="tamga:machine-file-key-v1"`, `ikm=<license key>`,
@@ -22,25 +25,14 @@
 //!
 //! # The `alg` string
 //!
-//! `<encoding>+<signing suffix>+v2`, three `+`-separated fields:
-//!
-//! | field | values |
-//! |---|---|
-//! | encoding | `base64` (plain) · `aes-256-gcm` (encrypted) |
-//! | signing suffix | `ed25519` · `ecdsa-p256` · `rsa-sha256` · `rsa-pss-sha256` |
-//! | version | `v2`, mandatory |
-//!
-//! Two of those values contain hyphens (`aes-256-gcm`, `rsa-pss-sha256`), so
-//! the fields must be cut at the **first** and **last** `+` — never by
-//! comparing the whole post-`+` remainder against a suffix, and never by a
-//! substring test, which would also wave through `base64+ed25519+v3` and
-//! `xbase64+ed25519+v2junk`.
-//!
-//! **A file without the `+v2` marker is rejected outright.** v1 carried no
-//! `meta.exp` inside the signed payload and derived its AES key by zero-padding
-//! the licence key instead of through HKDF. Accepting one reinstates both
-//! weaknesses, and its signature still checks out, because `sig` covers `enc`
-//! alone — nothing else in the certificate is authenticated.
+//! Exactly `base64+ml-dsa-87` (plain) or
+//! `aes-256-gcm+ml-dsa-87` (encrypted), matched whole — the same two
+//! strings a licence file carries. Anything else is
+//! [`crate::error::CheckoutError::UnsupportedAlgorithm`], including every
+//! `ed25519` / `ecdsa-*` / `rsa-*` suffix and the retired `+v2` marker: such
+//! a file was issued by an older Tamga API and is refused, never
+//! verified under a fallback. `alg` is not covered by the signature, so it is
+//! read only to choose plain versus encrypted; the signature scheme is pinned.
 //!
 //! # The encrypted `enc` field
 //!
@@ -66,18 +58,17 @@
 //! the same constant as the licence-file path so the two formats cannot drift
 //! into different grace periods.
 //!
-//! Public API: [`verify_machine_file`] dispatches to the correct verifier in
-//! [`crate::crypto`] based on the caller-supplied `scheme`,
+//! Public API: [`verify_machine_file`] verifies against one public key,
 //! [`verify_machine_file_with_claims`] additionally returns the signed claims,
 //! and [`verify_machine_file_at`] takes the current time from the caller.
+//! [`verify_machine_file_with_key_set`] and its variants verify against a
+//! [`crate::checkout::key_set::SigningKeySet`] and survive a key rotation.
 
 use crate::checkout::options::MachineVerifyOptions;
+use crate::crypto::ml_dsa::{Context, PublicKey};
 
 const PEM_HEADER: &str = "-----BEGIN MACHINE FILE-----";
 const PEM_FOOTER: &str = "-----END MACHINE FILE-----";
-
-/// The mandatory trailing field of a machine-file `alg` string.
-const ALG_VERSION_MARKER: &str = "v2";
 
 /// AES-256-GCM nonce length, in bytes.
 const NONCE_LEN: usize = 12;
@@ -107,7 +98,7 @@ pub struct MachineFile {
     /// The PEM-wrapped `.mach` certificate string — pass to
     /// [`verify_machine_file`].
     pub certificate: String,
-    /// `"{base64|aes-256-gcm}+{ed25519|rsa-sha256|rsa-pss-sha256|ecdsa-p256}+v2"`,
+    /// `"base64+ml-dsa-87"` or `"aes-256-gcm+ml-dsa-87"`,
     /// matching `certificate`'s inner `alg` field.
     pub algorithm: String,
     /// **Always `[]`** — same caveat as license files.
@@ -186,8 +177,8 @@ struct CertPayload {
 }
 
 /// `{"data": <MachineResource>, "meta": <claims>}` — what `enc`
-/// decodes/decrypts to in format v2. `meta` is **not** optional: every v2 file
-/// the server issues carries it, so a payload without one is refused rather
+/// decodes/decrypts to. `meta` is **not** optional: every file the server
+/// issues carries it, so a payload without one is refused rather
 /// than treated as a file that never expires.
 #[derive(Debug, serde::Deserialize)]
 struct DataPayload {
@@ -204,57 +195,21 @@ enum EncEncoding {
     Aes256Gcm,
 }
 
-/// Maps a [`crate::models::policy::LicenseScheme`] to its `alg` suffix,
-/// mirroring the server's own mapping — note both `Rsa2048Pkcs1Sign` and
-/// `Rsa2048JwtRs256` map to the same `"rsa-sha256"` suffix server-side,
-/// which is exactly why algorithm selection in [`verify_machine_file`] is
-/// driven by the caller-supplied `scheme` parameter, never by parsing the
-/// file's self-declared `alg` string — a self-declared string can't
-/// disambiguate those two schemes, and trusting untrusted input to select
-/// a crypto primitive is an algorithm-confusion risk regardless.
-fn scheme_alg_suffix(scheme: crate::models::policy::LicenseScheme) -> &'static str {
-    use crate::models::policy::LicenseScheme;
-    match scheme {
-        LicenseScheme::Ed25519Sign => "ed25519",
-        LicenseScheme::Rsa2048Pkcs1Sign | LicenseScheme::Rsa2048JwtRs256 => "rsa-sha256",
-        LicenseScheme::Rsa2048Pkcs1PssSign => "rsa-pss-sha256",
-        LicenseScheme::EcdsaP256Sign => "ecdsa-p256",
-    }
-}
-
-/// Splits `alg` into its encoding and signing-suffix fields, rejecting
-/// anything that is not exactly `<encoding>+<signing suffix>+v2` for a known
-/// encoding.
+/// The `alg` gate: exactly two strings are legal, matched whole.
 ///
-/// The encoding is everything before the **first** `+` and the version marker
-/// everything after the **last** one; whatever sits between them is the signing
-/// suffix. Neither `aes-256-gcm` nor `rsa-pss-sha256` contains a `+`, only
-/// hyphens, so the three fields are unambiguous — but a `split_once('+')` whose
-/// remainder is then compared against the bare signing suffix rejects every
-/// genuine file (the remainder is `ed25519+v2`, not `ed25519`), and a substring
-/// test accepts forgeries.
-fn parse_alg(alg: &str) -> Result<(EncEncoding, &str), crate::error::CheckoutError> {
-    let unsupported = || crate::error::CheckoutError::UnsupportedAlgorithm(alg.to_string());
-
-    let (encoding, rest) = alg.split_once('+').ok_or_else(unsupported)?;
-    let (signing_suffix, version) = rest.rsplit_once('+').ok_or_else(unsupported)?;
-
-    // A v1 file has only two fields and lands on the `rsplit_once` above; this
-    // catches a third field that is present but is not the v2 marker.
-    if version != ALG_VERSION_MARKER {
-        return Err(unsupported());
+/// The signing scheme is pinned to ML-DSA-87, so `alg` only says
+/// whether `enc` is plain or encrypted. Anything else — an older scheme's
+/// suffix, the retired `+v2` marker, different casing or trailing space — is
+/// [`crate::error::CheckoutError::UnsupportedAlgorithm`]. Runs before any key
+/// or signature work on every entry point.
+fn parse_alg(alg: &str) -> Result<EncEncoding, crate::error::CheckoutError> {
+    match alg {
+        "base64+ml-dsa-87" => Ok(EncEncoding::Plain),
+        "aes-256-gcm+ml-dsa-87" => Ok(EncEncoding::Aes256Gcm),
+        other => Err(crate::error::CheckoutError::UnsupportedAlgorithm(
+            other.to_string(),
+        )),
     }
-    // More than three fields: the middle would still hold a `+`.
-    if signing_suffix.is_empty() || signing_suffix.contains('+') {
-        return Err(unsupported());
-    }
-
-    let encoding = match encoding {
-        "base64" => EncEncoding::Plain,
-        "aes-256-gcm" => EncEncoding::Aes256Gcm,
-        _ => return Err(unsupported()),
-    };
-    Ok((encoding, signing_suffix))
 }
 
 /// **Required on every verified file: `license_id` and `policy_id`.** A
@@ -276,39 +231,29 @@ fn parse_alg(alg: &str) -> Result<(EncEncoding, &str), crate::error::CheckoutErr
 /// create responses never can — and its `next_heartbeat_at` reflects the
 /// policy's real window rather than the 600s fallback those responses carry.
 ///
-/// `scheme` **must** come from the license's own `scheme` field (via
-/// whatever license resource governs this machine) — never from parsing
-/// the file's `alg` string, which cannot safely disambiguate
-/// `RSA_2048_PKCS1_SIGN` from `RSA_2048_JWT_RS256` (see this module's
-/// private `scheme_alg_suffix` helper). If the license has no `scheme` set, pass
-/// [`crate::models::policy::LicenseScheme::Ed25519Sign`] — the server's own
-/// default when generating a machine file for an unset scheme.
-///
-/// `pubkey` is the raw public key for `scheme`, exactly as the server's
-/// `extract_public_key` produces it: 32 bytes for Ed25519, a DER `RSAPublicKey`
-/// blob for either RSA variant, or a 65-byte uncompressed P-256 point for
-/// ECDSA.
+/// `pubkey` is the account's ML-DSA-87 public key, built from the
+/// base64 SPKI the server publishes with
+/// [`crate::crypto::ml_dsa::PublicKey::from_base64`]. There is no scheme to
+/// choose: every machine file is signed with it.
 ///
 /// `license_key`/`fingerprint` are required only for an encrypted
 /// (`aes-256-gcm+...`) file — both are needed to re-derive the HKDF key
 /// (see `src/crypto/hkdf.rs`).
 ///
-/// A file whose `alg` lacks the `+v2` suffix is rejected as
-/// [`crate::error::CheckoutError::UnsupportedAlgorithm`] — there is no v1
-/// fallback. The signed `exp` claim, when the file carries one, is enforced
+/// A file whose `alg` is not one of the two ML-DSA-87 strings is rejected as
+/// [`crate::error::CheckoutError::UnsupportedAlgorithm`] — there is no
+/// fallback to an older algorithm. The signed `exp` claim, when the file carries one, is enforced
 /// against the system clock with a 60 second skew tolerance and surfaces as
 /// [`crate::error::CheckoutError::Expired`], the same distinct outcome the
 /// licence-file path uses; use [`verify_machine_file_at`] to supply the time
 /// yourself.
 pub fn verify_machine_file(
     pem: &str,
-    scheme: crate::models::policy::LicenseScheme,
-    pubkey: &[u8],
+    pubkey: &PublicKey,
     license_key: Option<&str>,
     fingerprint: Option<&str>,
 ) -> Result<crate::models::machine::MachineResource, crate::error::CheckoutError> {
-    verify_machine_file_with_claims(pem, scheme, pubkey, license_key, fingerprint)
-        .map(|v| v.machine)
+    verify_machine_file_with_claims(pem, pubkey, license_key, fingerprint).map(|v| v.machine)
 }
 
 /// As [`verify_machine_file`], also returning the signed claims.
@@ -317,14 +262,12 @@ pub fn verify_machine_file(
 /// bookkeeping. Expiry is enforced either way — it is not opt-in.
 pub fn verify_machine_file_with_claims(
     pem: &str,
-    scheme: crate::models::policy::LicenseScheme,
-    pubkey: &[u8],
+    pubkey: &PublicKey,
     license_key: Option<&str>,
     fingerprint: Option<&str>,
 ) -> Result<VerifiedMachineFile, crate::error::CheckoutError> {
     verify_machine_file_at(
         pem,
-        scheme,
         pubkey,
         license_key,
         fingerprint,
@@ -343,15 +286,13 @@ pub fn verify_machine_file_with_claims(
 /// which on an offline-verification path belongs to the attacker.
 pub fn verify_machine_file_at(
     pem: &str,
-    scheme: crate::models::policy::LicenseScheme,
-    pubkey: &[u8],
+    pubkey: &PublicKey,
     license_key: Option<&str>,
     fingerprint: Option<&str>,
     now_unix: i64,
 ) -> Result<VerifiedMachineFile, crate::error::CheckoutError> {
     verify_machine_file_with_options_at(
         pem,
-        scheme,
         pubkey,
         license_key,
         fingerprint,
@@ -364,15 +305,13 @@ pub fn verify_machine_file_at(
 /// system clock.
 pub fn verify_machine_file_with_options(
     pem: &str,
-    scheme: crate::models::policy::LicenseScheme,
-    pubkey: &[u8],
+    pubkey: &PublicKey,
     license_key: Option<&str>,
     fingerprint: Option<&str>,
     options: &MachineVerifyOptions,
 ) -> Result<VerifiedMachineFile, crate::error::CheckoutError> {
     verify_machine_file_with_options_at(
         pem,
-        scheme,
         pubkey,
         license_key,
         fingerprint,
@@ -390,120 +329,43 @@ pub fn verify_machine_file_with_options(
 /// would otherwise verify on every machine it is copied to.
 pub fn verify_machine_file_with_options_at(
     pem: &str,
-    scheme: crate::models::policy::LicenseScheme,
-    pubkey: &[u8],
+    pubkey: &PublicKey,
     license_key: Option<&str>,
     fingerprint: Option<&str>,
     options: &MachineVerifyOptions,
     now_unix: i64,
 ) -> Result<VerifiedMachineFile, crate::error::CheckoutError> {
-    verify_machine_file_stages(
-        pem,
-        scheme,
-        pubkey,
-        license_key,
-        fingerprint,
-        options,
-        now_unix,
-    )
-}
-
-/// The single-key verification pipeline.
-fn verify_machine_file_stages(
-    pem: &str,
-    scheme: crate::models::policy::LicenseScheme,
-    pubkey: &[u8],
-    license_key: Option<&str>,
-    fingerprint: Option<&str>,
-    options: &MachineVerifyOptions,
-    now_unix: i64,
-) -> Result<VerifiedMachineFile, crate::error::CheckoutError> {
-    use crate::models::policy::LicenseScheme;
-
-    // ⚠️ Reject up front — before any parsing — rather than let a
-    // JWT-scheme signature attempt fail confusingly downstream.
-    if scheme == LicenseScheme::Rsa2048JwtRs256 {
-        return Err(crate::error::CheckoutError::SchemeNotSupported);
-    }
-
     let cert = parse_envelope(pem)?;
-
-    let (encoding, signing_suffix) = parse_alg(&cert.alg)?;
-    // Cross-check only: the file agreeing with the caller rules out a mixed-up
-    // key, but it can never *select* the primitive — `rsa-sha256` is emitted
-    // for two different schemes.
-    let expected_suffix = scheme_alg_suffix(scheme);
-    if signing_suffix != expected_suffix {
-        return Err(crate::error::CheckoutError::UnsupportedAlgorithm(format!(
-            "file declares alg suffix {signing_suffix:?}, expected {expected_suffix:?} for the supplied scheme"
-        )));
-    }
+    // The `alg` gate runs before any key or signature work, so an old-scheme
+    // file gets the same answer whichever key it meets.
+    let encoding = parse_alg(&cert.alg)?;
 
     // ⚠️ Same gotcha as license files: signature covers `enc`'s ASCII/UTF-8
     // STRING bytes, never its decoded bytes. Nothing below this point runs
     // until it has passed.
     let sig_bytes = decode_signature(&cert)?;
-    match scheme {
-        LicenseScheme::Ed25519Sign => {
-            let pubkey32: [u8; 32] = pubkey
-                .try_into()
-                .map_err(|_| crate::error::CryptoError::InvalidKey)?;
-            crate::crypto::ed25519::verify(&pubkey32, cert.enc.as_bytes(), &sig_bytes)?;
-        }
-        LicenseScheme::Rsa2048Pkcs1Sign => {
-            crate::crypto::rsa::verify_pkcs1(pubkey, cert.enc.as_bytes(), &sig_bytes)?;
-        }
-        LicenseScheme::Rsa2048Pkcs1PssSign => {
-            crate::crypto::rsa::verify_pss(pubkey, cert.enc.as_bytes(), &sig_bytes)?;
-        }
-        LicenseScheme::EcdsaP256Sign => {
-            crate::crypto::ecdsa::verify(pubkey, cert.enc.as_bytes(), &sig_bytes)?;
-        }
-        // Provably unreachable given the early return above, but a typed
-        // error (not `unreachable!()`) so a future refactor that moves or
-        // conditions that early return fails safe — a panic on
-        // attacker-controlled input, versus a typed error, is the
-        // difference the security review flagged here (LOW, non-blocking).
-        LicenseScheme::Rsa2048JwtRs256 => {
-            return Err(crate::error::CheckoutError::SchemeNotSupported);
-        }
-    }
+    crate::crypto::ml_dsa::verify(
+        pubkey,
+        Context::MachineFile,
+        cert.enc.as_bytes(),
+        &sig_bytes,
+    )?;
 
     let plaintext = open_verified(&cert, encoding, license_key, fingerprint, options)?;
     finish(&plaintext, fingerprint, now_unix, options)
 }
 
 /// As [`verify_machine_file`], verifying against a set of keys the caller
-/// trusts rather than one, and labelling a failure by the file's own `kid`
-/// claim.
+/// trusts rather than one.
 ///
-/// Same rotation problem, same two distinct outcomes as
-/// [`crate::checkout::license_file::verify_license_file_with_key_set`]: no
-/// held key verifies and the `kid` is unknown →
-/// [`crate::error::CheckoutError::UnknownSigningKey`] (a key set that predates the rotation); no
-/// held key verifies and the `kid` is held →
-/// [`crate::error::CryptoError::VerificationFailed`] (a forgery). Every held
+/// Same rotation rule as
+/// [`crate::checkout::license_file::verify_license_file_with_key_set`]: when
+/// no held key verifies, the result is
+/// [`crate::error::CheckoutError::VerificationFailed`] with the set's own
+/// `kid`s, and neither half of `enc` is opened. Every held
 /// key is tried before either half of `enc` is decoded; after a verified
 /// signature, [`crate::error::CryptoError::DecryptionFailed`] can only mean
 /// the wrong licence key or fingerprint.
-///
-/// **Ed25519-signed machine files only, and that is a server-side limit rather
-/// than a shortcut here.** There is no `scheme` parameter because a key set
-/// cannot serve the other three:
-///
-/// - the only keys the account publishes are Ed25519 — rotation is
-///   `rotate_ed25519` and writes a literal `'ed25519'`, and the account's RSA
-///   and ECDSA signing keys are neither published nor rotated at all;
-/// - and both checkout handlers compute the `kid` claim from
-///   `account.ed25519_public_key` **whatever scheme actually signed the bytes**
-///   (`check_out_machine.rs:125`), so on an RSA- or ECDSA-signed file the claim
-///   names a key that did not sign it. Matching on it would be worse than
-///   useless.
-///
-/// A file whose `alg` names any other signing suffix is refused as
-/// [`crate::error::CheckoutError::UnsupportedAlgorithm`]. Verify those with
-/// [`verify_machine_file`] and the licence's own `scheme`, and accept that a
-/// rotation is not a distinguishable outcome for them.
 pub fn verify_machine_file_with_key_set(
     pem: &str,
     keys: &crate::checkout::key_set::SigningKeySet,
@@ -566,34 +428,19 @@ pub fn verify_machine_file_with_key_set_options_at(
     options: &MachineVerifyOptions,
     now_unix: i64,
 ) -> Result<VerifiedMachineFile, crate::error::CheckoutError> {
-    use crate::models::policy::LicenseScheme;
-
     let cert = parse_envelope(pem)?;
-    let (encoding, signing_suffix) = parse_alg(&cert.alg)?;
-
-    // Not a cross-check against a caller-supplied scheme, as in
-    // `verify_machine_file_at`, but a hard restriction: the key set holds
-    // Ed25519 keys and nothing else can be tried against the signature.
-    let expected_suffix = scheme_alg_suffix(LicenseScheme::Ed25519Sign);
-    if signing_suffix != expected_suffix {
-        return Err(crate::error::CheckoutError::UnsupportedAlgorithm(format!(
-            "file declares alg suffix {signing_suffix:?}; a signing key set can only verify {expected_suffix:?} machine files"
-        )));
-    }
-
+    let encoding = parse_alg(&cert.alg)?;
     let sig_bytes = decode_signature(&cert)?;
 
     // ⚠️ Every held key against `enc`'s base64 STRING bytes, before either
     // half of the payload is decoded — same order as `verify_machine_file_at`.
-    match keys.find_verifying_key(cert.enc.as_bytes(), &sig_bytes)? {
+    match keys.find_verifying_key(Context::MachineFile, cert.enc.as_bytes(), &sig_bytes)? {
         Some(_verified_key) => {
             let plaintext = open_verified(&cert, encoding, license_key, fingerprint, options)?;
             finish(&plaintext, fingerprint, now_unix, options)
         }
-        // No held key signed this: opened only so the `kid` can label it.
-        None => {
-            Err(keys.label_failure(decode_plaintext(&cert, encoding, license_key, fingerprint)))
-        }
+        // No held key signed this: neither half of the payload is opened.
+        None => Err(keys.verification_failed()),
     }
 }
 
@@ -735,24 +582,31 @@ fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::policy::LicenseScheme;
+    use crate::checkout::key_set::SigningKeySet;
+    use crate::crypto::ml_dsa::testing::TestKey;
+    use crate::error::{CheckoutError, CryptoError};
     use base64::Engine as _;
     const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
+
+    const ALG_PLAIN: &str = "base64+ml-dsa-87";
+    const ALG_AES: &str = "aes-256-gcm+ml-dsa-87";
 
     /// Fixed instant used as `iat` throughout, so nothing here reads a clock.
     const ISSUED_AT: i64 = 1_767_225_600;
     const LICENSE_ID: &str = "01936f3e-0000-7000-8000-00000000b001";
     const POLICY_ID: &str = "01936f3e-0000-7000-8000-00000000c001";
+    const LICENSE_KEY: &str = "lic-abc123";
+    const FINGERPRINT: &str = "fp-abc123";
 
     /// These build their own certificates, which is only sound for coverage of
     /// branches a captured artefact cannot reach (missing key, malformed PEM,
     /// a payload with no `exp`). Interop with the bytes the server actually
-    /// emits is pinned by `tests/machine_file_v2_fixtures.rs`, which iterates
-    /// server-produced fixtures — a self-built fixture only ever proves the
+    /// emits is pinned by `tests/ml_dsa_vectors.rs` and
+    /// `tests/machine_file_fixtures.rs`, which run the server's own files — a self-built fixture only ever proves the
     /// verifier agrees with itself.
-    fn representative_payload_json(exp: Option<i64>) -> String {
+    fn payload_json(exp: Option<i64>, kid: &str) -> String {
         let mut meta = serde_json::json!({
-            "iat": ISSUED_AT, "jti": "test-jti", "kid": "test-kid"
+            "iat": ISSUED_AT, "jti": "test-jti", "kid": kid
         });
         if let Some(exp) = exp {
             meta["exp"] = serde_json::json!(exp);
@@ -763,7 +617,7 @@ mod tests {
                 "id": "01926b3e-2222-7000-8000-000000000000",
                 "attributes": {
                     "license_id": LICENSE_ID, "policy_id": POLICY_ID,
-                    "fingerprint": "fp-abc123", "cores": 4, "memory": null, "disk": null,
+                    "fingerprint": FINGERPRINT, "cores": 4, "memory": null, "disk": null,
                     "ip": null, "hostname": "host1", "platform": "linux", "name": null,
                     "heartbeat_status": "NOT_STARTED", "last_heartbeat_at": null,
                     "next_heartbeat_at": null, "last_check_out_at": null, "metadata": {},
@@ -775,75 +629,16 @@ mod tests {
         .to_string()
     }
 
-    /// Signs `enc` with the scheme-appropriate key, returning the raw
-    /// signature bytes — mirrors the Tamga API's `sign()` dispatch.
-    fn sign_for_scheme(
-        scheme: LicenseScheme,
-        enc: &str,
-    ) -> (Vec<u8> /* pubkey */, Vec<u8> /* sig */) {
-        use aws_lc_rs::rand::SystemRandom;
-        match scheme {
-            LicenseScheme::Ed25519Sign => {
-                use ed25519_dalek::{Signer, SigningKey};
-                use rand::rngs::SysRng;
-                use rand::TryRng;
-                let mut secret = [0u8; 32];
-                SysRng.try_fill_bytes(&mut secret).expect("OS entropy");
-                let signing_key = SigningKey::from_bytes(&secret);
-                let pubkey = signing_key.verifying_key().to_bytes().to_vec();
-                let sig = signing_key.sign(enc.as_bytes()).to_bytes().to_vec();
-                (pubkey, sig)
-            }
-            LicenseScheme::Rsa2048Pkcs1Sign | LicenseScheme::Rsa2048JwtRs256 => {
-                use aws_lc_rs::rsa::{KeyPair as RsaKeyPair, KeySize};
-                use aws_lc_rs::signature::{KeyPair as _, RSA_PKCS1_SHA256};
-                let kp = RsaKeyPair::generate(KeySize::Rsa2048).unwrap();
-                // `.public_key()` — NOT `.as_der()` (that's the PKCS8
-                // *private* key DER). See crypto/rsa.rs's test helper for
-                // the same fix with more detail.
-                let pubkey = kp.public_key().as_ref().to_vec();
-                let rng = SystemRandom::new();
-                let mut sig = vec![0u8; kp.public_modulus_len()];
-                kp.sign(&RSA_PKCS1_SHA256, &rng, enc.as_bytes(), &mut sig)
-                    .unwrap();
-                (pubkey, sig)
-            }
-            LicenseScheme::Rsa2048Pkcs1PssSign => {
-                use aws_lc_rs::rsa::{KeyPair as RsaKeyPair, KeySize};
-                use aws_lc_rs::signature::{KeyPair as _, RSA_PSS_SHA256};
-                let kp = RsaKeyPair::generate(KeySize::Rsa2048).unwrap();
-                let pubkey = kp.public_key().as_ref().to_vec();
-                let rng = SystemRandom::new();
-                let mut sig = vec![0u8; kp.public_modulus_len()];
-                kp.sign(&RSA_PSS_SHA256, &rng, enc.as_bytes(), &mut sig)
-                    .unwrap();
-                (pubkey, sig)
-            }
-            LicenseScheme::EcdsaP256Sign => {
-                use aws_lc_rs::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
-                let rng = SystemRandom::new();
-                let pkcs8 =
-                    EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
-                let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref())
-                    .unwrap();
-                let pubkey = kp.public_key().as_ref().to_vec();
-                let sig = kp.sign(&rng, enc.as_bytes()).unwrap().as_ref().to_vec();
-                (pubkey, sig)
-            }
-        }
-    }
-
-    /// Reproduces the server's `encode_machine_file`, including the mandatory
-    /// `+v2` marker and the dot-separated encrypted `enc`.
-    fn build_pem_with(
-        scheme: LicenseScheme,
+    /// Reproduces the server's `encode_machine_file`: the dot-separated
+    /// encrypted `enc`, signed over the `enc` string.
+    fn build_pem(
+        signer: &TestKey,
+        payload: &str,
         encrypt_key: Option<[u8; 32]>,
-        exp: Option<i64>,
-    ) -> (Vec<u8>, String) {
-        let payload = representative_payload_json(exp);
-        let suffix = scheme_alg_suffix(scheme);
-        let (enc_prefix, enc) = match encrypt_key {
-            None => ("base64", B64.encode(payload.as_bytes())),
+        alg_override: Option<&str>,
+    ) -> String {
+        let (default_alg, enc) = match encrypt_key {
+            None => (ALG_PLAIN, B64.encode(payload.as_bytes())),
             Some(key) => {
                 use aes_gcm::aead::Aead;
                 use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
@@ -853,11 +648,12 @@ mod tests {
                 AeadOsRng
                     .try_fill_bytes(&mut nonce_bytes)
                     .expect("OS entropy");
-                let nonce = Nonce::from(nonce_bytes);
-                let ciphertext_and_tag = cipher.encrypt(&nonce, payload.as_bytes()).unwrap();
+                let ciphertext_and_tag = cipher
+                    .encrypt(&Nonce::from(nonce_bytes), payload.as_bytes())
+                    .unwrap();
                 // `<nonce_b64>.<cipher_b64>` — separately encoded halves.
                 (
-                    "aes-256-gcm",
+                    ALG_AES,
                     format!(
                         "{}.{}",
                         B64.encode(nonce_bytes),
@@ -866,122 +662,70 @@ mod tests {
                 )
             }
         };
-        let (pubkey, sig_bytes) = sign_for_scheme(scheme, &enc);
-        let sig = B64.encode(&sig_bytes);
-        let alg = format!("{enc_prefix}+{suffix}+{ALG_VERSION_MARKER}");
-        let cert = serde_json::json!({ "enc": enc, "sig": sig, "alg": alg });
-        let pem_body = B64.encode(serde_json::to_string(&cert).unwrap().as_bytes());
-        (pubkey, format!("{PEM_HEADER}\n{pem_body}\n{PEM_FOOTER}"))
-    }
-
-    fn build_pem(scheme: LicenseScheme, encrypt_key: Option<[u8; 32]>) -> (Vec<u8>, String) {
-        build_pem_with(scheme, encrypt_key, None)
-    }
-
-    /// Verifies at a fixed instant, so no test here depends on the wall clock.
-    fn verify_at_issue_time(
-        pem: &str,
-        scheme: LicenseScheme,
-        pubkey: &[u8],
-        license_key: Option<&str>,
-        fingerprint: Option<&str>,
-    ) -> Result<VerifiedMachineFile, crate::error::CheckoutError> {
-        verify_machine_file_at(pem, scheme, pubkey, license_key, fingerprint, ISSUED_AT)
-    }
-
-    /// Builds an Ed25519-signed `.mach` file under a caller-chosen key, and
-    /// with a `kid` claim the caller chooses independently of it — the two
-    /// have to be separable to tell "unknown key" from "bad signature" apart.
-    fn build_ed25519_pem_with_kid(
-        signing_key: &ed25519_dalek::SigningKey,
-        kid: &str,
-        encrypt_key: Option<[u8; 32]>,
-    ) -> String {
-        use ed25519_dalek::Signer as _;
-
-        let mut payload: serde_json::Value =
-            serde_json::from_str(&representative_payload_json(None)).unwrap();
-        payload["meta"]["kid"] = serde_json::json!(kid);
-        let payload = payload.to_string();
-
-        let (enc_prefix, enc) = match encrypt_key {
-            None => ("base64", B64.encode(payload.as_bytes())),
-            Some(key) => {
-                use aes_gcm::aead::Aead;
-                use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
-                use rand::{rngs::SysRng as AeadOsRng, TryRng as _};
-                let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(key));
-                let mut nonce_bytes = [0u8; NONCE_LEN];
-                AeadOsRng
-                    .try_fill_bytes(&mut nonce_bytes)
-                    .expect("OS entropy");
-                let nonce = Nonce::from(nonce_bytes);
-                let ciphertext_and_tag = cipher.encrypt(&nonce, payload.as_bytes()).unwrap();
-                (
-                    "aes-256-gcm",
-                    format!(
-                        "{}.{}",
-                        B64.encode(nonce_bytes),
-                        B64.encode(&ciphertext_and_tag)
-                    ),
-                )
-            }
-        };
-
-        let sig = B64.encode(signing_key.sign(enc.as_bytes()).to_bytes());
-        let alg = format!("{enc_prefix}+ed25519+{ALG_VERSION_MARKER}");
+        let sig = B64.encode(signer.sign(Context::MachineFile, enc.as_bytes()));
+        let alg = alg_override.unwrap_or(default_alg);
         let cert = serde_json::json!({ "enc": enc, "sig": sig, "alg": alg });
         let pem_body = B64.encode(serde_json::to_string(&cert).unwrap().as_bytes());
         format!("{PEM_HEADER}\n{pem_body}\n{PEM_FOOTER}")
     }
 
-    fn gen_ed25519() -> (ed25519_dalek::SigningKey, String) {
-        use rand::rngs::SysRng;
-        use rand::TryRng;
-        let mut secret = [0u8; 32];
-        SysRng.try_fill_bytes(&mut secret).expect("OS entropy");
-        let signing_key = ed25519_dalek::SigningKey::from_bytes(&secret);
-        let b64 = B64.encode(signing_key.verifying_key().to_bytes());
-        (signing_key, b64)
+    fn plain_pem(signer: &TestKey) -> String {
+        build_pem(signer, &payload_json(None, &signer.kid()), None, None)
+    }
+
+    fn enc_key() -> [u8; 32] {
+        *crate::crypto::hkdf::derive_machine_file_key(LICENSE_KEY, FINGERPRINT)
+    }
+
+    fn key_set(keys: &[&TestKey]) -> SigningKeySet {
+        SigningKeySet::from_public_keys(keys.iter().map(|k| k.public_b64())).unwrap()
+    }
+
+    /// Verifies at a fixed instant, so no test here depends on the wall clock.
+    fn verify_at_issue_time(
+        pem: &str,
+        pubkey: &PublicKey,
+        license_key: Option<&str>,
+        fingerprint: Option<&str>,
+    ) -> Result<VerifiedMachineFile, CheckoutError> {
+        verify_machine_file_at(pem, pubkey, license_key, fingerprint, ISSUED_AT)
     }
 
     // ── Key rotation: verifying through a key set ────────────────────────
 
     #[test]
     fn a_machine_file_signed_before_a_rotation_verifies_against_the_retired_key() {
-        let (old_signing, old_b64) = gen_ed25519();
-        let (_new_signing, new_b64) = gen_ed25519();
-        let kid = crate::crypto::ed25519::key_id(&old_b64);
-        let pem = build_ed25519_pem_with_kid(&old_signing, &kid, None);
+        let old = TestKey::generate();
+        let new = TestKey::generate();
+        let pem = build_pem(&old, &payload_json(None, &old.kid()), None, None);
 
-        let keys = crate::checkout::key_set::SigningKeySet::from_public_keys([&new_b64, &old_b64])
-            .unwrap();
+        let keys = key_set(&[&new, &old]);
         let verified =
             verify_machine_file_with_key_set_at(&pem, &keys, None, None, ISSUED_AT).unwrap();
-        assert_eq!(verified.claims.kid, kid);
-        assert_eq!(verified.machine.attributes.fingerprint, "fp-abc123");
+        assert_eq!(verified.claims.kid, old.kid());
+        assert_eq!(verified.machine.attributes.fingerprint, FINGERPRINT);
     }
 
     #[test]
-    fn an_unknown_kid_on_a_machine_file_is_distinct_from_a_bad_signature() {
-        let (signing, _b64) = gen_ed25519();
-        let (_other_signing, other_b64) = gen_ed25519();
-        let keys = crate::checkout::key_set::SigningKeySet::from_public_keys([&other_b64]).unwrap();
+    fn an_unverified_machine_file_fails_alike_whatever_kid_it_names() {
+        let signing = TestKey::generate();
+        let other = TestKey::generate();
+        let keys = key_set(&[&other]);
+        let expected_kids = vec![other.kid()];
 
-        // Names a kid nothing in the set holds.
-        let unknown = build_ed25519_pem_with_kid(&signing, "0f0f0f0f0f0f0f0f", None);
-        assert!(matches!(
-            verify_machine_file_with_key_set_at(&unknown, &keys, None, None, ISSUED_AT).unwrap_err(),
-            crate::error::CheckoutError::UnknownSigningKey { ref kid } if kid == "0f0f0f0f0f0f0f0f"
-        ));
-
-        // Names a kid the set *does* hold — but a different key signed it.
-        let forged =
-            build_ed25519_pem_with_kid(&signing, &crate::crypto::ed25519::key_id(&other_b64), None);
-        assert!(matches!(
-            verify_machine_file_with_key_set_at(&forged, &keys, None, None, ISSUED_AT).unwrap_err(),
-            crate::error::CheckoutError::Crypto(crate::error::CryptoError::VerificationFailed)
-        ));
+        let unknown = build_pem(
+            &signing,
+            &payload_json(None, "0f0f0f0f0f0f0f0f"),
+            None,
+            None,
+        );
+        let forged = build_pem(&signing, &payload_json(None, &other.kid()), None, None);
+        for pem in [&unknown, &forged] {
+            assert!(matches!(
+                verify_machine_file_with_key_set_at(pem, &keys, None, None, ISSUED_AT).unwrap_err(),
+                CheckoutError::VerificationFailed { ref trusted_kids } if *trusted_kids == expected_kids
+            ));
+        }
     }
 
     #[test]
@@ -989,117 +733,80 @@ mod tests {
         // The signature is checked against every held key before either half
         // of the dot-separated payload is decoded; both the licence key and
         // the fingerprint are then needed to open it.
-        let (signing, b64) = gen_ed25519();
-        let kid = crate::crypto::ed25519::key_id(&b64);
-        let keys = crate::checkout::key_set::SigningKeySet::from_public_keys([&b64]).unwrap();
-
-        let license_key = "lic-abc123";
-        let fingerprint = "fp-abc123";
-        let enc_key = crate::crypto::hkdf::derive_machine_file_key(license_key, fingerprint);
-        let pem = build_ed25519_pem_with_kid(&signing, &kid, Some(*enc_key));
+        let signing = TestKey::generate();
+        let keys = key_set(&[&signing]);
+        let pem = build_pem(
+            &signing,
+            &payload_json(None, &signing.kid()),
+            Some(enc_key()),
+            None,
+        );
 
         let verified = verify_machine_file_with_key_set_at(
             &pem,
             &keys,
-            Some(license_key),
-            Some(fingerprint),
+            Some(LICENSE_KEY),
+            Some(FINGERPRINT),
             ISSUED_AT,
         )
         .unwrap();
-        assert_eq!(verified.claims.kid, kid);
+        assert_eq!(verified.claims.kid, signing.kid());
 
         assert!(matches!(
-            verify_machine_file_with_key_set_at(&pem, &keys, None, Some(fingerprint), ISSUED_AT)
+            verify_machine_file_with_key_set_at(&pem, &keys, None, Some(FINGERPRINT), ISSUED_AT)
                 .unwrap_err(),
-            crate::error::CheckoutError::LicenseKeyMissing
+            CheckoutError::LicenseKeyMissing
         ));
         assert!(matches!(
-            verify_machine_file_with_key_set_at(&pem, &keys, Some(license_key), None, ISSUED_AT)
+            verify_machine_file_with_key_set_at(&pem, &keys, Some(LICENSE_KEY), None, ISSUED_AT)
                 .unwrap_err(),
-            crate::error::CheckoutError::FingerprintMissing
+            CheckoutError::FingerprintMissing
         ));
     }
 
     #[test]
     fn the_machine_key_set_path_verifies_before_it_decrypts() {
-        // Same D16 rule as the licence file, plus the machine file's second
-        // decryption input: after a verified signature, the wrong FINGERPRINT
-        // is the same wrong-key report as the wrong licence key.
-        let (signing, b64) = gen_ed25519();
-        let (_other_signing, other_b64) = gen_ed25519();
-        let kid = crate::crypto::ed25519::key_id(&b64);
-        let license_key = "lic-abc123";
-        let fingerprint = "fp-abc123";
-        let enc_key = crate::crypto::hkdf::derive_machine_file_key(license_key, fingerprint);
-        let pem = build_ed25519_pem_with_kid(&signing, &kid, Some(*enc_key));
+        // After a verified signature, the wrong FINGERPRINT is the same
+        // wrong-key report as the wrong licence key; against a set that does
+        // not hold the signer the ciphertext is never opened, whatever keys
+        // the caller passes.
+        let signing = TestKey::generate();
+        let other = TestKey::generate();
+        let pem = build_pem(
+            &signing,
+            &payload_json(None, &signing.kid()),
+            Some(enc_key()),
+            None,
+        );
 
-        let stale =
-            crate::checkout::key_set::SigningKeySet::from_public_keys([&other_b64]).unwrap();
-        assert!(matches!(
-            verify_machine_file_with_key_set_at(
-                &pem,
-                &stale,
-                Some("wrong-key"),
-                Some(fingerprint),
-                ISSUED_AT
-            )
-            .unwrap_err(),
-            crate::error::CheckoutError::Crypto(crate::error::CryptoError::VerificationFailed)
-        ));
+        let stale = key_set(&[&other]);
+        for (key, fp) in [
+            (Some("wrong-key"), Some(FINGERPRINT)),
+            (Some(LICENSE_KEY), Some(FINGERPRINT)),
+            (None, None),
+        ] {
+            assert!(matches!(
+                verify_machine_file_with_key_set_at(&pem, &stale, key, fp, ISSUED_AT).unwrap_err(),
+                CheckoutError::VerificationFailed { ref trusted_kids } if *trusted_kids == [other.kid()]
+            ));
+        }
 
-        let held = crate::checkout::key_set::SigningKeySet::from_public_keys([&b64]).unwrap();
-        assert!(matches!(
-            verify_machine_file_with_key_set_at(
-                &pem,
-                &held,
-                Some("wrong-key"),
-                Some(fingerprint),
-                ISSUED_AT
-            )
-            .unwrap_err(),
-            crate::error::CheckoutError::Crypto(crate::error::CryptoError::DecryptionFailed)
-        ));
-        assert!(matches!(
-            verify_machine_file_with_key_set_at(
-                &pem,
-                &held,
-                Some(license_key),
-                Some("fp-other"),
-                ISSUED_AT
-            )
-            .unwrap_err(),
-            crate::error::CheckoutError::Crypto(crate::error::CryptoError::DecryptionFailed)
-        ));
+        let held = key_set(&[&signing]);
+        for (key, fp) in [("wrong-key", FINGERPRINT), (LICENSE_KEY, "fp-other")] {
+            assert!(matches!(
+                verify_machine_file_with_key_set_at(&pem, &held, Some(key), Some(fp), ISSUED_AT)
+                    .unwrap_err(),
+                CheckoutError::Crypto(CryptoError::DecryptionFailed)
+            ));
+        }
         assert!(verify_machine_file_with_key_set_at(
             &pem,
             &held,
-            Some(license_key),
-            Some(fingerprint),
+            Some(LICENSE_KEY),
+            Some(FINGERPRINT),
             ISSUED_AT
         )
         .is_ok());
-    }
-
-    #[test]
-    fn a_non_ed25519_machine_file_is_refused_by_the_key_set_path() {
-        // Not a shortcut: the account publishes Ed25519 keys only, never
-        // rotates the RSA/ECDSA ones, and stamps the *Ed25519* key's id into
-        // the `kid` claim of an ECDSA-signed file regardless. Matching on that
-        // claim would be worse than useless, so the path refuses outright.
-        for scheme in [
-            LicenseScheme::EcdsaP256Sign,
-            LicenseScheme::Rsa2048Pkcs1Sign,
-            LicenseScheme::Rsa2048Pkcs1PssSign,
-        ] {
-            let (_pubkey, pem) = build_pem(scheme, None);
-            let keys = crate::checkout::key_set::SigningKeySet::default();
-            let err = verify_machine_file_with_key_set_at(&pem, &keys, None, None, ISSUED_AT)
-                .unwrap_err();
-            assert!(
-                matches!(err, crate::error::CheckoutError::UnsupportedAlgorithm(ref a) if a.contains("key set")),
-                "{scheme:?} produced {err:?}"
-            );
-        }
     }
 
     #[test]
@@ -1107,188 +814,191 @@ mod tests {
         // The `_at` variants carry the interesting cases; this pins that the
         // convenience wrapper reads the clock and reaches the same verdict for
         // a file with no `exp` claim, which is timeless by construction.
-        let (signing, b64) = gen_ed25519();
-        let kid = crate::crypto::ed25519::key_id(&b64);
-        let keys = crate::checkout::key_set::SigningKeySet::from_public_keys([&b64]).unwrap();
-        let pem = build_ed25519_pem_with_kid(&signing, &kid, None);
+        let signing = TestKey::generate();
+        let keys = key_set(&[&signing]);
+        let pem = plain_pem(&signing);
 
         let verified = verify_machine_file_with_key_set(&pem, &keys, None, None).unwrap();
-        assert_eq!(verified.claims.kid, kid);
+        assert_eq!(verified.claims.kid, signing.kid());
         assert!(verified.claims.exp.is_none());
     }
 
     #[test]
     fn the_key_set_path_still_enforces_the_signed_exp_claim() {
-        use ed25519_dalek::Signer as _;
-        let (signing, b64) = gen_ed25519();
-        let kid = crate::crypto::ed25519::key_id(&b64);
-        let keys = crate::checkout::key_set::SigningKeySet::from_public_keys([&b64]).unwrap();
-
+        let signing = TestKey::generate();
+        let keys = key_set(&[&signing]);
         let exp = ISSUED_AT + 3600;
-        let mut payload: serde_json::Value =
-            serde_json::from_str(&representative_payload_json(Some(exp))).unwrap();
-        payload["meta"]["kid"] = serde_json::json!(kid);
-        let enc = B64.encode(payload.to_string().as_bytes());
-        let sig = B64.encode(signing.sign(enc.as_bytes()).to_bytes());
-        let cert = serde_json::json!({ "enc": enc, "sig": sig, "alg": "base64+ed25519+v2" });
-        let pem_body = B64.encode(serde_json::to_string(&cert).unwrap().as_bytes());
-        let pem = format!("{PEM_HEADER}\n{pem_body}\n{PEM_FOOTER}");
+        let pem = build_pem(
+            &signing,
+            &payload_json(Some(exp), &signing.kid()),
+            None,
+            None,
+        );
 
         assert!(verify_machine_file_with_key_set_at(&pem, &keys, None, None, exp - 1).is_ok());
         assert!(matches!(
             verify_machine_file_with_key_set_at(&pem, &keys, None, None, exp + 3600).unwrap_err(),
-            crate::error::CheckoutError::Expired { exp: e } if e == exp
+            CheckoutError::Expired { exp: e } if e == exp
         ));
     }
 
-    // ── alg parsing ──────────────────────────────────────────────────────
+    // ── alg gate ─────────────────────────────────────────────────────────
 
     #[test]
-    fn parse_alg_cuts_at_the_first_and_last_plus() {
-        assert_eq!(
-            parse_alg("base64+ed25519+v2").unwrap(),
-            (EncEncoding::Plain, "ed25519")
-        );
-        // Both fields carry hyphens; only the `+` positions may be trusted.
-        assert_eq!(
-            parse_alg("aes-256-gcm+rsa-pss-sha256+v2").unwrap(),
-            (EncEncoding::Aes256Gcm, "rsa-pss-sha256")
-        );
-        assert_eq!(
-            parse_alg("aes-256-gcm+ecdsa-p256+v2").unwrap(),
-            (EncEncoding::Aes256Gcm, "ecdsa-p256")
-        );
+    fn parse_alg_accepts_exactly_the_two_ml_dsa_strings() {
+        assert_eq!(parse_alg(ALG_PLAIN).unwrap(), EncEncoding::Plain);
+        assert_eq!(parse_alg(ALG_AES).unwrap(), EncEncoding::Aes256Gcm);
     }
 
     #[test]
-    fn parse_alg_refuses_anything_that_is_not_exactly_v2() {
+    fn parse_alg_refuses_every_other_string() {
         for bad in [
-            "base64+ed25519",          // v1: no version field at all
-            "base64+ed25519+v1",       // an explicit older version
-            "base64+ed25519+v3",       // a substring test would accept this
-            "base64+ed25519+v2junk",   // ...and this
-            "xbase64+ed25519+v2",      // ...and this
-            "base64+ed25519+extra+v2", // four fields
-            "base64++v2",              // empty signing suffix
-            "base64",                  // no `+` at all
-            "",                        // empty
-            "aes-256-cbc+ed25519+v2",  // unknown encoding
+            "base64+ed25519+v2",
+            "aes-256-gcm+ed25519+v2",
+            "base64+ecdsa-p256+v2",
+            "aes-256-gcm+ecdsa-p256+v2",
+            "base64+rsa-sha256+v2",
+            "aes-256-gcm+rsa-pss-sha256+v2",
+            "base64+ed25519",           // no version field at all
+            "base64+ml-dsa-87+v2",      // the retired marker
+            "aes-256-gcm+ml-dsa-87+v2", // ...on the encrypted form too
+            "xbase64+ml-dsa-87",
+            "base64+ml-dsa-87junk",
+            "base64+ml-dsa-87 ",
+            "BASE64+ECDSA-P384-SHA384",
+            "base64+ecdsa-p384-sha256",
+            "base64+ml-dsa-87+extra",
+            "ecdsa-p384-sha384",
+            "base64",
+            "",
+            "aes-256-cbc+ecdsa-p384-sha384",
         ] {
-            assert!(parse_alg(bad).is_err(), "alg {bad:?} must not be accepted");
+            assert!(
+                matches!(parse_alg(bad), Err(CheckoutError::UnsupportedAlgorithm(ref a)) if a == bad),
+                "alg {bad:?} must not be accepted"
+            );
         }
     }
 
-    // ── round trips, one per supported scheme ────────────────────────────
-
     #[test]
-    fn ed25519_machine_file_round_trip() {
-        let (pubkey, pem) = build_pem(LicenseScheme::Ed25519Sign, None);
-        let machine =
-            verify_at_issue_time(&pem, LicenseScheme::Ed25519Sign, &pubkey, None, None).unwrap();
-        assert_eq!(machine.machine.attributes.fingerprint, "fp-abc123");
-    }
-
-    #[test]
-    fn rsa_pkcs1_machine_file_round_trip() {
-        let (pubkey, pem) = build_pem(LicenseScheme::Rsa2048Pkcs1Sign, None);
-        let machine =
-            verify_at_issue_time(&pem, LicenseScheme::Rsa2048Pkcs1Sign, &pubkey, None, None)
-                .unwrap();
-        assert_eq!(machine.machine.attributes.fingerprint, "fp-abc123");
-    }
-
-    #[test]
-    fn rsa_pss_machine_file_round_trip() {
-        let (pubkey, pem) = build_pem(LicenseScheme::Rsa2048Pkcs1PssSign, None);
-        let machine = verify_at_issue_time(
-            &pem,
-            LicenseScheme::Rsa2048Pkcs1PssSign,
-            &pubkey,
+    fn an_old_alg_is_refused_before_the_signature_is_checked() {
+        // `alg` is not covered by the signature, so rewriting it is the
+        // downgrade an attacker can attempt; it must fail on the `alg` gate
+        // whichever key the verifier holds.
+        let signing = TestKey::generate();
+        let wrong = TestKey::generate();
+        let pem = build_pem(
+            &signing,
+            &payload_json(None, &signing.kid()),
             None,
-            None,
-        )
-        .unwrap();
-        assert_eq!(machine.machine.attributes.fingerprint, "fp-abc123");
+            Some("base64+ed25519+v2"),
+        );
+        assert!(matches!(
+            verify_at_issue_time(&pem, &wrong.public, None, None),
+            Err(CheckoutError::UnsupportedAlgorithm(ref a)) if a == "base64+ed25519+v2"
+        ));
+        assert!(matches!(
+            verify_machine_file_with_key_set_at(&pem, &key_set(&[&wrong]), None, None, ISSUED_AT),
+            Err(CheckoutError::UnsupportedAlgorithm(ref a)) if a == "base64+ed25519+v2"
+        ));
     }
 
+    // ── round trips ──────────────────────────────────────────────────────
+
     #[test]
-    fn ecdsa_p256_machine_file_round_trip() {
-        let (pubkey, pem) = build_pem(LicenseScheme::EcdsaP256Sign, None);
-        let machine =
-            verify_at_issue_time(&pem, LicenseScheme::EcdsaP256Sign, &pubkey, None, None).unwrap();
-        assert_eq!(machine.machine.attributes.fingerprint, "fp-abc123");
+    fn an_ml_dsa_machine_file_round_trips() {
+        let signing = TestKey::generate();
+        let pem = plain_pem(&signing);
+        let machine = verify_at_issue_time(&pem, &signing.public, None, None).unwrap();
+        assert_eq!(machine.machine.attributes.fingerprint, FINGERPRINT);
     }
 
     #[test]
     fn the_plain_entry_point_returns_just_the_machine_resource() {
-        let (pubkey, pem) = build_pem(LicenseScheme::Ed25519Sign, None);
+        let signing = TestKey::generate();
+        let pem = plain_pem(&signing);
         // No `exp`, so the system-clock entry point is safe to call here.
-        let machine =
-            verify_machine_file(&pem, LicenseScheme::Ed25519Sign, &pubkey, None, None).unwrap();
-        assert_eq!(machine.attributes.fingerprint, "fp-abc123");
+        let machine = verify_machine_file(&pem, &signing.public, None, None).unwrap();
+        assert_eq!(machine.attributes.fingerprint, FINGERPRINT);
+    }
+
+    #[test]
+    fn a_signature_by_another_key_is_refused() {
+        let signing = TestKey::generate();
+        let other = TestKey::generate();
+        let pem = plain_pem(&signing);
+        assert!(matches!(
+            verify_at_issue_time(&pem, &other.public, None, None),
+            Err(CheckoutError::Crypto(CryptoError::VerificationFailed))
+        ));
+    }
+
+    #[test]
+    fn a_signature_that_is_not_96_bytes_is_refused() {
+        let signing = TestKey::generate();
+        let pem = plain_pem(&signing);
+        let body: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+        let mut cert: serde_json::Value =
+            serde_json::from_slice(&B64.decode(body.trim()).unwrap()).unwrap();
+        let sig = B64.decode(cert["sig"].as_str().unwrap()).unwrap();
+        for bad in [sig[..95].to_vec(), [sig.clone(), vec![0]].concat()] {
+            cert["sig"] = serde_json::json!(B64.encode(&bad));
+            let body = B64.encode(serde_json::to_string(&cert).unwrap().as_bytes());
+            let repacked = format!("{PEM_HEADER}\n{body}\n{PEM_FOOTER}");
+            assert!(matches!(
+                verify_at_issue_time(&repacked, &signing.public, None, None),
+                Err(CheckoutError::Crypto(CryptoError::InvalidSignature))
+            ));
+        }
     }
 
     // ── encryption ───────────────────────────────────────────────────────
 
     #[test]
     fn encrypted_machine_file_requires_correct_fingerprint() {
-        let license_key = "lic-abc123";
-        let fingerprint = "fp-abc123";
-        let key = crate::crypto::hkdf::derive_machine_file_key(license_key, fingerprint);
-        let (pubkey, pem) = build_pem(LicenseScheme::Ed25519Sign, Some(*key));
+        let signing = TestKey::generate();
+        let pem = build_pem(
+            &signing,
+            &payload_json(None, &signing.kid()),
+            Some(enc_key()),
+            None,
+        );
 
-        // Correct fingerprint decrypts fine.
-        let machine = verify_at_issue_time(
-            &pem,
-            LicenseScheme::Ed25519Sign,
-            &pubkey,
-            Some(license_key),
-            Some(fingerprint),
-        )
-        .unwrap();
-        assert_eq!(machine.machine.attributes.fingerprint, "fp-abc123");
+        let machine =
+            verify_at_issue_time(&pem, &signing.public, Some(LICENSE_KEY), Some(FINGERPRINT))
+                .unwrap();
+        assert_eq!(machine.machine.attributes.fingerprint, FINGERPRINT);
 
         // Wrong fingerprint fails cleanly (wrong derived key -> AEAD tag
         // mismatch), not a panic or silent corruption.
-        let result = verify_at_issue_time(
-            &pem,
-            LicenseScheme::Ed25519Sign,
-            &pubkey,
-            Some(license_key),
-            Some("wrong-fingerprint"),
-        );
         assert!(matches!(
-            result,
-            Err(crate::error::CheckoutError::Crypto(
-                crate::error::CryptoError::DecryptionFailed
-            ))
+            verify_at_issue_time(
+                &pem,
+                &signing.public,
+                Some(LICENSE_KEY),
+                Some("wrong-fingerprint"),
+            ),
+            Err(CheckoutError::Crypto(CryptoError::DecryptionFailed))
         ));
     }
 
     #[test]
     fn an_encrypted_file_needs_both_the_licence_key_and_the_fingerprint() {
-        let key = crate::crypto::hkdf::derive_machine_file_key("lic-abc123", "fp-abc123");
-        let (pubkey, pem) = build_pem(LicenseScheme::Ed25519Sign, Some(*key));
+        let signing = TestKey::generate();
+        let pem = build_pem(
+            &signing,
+            &payload_json(None, &signing.kid()),
+            Some(enc_key()),
+            None,
+        );
 
         assert!(matches!(
-            verify_at_issue_time(
-                &pem,
-                LicenseScheme::Ed25519Sign,
-                &pubkey,
-                None,
-                Some("fp-abc123")
-            ),
-            Err(crate::error::CheckoutError::LicenseKeyMissing)
+            verify_at_issue_time(&pem, &signing.public, None, Some(FINGERPRINT)),
+            Err(CheckoutError::LicenseKeyMissing)
         ));
         assert!(matches!(
-            verify_at_issue_time(
-                &pem,
-                LicenseScheme::Ed25519Sign,
-                &pubkey,
-                Some("lic-abc123"),
-                None
-            ),
-            Err(crate::error::CheckoutError::FingerprintMissing)
+            verify_at_issue_time(&pem, &signing.public, Some(LICENSE_KEY), None),
+            Err(CheckoutError::FingerprintMissing)
         ));
     }
 
@@ -1297,15 +1007,13 @@ mod tests {
         // A single base64 blob of `nonce ‖ ciphertext ‖ tag` — what the
         // server's stale doc comment describes, and what every SDK
         // implemented. The server does not produce it, so it must not open.
-        let license_key = "lic-abc123";
-        let fingerprint = "fp-abc123";
-        let key = crate::crypto::hkdf::derive_machine_file_key(license_key, fingerprint);
-        let payload = representative_payload_json(None);
+        let signing = TestKey::generate();
+        let payload = payload_json(None, &signing.kid());
         let enc = {
             use aes_gcm::aead::Aead;
             use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
             use rand::{rngs::SysRng as AeadOsRng, TryRng as _};
-            let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(*key));
+            let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(enc_key()));
             let mut nonce_bytes = [0u8; NONCE_LEN];
             AeadOsRng
                 .try_fill_bytes(&mut nonce_bytes)
@@ -1317,26 +1025,17 @@ mod tests {
             out.extend_from_slice(&ciphertext_and_tag);
             B64.encode(&out)
         };
-        let (pubkey, sig_bytes) = sign_for_scheme(LicenseScheme::Ed25519Sign, &enc);
         let cert = serde_json::json!({
             "enc": enc,
-            "sig": B64.encode(&sig_bytes),
-            "alg": "aes-256-gcm+ed25519+v2",
+            "sig": B64.encode(signing.sign(Context::MachineFile, enc.as_bytes())),
+            "alg": ALG_AES,
         });
         let pem_body = B64.encode(serde_json::to_string(&cert).unwrap().as_bytes());
         let pem = format!("{PEM_HEADER}\n{pem_body}\n{PEM_FOOTER}");
 
         assert!(matches!(
-            verify_at_issue_time(
-                &pem,
-                LicenseScheme::Ed25519Sign,
-                &pubkey,
-                Some(license_key),
-                Some(fingerprint)
-            ),
-            Err(crate::error::CheckoutError::Crypto(
-                crate::error::CryptoError::DecryptionFailed
-            ))
+            verify_at_issue_time(&pem, &signing.public, Some(LICENSE_KEY), Some(FINGERPRINT)),
+            Err(CheckoutError::Crypto(CryptoError::DecryptionFailed))
         ));
     }
 
@@ -1345,35 +1044,29 @@ mod tests {
     #[test]
     fn an_expired_machine_file_is_refused_even_though_its_signature_is_valid() {
         let exp = ISSUED_AT + 3600;
-        let (pubkey, pem) = build_pem_with(LicenseScheme::Ed25519Sign, None, Some(exp));
-        let err = verify_machine_file_at(
-            &pem,
-            LicenseScheme::Ed25519Sign,
-            &pubkey,
+        let signing = TestKey::generate();
+        let pem = build_pem(
+            &signing,
+            &payload_json(Some(exp), &signing.kid()),
             None,
             None,
-            exp + 3600,
-        )
-        .unwrap_err();
-        assert!(matches!(
-            err,
-            crate::error::CheckoutError::Expired { exp: e } if e == exp
-        ));
+        );
+        let err =
+            verify_machine_file_at(&pem, &signing.public, None, None, exp + 3600).unwrap_err();
+        assert!(matches!(err, CheckoutError::Expired { exp: e } if e == exp));
     }
 
     #[test]
     fn a_machine_file_within_its_ttl_verifies() {
         let exp = ISSUED_AT + 3600;
-        let (pubkey, pem) = build_pem_with(LicenseScheme::Ed25519Sign, None, Some(exp));
-        let verified = verify_machine_file_at(
-            &pem,
-            LicenseScheme::Ed25519Sign,
-            &pubkey,
+        let signing = TestKey::generate();
+        let pem = build_pem(
+            &signing,
+            &payload_json(Some(exp), &signing.kid()),
             None,
             None,
-            exp - 60,
-        )
-        .unwrap();
+        );
+        let verified = verify_machine_file_at(&pem, &signing.public, None, None, exp - 60).unwrap();
         assert_eq!(verified.claims.exp, Some(exp));
     }
 
@@ -1382,26 +1075,24 @@ mod tests {
         // `check_out_machine.rs` sets `exp` to `ttl.map(..)`, so a checkout
         // made without a TTL genuinely produces a file with no expiry.
         // Absence is legitimate — not an error, and not "expired at the epoch".
-        let (pubkey, pem) = build_pem(LicenseScheme::Ed25519Sign, None);
-        let verified = verify_machine_file_at(
-            &pem,
-            LicenseScheme::Ed25519Sign,
-            &pubkey,
-            None,
-            None,
-            i64::MAX / 2,
-        )
-        .unwrap();
+        let signing = TestKey::generate();
+        let pem = plain_pem(&signing);
+        let verified =
+            verify_machine_file_at(&pem, &signing.public, None, None, i64::MAX / 2).unwrap();
         assert!(verified.claims.exp.is_none());
     }
 
     #[test]
     fn machine_file_expiry_uses_the_same_skew_tolerance_as_the_licence_file() {
         let exp = ISSUED_AT + 3600;
-        let (pubkey, pem) = build_pem_with(LicenseScheme::Ed25519Sign, None, Some(exp));
-        let at = |now| {
-            verify_machine_file_at(&pem, LicenseScheme::Ed25519Sign, &pubkey, None, None, now)
-        };
+        let signing = TestKey::generate();
+        let pem = build_pem(
+            &signing,
+            &payload_json(Some(exp), &signing.kid()),
+            None,
+            None,
+        );
+        let at = |now| verify_machine_file_at(&pem, &signing.public, None, None, now);
         let tolerance = crate::checkout::license_file::CLOCK_SKEW_TOLERANCE_SECS;
         assert_eq!(tolerance, 60, "the tolerance is seconds, not hours");
         assert!(at(exp + tolerance).is_ok());
@@ -1410,15 +1101,15 @@ mod tests {
 
     #[test]
     fn a_payload_without_a_meta_block_is_refused() {
-        // Format v2 always carries `meta`. A payload without one is either v1
-        // or forged; either way there is no `exp` to enforce, so accepting it
-        // would be the permanent-file problem again.
+        // Every file carries `meta`. A payload without one has no `exp` to
+        // enforce, so accepting it would be the permanent-file problem again.
+        let signing = TestKey::generate();
         let payload = serde_json::json!({
             "data": {
                 "type": "machines",
                 "id": "01926b3e-2222-7000-8000-000000000000",
                 "attributes": {
-                    "fingerprint": "fp-abc123", "cores": 4, "memory": null, "disk": null,
+                    "fingerprint": FINGERPRINT, "cores": 4, "memory": null, "disk": null,
                     "ip": null, "hostname": "host1", "platform": "linux", "name": null,
                     "heartbeat_status": "NOT_STARTED", "last_heartbeat_at": null,
                     "next_heartbeat_at": null, "last_check_out_at": null, "metadata": {},
@@ -1427,49 +1118,22 @@ mod tests {
             }
         })
         .to_string();
-        let enc = B64.encode(payload.as_bytes());
-        let (pubkey, sig_bytes) = sign_for_scheme(LicenseScheme::Ed25519Sign, &enc);
-        let cert = serde_json::json!({
-            "enc": enc,
-            "sig": B64.encode(&sig_bytes),
-            "alg": "base64+ed25519+v2",
-        });
-        let pem_body = B64.encode(serde_json::to_string(&cert).unwrap().as_bytes());
-        let pem = format!("{PEM_HEADER}\n{pem_body}\n{PEM_FOOTER}");
+        let pem = build_pem(&signing, &payload, None, None);
 
         assert!(matches!(
-            verify_at_issue_time(&pem, LicenseScheme::Ed25519Sign, &pubkey, None, None),
-            Err(crate::error::CheckoutError::InvalidJson(_))
+            verify_at_issue_time(&pem, &signing.public, None, None),
+            Err(CheckoutError::InvalidJson(_))
         ));
     }
 
     // ── rejections ───────────────────────────────────────────────────────
 
     #[test]
-    fn rsa_jwt_rs256_scheme_rejected_before_any_signature_attempt() {
-        // Build a file signed with a real (non-JWT) scheme, but ask
-        // verify_machine_file to treat it as JWT — proves rejection
-        // happens before parsing/verification, not as a side effect of a
-        // parse failure.
-        let (pubkey, pem) = build_pem(LicenseScheme::Ed25519Sign, None);
-        let result = verify_machine_file(&pem, LicenseScheme::Rsa2048JwtRs256, &pubkey, None, None);
-        assert!(matches!(
-            result,
-            Err(crate::error::CheckoutError::SchemeNotSupported)
-        ));
-    }
-
-    #[test]
     fn a_malformed_pem_envelope_is_refused() {
+        let signing = TestKey::generate();
         assert!(matches!(
-            verify_at_issue_time(
-                "not a pem",
-                LicenseScheme::Ed25519Sign,
-                &[0u8; 32],
-                None,
-                None
-            ),
-            Err(crate::error::CheckoutError::MalformedPem)
+            verify_at_issue_time("not a pem", &signing.public, None, None),
+            Err(CheckoutError::MalformedPem)
         ));
     }
 
@@ -1483,39 +1147,5 @@ mod tests {
     fn check_ttl_rejects_zero_and_over_max() {
         assert!(check_ttl(0).is_err());
         assert!(check_ttl(MAX_TTL_SECS + 1).is_err());
-    }
-
-    #[test]
-    fn alg_suffix_mismatch_is_rejected() {
-        // File genuinely signed+verifiable under Ed25519, but caller
-        // claims RSA-PKCS1 — the alg-suffix cross-check must catch this
-        // before any RSA verification is even attempted (a raw pubkey
-        // byte slice from an Ed25519 key isn't valid DER anyway, but
-        // the suffix check should short-circuit first with a clear error).
-        let (pubkey, pem) = build_pem(LicenseScheme::Ed25519Sign, None);
-        let result =
-            verify_at_issue_time(&pem, LicenseScheme::Rsa2048Pkcs1Sign, &pubkey, None, None);
-        assert!(matches!(
-            result,
-            Err(crate::error::CheckoutError::UnsupportedAlgorithm(_))
-        ));
-    }
-
-    #[test]
-    fn a_v1_alg_is_refused_outright() {
-        // `sig` covers `enc` alone, so stripping `+v2` leaves a file whose
-        // signature still verifies. Only the explicit marker check stops it.
-        let (pubkey, pem) = build_pem(LicenseScheme::Ed25519Sign, None);
-        let body: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
-        let mut cert: serde_json::Value =
-            serde_json::from_slice(&B64.decode(body.trim()).unwrap()).unwrap();
-        cert["alg"] = serde_json::json!("base64+ed25519");
-        let repacked = B64.encode(serde_json::to_string(&cert).unwrap().as_bytes());
-        let v1_pem = format!("{PEM_HEADER}\n{repacked}\n{PEM_FOOTER}");
-
-        assert!(matches!(
-            verify_at_issue_time(&v1_pem, LicenseScheme::Ed25519Sign, &pubkey, None, None),
-            Err(crate::error::CheckoutError::UnsupportedAlgorithm(ref a)) if a == "base64+ed25519"
-        ));
     }
 }

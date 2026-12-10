@@ -185,7 +185,7 @@ fn the_checkout_envelope_does_not_print_the_certificate() {
     // A plain `.lic` carries the licence key, only base64-encoded.
     let file: tamga::checkout::license_file::LicenseFile =
         serde_json::from_value(serde_json::json!({
-            "certificate": SECRET, "algorithm": "base64+ed25519+v2", "includes": [],
+            "certificate": SECRET, "algorithm": "base64+ml-dsa-87", "includes": [],
             "ttl": null, "expiry": null, "issued": "2026-01-01T00:00:00Z"
         }))
         .unwrap();

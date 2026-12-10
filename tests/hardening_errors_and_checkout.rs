@@ -1,5 +1,5 @@
 //! Server codes modelled as typed errors, the checkout `encrypt` default,
-//! `proof_v2` on the generate response, and the 422/401 classification.
+//! the `v3.` proof on the generate response, and the 422/401 classification.
 
 use tamga::transport::{AuthTransport, BasicAuth};
 use tamga::{Client, ClientConfig, TamgaError};
@@ -142,7 +142,7 @@ async fn json_checkout_helpers_default_to_encrypted_under_licence_key_auth() {
             "data": {
                 "id": LICENSE, "type": "license-files",
                 "attributes": {
-                    "certificate": "pem", "algorithm": "aes-256-gcm+ed25519+v2",
+                    "certificate": "pem", "algorithm": "aes-256-gcm+ml-dsa-87",
                     "includes": [], "ttl": 3600, "expiry": null,
                     "issued": "2026-01-01T00:00:00Z"
                 }
@@ -158,7 +158,7 @@ async fn json_checkout_helpers_default_to_encrypted_under_licence_key_auth() {
 }
 
 #[tokio::test]
-async fn generate_offline_proofs_returns_proof_v2_and_tolerates_its_absence() {
+async fn generate_offline_proofs_returns_the_v3_proof() {
     let machine = serde_json::json!({
         "type": "machines", "id": MACHINE,
         "attributes": {
@@ -169,36 +169,26 @@ async fn generate_offline_proofs_returns_proof_v2_and_tolerates_its_absence() {
             "created": "2026-01-01T00:00:00Z", "updated": "2026-01-01T00:00:00Z",
         }
     });
-    for (meta, expected_v2) in [
-        (
-            serde_json::json!({"proof": "v1x0.AAAA", "proof_v2": "v2.a.b"}),
-            Some("v2.a.b"),
-        ),
-        (serde_json::json!({"proof": "v1x0.AAAA"}), None),
-    ] {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path(format!(
-                "/v1/accounts/acc-123/machines/{MACHINE}/actions/generate-offline-proof"
-            )))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({ "data": machine, "meta": meta })),
-            )
-            .mount(&server)
-            .await;
-        let c = client(&server, AuthTransport::Bearer("t".into()));
-        let proofs = c
-            .generate_offline_proofs(MACHINE.parse().unwrap(), None)
-            .await
-            .unwrap();
-        assert_eq!(proofs.proof, "v1x0.AAAA");
-        assert_eq!(proofs.proof_v2.as_deref(), expected_v2);
-        // The old method still returns the v1 pair.
-        let (_, v1) = c
-            .generate_offline_proof(MACHINE.parse().unwrap(), None)
-            .await
-            .unwrap();
-        assert_eq!(v1, "v1x0.AAAA");
-    }
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/v1/accounts/acc-123/machines/{MACHINE}/actions/generate-offline-proof"
+        )))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "data": machine, "meta": {"proof": "v3.a.b"} })),
+        )
+        .mount(&server)
+        .await;
+    let c = client(&server, AuthTransport::Bearer("t".into()));
+    let proofs = c
+        .generate_offline_proofs(MACHINE.parse().unwrap(), None)
+        .await
+        .unwrap();
+    assert_eq!(proofs.proof, "v3.a.b");
+    let (_, proof) = c
+        .generate_offline_proof(MACHINE.parse().unwrap(), None)
+        .await
+        .unwrap();
+    assert_eq!(proof, "v3.a.b");
 }

@@ -4,10 +4,10 @@
 //!
 //! Module layout:
 //!
-//! - [`license_file`] — `.lic` parse + verify (format v2 only). Ed25519-only
-//!   signature (independent of the license's own `scheme`), HKDF-SHA256 key
-//!   derivation when encrypted, and enforcement of the signed `exp` claim.
-//! - [`key_set`] — [`key_set::SigningKeySet`], the trusted Ed25519 keys a
+//! - [`license_file`] — `.lic` parse + verify. ML-DSA-87
+//!   signature, HKDF-SHA256 key derivation when encrypted, and enforcement of
+//!   the signed `exp` claim.
+//! - [`key_set`] — [`key_set::SigningKeySet`], the trusted ML-DSA-87 keys a
 //!   file may have been signed by, indexed by `kid`. Verifying through one
 //!   separates "signed by a key I do not have" (a key set that predates a
 //!   rotation) from "signature does not verify" (a forgery); verifying
@@ -19,16 +19,15 @@
 //!   licence-state and entitlement requirements.
 //! - [`pair`] — [`pair::verify_license_and_machine`], the recommended single
 //!   entry point: both files, cross-checked against each other.
-//! - [`machine_file`] — `.mach` parse + verify (format v2 only). Signature
-//!   scheme taken from the license's `scheme` field
-//!   (Ed25519/RSA-PKCS1/RSA-PSS/ECDSA-P256; `RSA_2048_JWT_RS256` explicitly
-//!   rejected), HKDF-SHA256 key derivation when encrypted, and enforcement of
-//!   the same signed `exp` claim against the same
-//!   `CLOCK_SKEW_TOLERANCE_SECS`.
+//! - [`machine_file`] — `.mach` parse + verify. The same ML-DSA-87 /
+//!   SHA-384 signature as a licence file (no per-licence scheme to pass),
+//!   HKDF-SHA256 key derivation when encrypted, and enforcement of the same
+//!   signed `exp` claim against the same `CLOCK_SKEW_TOLERANCE_SECS`.
 //!
 //! Both formats share the same inner JSON shape once the PEM markers are
 //! stripped: `{ enc: String, sig: String, alg: String }`, base64-encoded as
-//! the PEM body, and both require the `+v2` marker on `alg`.
+//! the PEM body, and both require `alg` to be exactly
+//! `base64+ml-dsa-87` or `aes-256-gcm+ml-dsa-87`.
 //!
 //! They differ in how `enc` is laid out when encrypted. A `.lic` file's is a
 //! single base64 blob of `nonce ‖ ciphertext ‖ tag`; a `.mach` file's is

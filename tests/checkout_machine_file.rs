@@ -1,17 +1,12 @@
 //! Integration tests for machine checkout crypto, exercised through the HTTP
-//! client. Per-scheme
-//! signature/decryption coverage (all 4 supported schemes, JWT rejection,
-//! wrong-fingerprint rejection) lives in
+//! client. Signature/decryption coverage (wrong key, wrong fingerprint,
+//! refused `alg` values) lives in
 //! `src/checkout/machine_file.rs::tests` — these tests instead cover the
 //! `Client` methods themselves: request wiring, response parsing, and the
 //! client-side TTL pre-check short-circuiting before any round trip.
 
 use base64::Engine as _;
-use ed25519_dalek::{Signer, SigningKey};
-use rand::rngs::SysRng;
-use rand::TryRng;
 use tamga::checkout::machine_file::verify_machine_file;
-use tamga::models::policy::LicenseScheme;
 use tamga::transport::AuthTransport;
 use tamga::{Client, ClientConfig, TamgaError};
 use wiremock::matchers::{method, path};
@@ -19,12 +14,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 
-fn gen_keypair() -> ([u8; 32], SigningKey) {
-    let mut secret = [0u8; 32];
-    SysRng.try_fill_bytes(&mut secret).expect("OS entropy");
-    let signing_key = SigningKey::from_bytes(&secret);
-    (signing_key.verifying_key().to_bytes(), signing_key)
-}
+mod common;
+use common::{Signer1, ALG_PLAIN};
 
 fn representative_payload_json() -> String {
     serde_json::json!({
@@ -46,10 +37,10 @@ fn representative_payload_json() -> String {
     .to_string()
 }
 
-fn build_plain_pem(signing_key: &SigningKey) -> String {
+fn build_plain_pem(signer: &Signer1) -> String {
     let enc = B64.encode(representative_payload_json().as_bytes());
-    let sig = B64.encode(signing_key.sign(enc.as_bytes()).to_bytes());
-    let cert = serde_json::json!({ "enc": enc, "sig": sig, "alg": "base64+ed25519+v2" });
+    let sig = B64.encode(signer.sign(tamga::crypto::ml_dsa::Context::MachineFile, enc.as_bytes()));
+    let cert = serde_json::json!({ "enc": enc, "sig": sig, "alg": ALG_PLAIN });
     let pem_body = B64.encode(serde_json::to_string(&cert).unwrap().as_bytes());
     format!("-----BEGIN MACHINE FILE-----\n{pem_body}\n-----END MACHINE FILE-----")
 }
@@ -65,8 +56,9 @@ fn test_client(mock_server: &MockServer) -> Client {
 async fn check_out_machine_returns_raw_pem_verifiable_offline() {
     let mock_server = MockServer::start().await;
     let machine_id = uuid::Uuid::nil();
-    let (pubkey, signing_key) = gen_keypair();
-    let pem = build_plain_pem(&signing_key);
+    let signer = Signer1::new();
+    let pubkey = signer.public_key();
+    let pem = build_plain_pem(&signer);
 
     Mock::given(method("GET"))
         .and(path(format!(
@@ -83,14 +75,7 @@ async fn check_out_machine_returns_raw_pem_verifiable_offline() {
         .unwrap();
     assert_eq!(returned_pem, pem);
 
-    let machine = verify_machine_file(
-        &returned_pem,
-        LicenseScheme::Ed25519Sign,
-        &pubkey,
-        None,
-        None,
-    )
-    .unwrap();
+    let machine = verify_machine_file(&returned_pem, &pubkey, None, None).unwrap();
     assert_eq!(machine.attributes.fingerprint, "fp-abc123");
 }
 
@@ -98,8 +83,8 @@ async fn check_out_machine_returns_raw_pem_verifiable_offline() {
 async fn check_out_machine_json_parses_enveloped_resource() {
     let mock_server = MockServer::start().await;
     let machine_id = uuid::Uuid::nil();
-    let (_, signing_key) = gen_keypair();
-    let pem = build_plain_pem(&signing_key);
+    let signer = Signer1::new();
+    let pem = build_plain_pem(&signer);
 
     Mock::given(method("POST"))
         .and(path(format!(
@@ -111,7 +96,7 @@ async fn check_out_machine_json_parses_enveloped_resource() {
                 "id": "01926b3e-3333-7000-8000-000000000000",
                 "attributes": {
                     "certificate": pem,
-                    "algorithm": "base64+ed25519+v2",
+                    "algorithm": ALG_PLAIN,
                     "includes": [],
                     "ttl": null,
                     "expiry": null,
@@ -127,7 +112,7 @@ async fn check_out_machine_json_parses_enveloped_resource() {
         .check_out_machine_json(machine_id, false, None)
         .await
         .unwrap();
-    assert_eq!(file.attributes.algorithm, "base64+ed25519+v2");
+    assert_eq!(file.attributes.algorithm, ALG_PLAIN);
 }
 
 #[tokio::test]

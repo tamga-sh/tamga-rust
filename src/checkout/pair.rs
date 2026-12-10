@@ -37,9 +37,6 @@ pub struct VerifiedPair {
 ///   ([`CheckoutError::PolicyMismatch`]);
 /// - its fingerprint must be `fingerprint` ([`CheckoutError::FingerprintMismatch`]).
 ///
-/// Only Ed25519-signed machine files verify through a key set; see
-/// [`crate::checkout::machine_file::verify_machine_file_with_key_set`].
-///
 /// `now_unix` should come from a clock you trust.
 pub fn verify_license_and_machine_at(
     lic_pem: &str,

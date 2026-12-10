@@ -13,7 +13,7 @@
 //! resource in this crate — the server sets `id: k.kid`
 //! (`accounts/serializer.rs:123`), exactly the value an offline file's
 //! `kid` claim carries. So matching a file to its key needs no local hashing at
-//! all against this route's output; [`crate::crypto::ed25519::key_id`] exists
+//! all against this route's output; [`crate::crypto::ml_dsa::key_id`] exists
 //! for the other direction, where a caller has embedded a public key in the
 //! binary and never calls the API.
 //!
@@ -24,14 +24,11 @@
 //! Applying camelCase to the whole struct is as wrong as applying snake_case to
 //! all of it.
 //!
-//! **Ed25519 only, today.** Rotation is `rotate_ed25519` and inserts a literal
-//! `'ed25519'`; nothing writes another algorithm, and the account's RSA and
-//! ECDSA signing keys are neither published here nor rotated at all. A `.mach`
-//! file signed under an RSA or ECDSA scheme therefore has no entry here — and
-//! its `kid` claim names the account's *Ed25519* key regardless, because both
-//! checkout handlers compute it from `account.ed25519_public_key` whatever
-//! scheme actually signed the bytes (`check_out_machine.rs:125`). Treat `kid`
-//! as meaningful for Ed25519-signed files only.
+//! **ML-DSA-87 only.** Every key the server publishes has
+//! `algorithm: "ml_dsa_87"`, and the one active key signs every licence file,
+//! machine file, offline proof and validation reply. `publicKey` is the
+//! standard base64 of a 2614-byte SubjectPublicKeyInfo DER, and the `kid` is
+//! the first eight bytes of SHA-384 over those DER bytes.
 
 /// The `signing-keys` JSON:API resource: `{ id, type, attributes }`.
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -49,11 +46,11 @@ pub struct SigningKeyResource {
 /// Attributes of a [`SigningKeyResource`].
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct SigningKeyAttributes {
-    /// `"ed25519"` for every key the server publishes today — rotation only
-    /// ever mints Ed25519 keys. Left an open string rather than an enum so a
+    /// `"ml_dsa_87"` for every key the server publishes. Left an open
+    /// string rather than an enum so a
     /// future algorithm decodes instead of failing the whole response.
     pub algorithm: String,
-    /// The public half, standard base64 of the raw 32 bytes.
+    /// The public half, standard base64 of the 2614-byte SPKI DER.
     ///
     /// **Wire name `publicKey`** — the one camelCase field in an otherwise
     /// snake_case resource.
@@ -62,7 +59,9 @@ pub struct SigningKeyAttributes {
     /// `"active"` or `"retired"`. An account has at most one active key per
     /// algorithm; everything else it has ever signed with stays here as
     /// `"retired"` so old files keep verifying. Open string for the same
-    /// reason as `algorithm`.
+    /// reason as `algorithm`. Empty when the server omits it; only exactly
+    /// `"active"` makes a key live for signed validation replies.
+    #[serde(default)]
     pub status: String,
     /// When the key was created (wire name `created`).
     pub created: jiff::Timestamp,
@@ -83,8 +82,8 @@ mod tests {
             "type": "signing-keys",
             "id": "51643eac9777b63a",
             "attributes": {
-                "algorithm": "ed25519",
-                "publicKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                "algorithm": "ml_dsa_87",
+                "publicKey": "AAAA",
                 "status": "retired",
                 "created": "2026-01-01T00:00:00Z",
                 "retired": "2026-06-01T00:00:00Z",
@@ -104,8 +103,8 @@ mod tests {
             "type": "signing-keys",
             "id": "51643eac9777b63a",
             "attributes": {
-                "algorithm": "ed25519",
-                "publicKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                "algorithm": "ml_dsa_87",
+                "publicKey": "AAAA",
                 "status": "active",
                 "created": "2026-01-01T00:00:00Z",
             }
@@ -122,8 +121,8 @@ mod tests {
             "type": "signing-keys",
             "id": "51643eac9777b63a",
             "attributes": {
-                "algorithm": "ed25519",
-                "public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                "algorithm": "ml_dsa_87",
+                "public_key": "AAAA",
                 "status": "active",
                 "created": "2026-01-01T00:00:00Z",
             }

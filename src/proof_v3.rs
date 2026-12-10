@@ -1,34 +1,37 @@
-//! Offline proof v2: an Ed25519-signed, time-stamped statement about a
-//! licence and a machine (contract A6).
+//! Offline proof v3: an ML-DSA-87-signed, time-stamped statement about a
+//! licence and a machine.
 //!
 //! ```text
-//! proof_v2 = "v2." + b64url_nopad(payload_json) + "." + b64url_nopad(ed25519 signature)
+//! proof = "v3." + b64url_nopad(payload_json) + "." + b64url_nopad(4627-byte signature)
 //! ```
 //!
-//! The signature is over the ASCII bytes of the middle segment, so it is
-//! verified **before** anything is decoded. Unlike the deprecated `v1x0` proof
-//! ([`crate::proof::verify_offline_proof`]), which signs only
-//! `(account, machine, fingerprint, dataset)`, a v2 proof carries an issue
-//! time and the licence's product, policy and state, so a verifier can bound
-//! its age and bind it to a product.
+//! The signature is ML-DSA-87 (pure, FIPS 204 context string
+//! `tamga/offline-proof/v3`) over the ASCII bytes of the middle segment, so it
+//! is verified **before** anything is decoded. The payload
+//! carries an issue time and the licence's product, policy and state, so a
+//! verifier can bound the proof's age and bind it to a product. It is the only
+//! offline proof the server issues: the `v1x0.` RSA proof and the `v2.`
+//! Ed25519 proof (`meta.proof_v2`) are gone, and a proof with either prefix is
+//! [`crate::error::ProofError::MalformedProof`].
 //!
 //! A verified proof says the licence was not suspended when it was issued. It
 //! does not judge `license.expiry` or `license.status`: both are on
-//! [`VerifiedProofV2::license`] for the caller to check against a trusted clock
+//! [`VerifiedProofV3::license`] for the caller to check against a trusted clock
 //! if the application cares.
 //!
 //! The age bound comes from the proof's own `iat` and the `now` you pass, so
 //! supply a clock you trust. Put a fresh verifier nonce in `dataset` and
-//! require it back through [`ExpectedProofV2::dataset`]; otherwise a proof is
+//! require it back through [`ExpectedProofV3::dataset`]; otherwise a proof is
 //! replayable until `max_age` runs out.
 
 use base64::Engine as _;
 
 use crate::checkout::key_set::SigningKeySet;
-use crate::error::{CryptoError, ProofError};
+use crate::crypto::ml_dsa::Context;
+use crate::error::ProofError;
 
-const PROOF_V2_PREFIX: &str = "v2.";
-const PAYLOAD_VERSION: u64 = 2;
+const PROOF_PREFIX: &str = "v3.";
+const PAYLOAD_VERSION: u64 = 3;
 
 /// Tolerance for an `iat` ahead of the verifier's clock, in seconds.
 pub const IAT_FUTURE_TOLERANCE_SECS: i64 = 60;
@@ -47,7 +50,7 @@ pub enum MaxAge {
 
 /// What the verifier already knows and requires.
 #[derive(Debug, Clone)]
-pub struct ExpectedProofV2 {
+pub struct ExpectedProofV3 {
     /// The account the proof must belong to.
     pub account_id: uuid::Uuid,
     /// The machine the proof must be about.
@@ -80,9 +83,9 @@ pub struct ProofLicense {
     pub suspended: bool,
 }
 
-/// A verified v2 proof.
+/// A verified v3 proof.
 #[derive(Debug, Clone)]
-pub struct VerifiedProofV2 {
+pub struct VerifiedProofV3 {
     /// Issue time, Unix seconds.
     pub iat: i64,
     /// Key id the proof names.
@@ -121,22 +124,22 @@ struct MachineBlock {
     fingerprint: String,
 }
 
-/// Verifies a `v2.` offline proof (contract A6).
+/// Verifies a `v3.` offline proof.
 ///
 /// Steps, in order: format, signature over the payload segment, decode,
-/// `v == 2`, account / machine / fingerprint, optional licence and product,
+/// `v == 3`, account / machine / fingerprint, optional licence and product,
 /// suspension, `iat` not in the future, `max_age`, optional dataset equality.
 ///
 /// `now_unix` is the verifier's clock in Unix seconds.
-pub fn verify_offline_proof_v2(
+pub fn verify_offline_proof_v3(
     proof: &str,
     keys: &SigningKeySet,
-    expected: &ExpectedProofV2,
+    expected: &ExpectedProofV3,
     max_age: MaxAge,
     now_unix: i64,
-) -> Result<VerifiedProofV2, ProofError> {
+) -> Result<VerifiedProofV3, ProofError> {
     let rest = proof
-        .strip_prefix(PROOF_V2_PREFIX)
+        .strip_prefix(PROOF_PREFIX)
         .ok_or(ProofError::MalformedProof)?;
     let (payload_segment, signature_segment) =
         rest.split_once('.').ok_or(ProofError::MalformedProof)?;
@@ -147,14 +150,17 @@ pub fn verify_offline_proof_v2(
     let signature = B64URL
         .decode(signature_segment)
         .map_err(|_| ProofError::InvalidBase64)?;
-    if signature.len() != 64 {
-        return Err(CryptoError::InvalidSignature.into());
-    }
     if keys
-        .find_verifying_key(payload_segment.as_bytes(), &signature)?
+        .find_verifying_key(
+            Context::OfflineProof,
+            payload_segment.as_bytes(),
+            &signature,
+        )?
         .is_none()
     {
-        return Err(CryptoError::VerificationFailed.into());
+        return Err(ProofError::VerificationFailed {
+            trusted_kids: keys.kids().map(str::to_owned).collect(),
+        });
     }
 
     let payload_bytes = B64URL
@@ -174,7 +180,7 @@ pub fn verify_offline_proof_v2(
         }
     }
 
-    Ok(VerifiedProofV2 {
+    Ok(VerifiedProofV3 {
         iat: payload.iat,
         kid: payload.kid,
         account_id: payload.account.id,
@@ -185,7 +191,7 @@ pub fn verify_offline_proof_v2(
     })
 }
 
-fn check_binding(payload: &Payload, expected: &ExpectedProofV2) -> Result<(), ProofError> {
+fn check_binding(payload: &Payload, expected: &ExpectedProofV3) -> Result<(), ProofError> {
     if payload.account.id != expected.account_id {
         return Err(ProofError::ProofMismatch { field: "account" });
     }

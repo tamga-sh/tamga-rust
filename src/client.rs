@@ -940,8 +940,8 @@ impl Client {
     ///
     /// Fails with a `LICENSE_KEY_MISSING` API error if `encrypt: true` is
     /// requested for a machine whose license has no `key` set, or
-    /// `SCHEME_NOT_SUPPORTED` if the license's scheme is
-    /// `RSA_2048_JWT_RS256`.
+    /// `SCHEME_NOT_SUPPORTED` if the license's scheme is anything but
+    /// `ML_DSA_87_SIGN`.
     ///
     /// `encrypt` takes a `bool` or `None`. `None` means encrypted under
     /// licence-key auth and plain under any other credential. A licence-key
@@ -1318,13 +1318,10 @@ impl Client {
     /// `POST /machines/{machine_id}/actions/generate-offline-proof` —
     /// `dataset` defaults to `{}` if `None` (must be a JSON object; a
     /// non-object fails server-side with `422 DATASET_INVALID`). Returns
-    /// the updated machine resource plus the `"v1x0.<base64>"` proof
-    /// string.
-    ///
-    /// The `v1x0` proof is deprecated: it binds no time and no licence or
-    /// product, so a proof stays valid forever and is replayable. Use
-    /// [`Self::generate_offline_proofs`] and
-    /// [`crate::proof_v2::verify_offline_proof_v2`] instead.
+    /// the updated machine resource plus the `"v3.<payload>.<signature>"`
+    /// proof string (ML-DSA-87; the only proof the server issues).
+    /// Verify it offline with [`crate::proof_v3::verify_offline_proof_v3`],
+    /// and put a fresh verifier nonce in `dataset` so it cannot be replayed.
     ///
     /// ⚠️ **Never callable with a licence key**, same as
     /// [`Self::reset_heartbeat`]: this route is role-gated and a
@@ -1342,11 +1339,9 @@ impl Client {
         Ok((proofs.machine, proofs.proof))
     }
 
-    /// As [`Self::generate_offline_proof`], also returning the v2 proof.
-    ///
-    /// `proof_v2` is `None` against a server that predates it. Put a fresh
-    /// verifier nonce in `dataset` and check it with
-    /// [`crate::proof_v2::verify_offline_proof_v2`].
+    /// As [`Self::generate_offline_proof`], returning the proof in an
+    /// [`OfflineProofs`]. Put a fresh verifier nonce in `dataset` and check it
+    /// with [`crate::proof_v3::verify_offline_proof_v3`].
     pub async fn generate_offline_proofs(
         &self,
         machine_id: uuid::Uuid,
@@ -1355,8 +1350,6 @@ impl Client {
         #[derive(serde::Deserialize)]
         struct ProofMeta {
             proof: String,
-            #[serde(default)]
-            proof_v2: Option<String>,
         }
 
         let body = serde_json::json!({
@@ -1373,7 +1366,6 @@ impl Client {
         Ok(OfflineProofs {
             machine,
             proof: meta.proof,
-            proof_v2: meta.proof_v2,
         })
     }
 
@@ -2366,7 +2358,7 @@ impl Client {
 
     // ── Signing keys ─────────────────────────────────────────────────────
 
-    /// `GET /signing-keys` — every Ed25519 signing key the account has held,
+    /// `GET /signing-keys` — every ML-DSA-87 signing key the account has held,
     /// retired ones included.
     ///
     /// **Trust anchor.** A key set fetched at runtime is only trustworthy in a
@@ -2415,10 +2407,10 @@ impl Client {
     ///
     /// In a vendor backend this is one call, worth holding for the life of the
     /// process: a rotation adds a key rather than invalidating the ones already
-    /// there, and
-    /// [`crate::error::CheckoutError::UnknownSigningKey`] means the set predates
-    /// a rotation, so the backend fetches again. That remedy is for backends
-    /// only; a customer-side application ships a release instead.
+    /// there. If genuine files start failing with
+    /// [`crate::error::CheckoutError::VerificationFailed`] after a rotation,
+    /// the backend fetches again. That remedy is for backends only; a
+    /// customer-side application ships a release instead.
     ///
     /// Carries the same licence-key restriction as
     /// [`Self::list_signing_keys`].
@@ -2959,10 +2951,8 @@ pub struct UpdateMachineOptions {
 pub struct OfflineProofs {
     /// The machine, as the server read it when it signed the proof.
     pub machine: crate::models::machine::MachineResource,
-    /// The deprecated `v1x0.<RSA signature>` proof.
+    /// The `v3.<payload>.<signature>` proof.
     pub proof: String,
-    /// The `v2.<payload>.<signature>` proof; `None` from an older server.
-    pub proof_v2: Option<String>,
 }
 
 /// The successful outcome of [`Client::activate_machine_idempotent`].

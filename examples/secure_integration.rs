@@ -5,9 +5,13 @@
 //! ```bash
 //! TAMGA_ACCOUNT_ID=... TAMGA_HOST=api.tamga.sh TAMGA_PRODUCT_ID=... \
 //!     TAMGA_LICENSE_ID=... TAMGA_LICENSE_KEY=... TAMGA_MACHINE_ID=... \
-//!     TAMGA_FINGERPRINT=... TAMGA_ED25519_PUBKEYS_B64=KEY1,KEY2 \
+//!     TAMGA_FINGERPRINT=... TAMGA_ML_DSA_PUBKEY_B64=CURRENT \
+//!     TAMGA_ML_DSA_RETIRED_PUBKEYS_B64=OLD1,OLD2 \
 //!     cargo run --example secure_integration
 //! ```
+//!
+//! The keys are the account's ML-DSA-87 public keys (SPKI DER, base64): the
+//! active one, and the retired ones (optional, comma-separated).
 
 use tamga::checkout::key_set::SigningKeySet;
 use tamga::checkout::options::LicenseVerifyOptions;
@@ -27,9 +31,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let fingerprint = std::env::var("TAMGA_FINGERPRINT")?;
 
     // 1. Keys compiled into the build: current key plus every retired one.
-    //    Never fetched at runtime, never merged with fetched keys.
-    let keys_b64 = std::env::var("TAMGA_ED25519_PUBKEYS_B64")?;
-    let keys = SigningKeySet::from_public_keys(keys_b64.split(','))?;
+    //    Never fetched at runtime, never merged with fetched keys. Retired
+    //    keys verify old files, never a signed validation reply.
+    let retired_b64 = std::env::var("TAMGA_ML_DSA_RETIRED_PUBKEYS_B64").unwrap_or_default();
+    let keys = SigningKeySet::from_public_keys([std::env::var("TAMGA_ML_DSA_PUBKEY_B64")?])?
+        .with_retired_public_keys(retired_b64.split(',').filter(|key| !key.is_empty()))?;
 
     // 3. Product-pinned client, 4. signed validation replies (required).
     let config = ClientConfig::builder(account_id, host)

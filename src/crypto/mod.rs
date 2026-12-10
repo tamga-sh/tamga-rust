@@ -2,17 +2,17 @@
 //! knowledge. `src/checkout/` owns the PEM-envelope format and orchestrates
 //! calls into this module.
 //!
-//! This separation is what lets `tamga-c` re-export these primitives
-//! independently if a future C consumer wants raw verify functions without the
-//! full HTTP client.
+//! This separation is what lets a future C consumer re-export these primitives
+//! independently if it wants raw verify functions without the full HTTP
+//! client.
 //!
 //! Module layout:
 //!
-//! - [`ed25519`] — Ed25519 verify (license checkout signature + one of 4
-//!   machine checkout schemes).
-//! - [`rsa`] — RSA-PKCS1v1.5 / RSA-PSS verify via `aws-lc-rs` (**not** the
-//!   banned `rsa` crate — RUSTSEC-2023-0071, Marvin timing attack).
-//! - [`ecdsa`] — ECDSA P-256/SHA-256 verify.
+//! - [`ml_dsa`] — ML-DSA-87 (FIPS 204) verify with a per-format context
+//!   string, the only asymmetric signature Tamga produces or accepts, built on
+//!   aws-lc through `aws-lc-sys`: licence files, machine files, the `v3.`
+//!   offline proof and signed validation responses all use it. Also the `kid`
+//!   derivation.
 //! - [`aes_gcm`] — AES-256-GCM decrypt, shared by both checkout file formats.
 //! - [`hkdf`] — HKDF-SHA256 key derivation for both offline file types.
 //!   Licence files used a zero-pad transform before format v2; the module that
@@ -20,7 +20,5 @@
 //!   back into the weaker derivation.
 
 pub mod aes_gcm;
-pub mod ecdsa;
-pub mod ed25519;
 pub mod hkdf;
-pub mod rsa;
+pub mod ml_dsa;

@@ -3,9 +3,8 @@
 //!
 //! Contents:
 //!
-//! - `LicenseScheme`: `ED25519_SIGN`, `RSA_2048_PKCS1_SIGN`,
-//!   `RSA_2048_PKCS1_PSS_SIGN`, `ECDSA_P256_SIGN`, `RSA_2048_JWT_RS256`, plus
-//!   `None`/unset (legacy plain key string, unsigned).
+//! - `LicenseScheme`: `ML_DSA_87_SIGN`, the only signing scheme. An unset
+//!   scheme means the same thing; an unrecognised string is neither.
 //! - `OverageStrategy`: `NO_OVERAGE`, `ALLOW_1_25X_OVERAGE`,
 //!   `ALLOW_1_5X_OVERAGE`, `ALLOW_2X_OVERAGE`, `ALWAYS_ALLOW_OVERAGE`.
 //!   Multiplies the relevant `max_*` limit before comparing; applies to
@@ -78,48 +77,47 @@ pub const DEFAULT_HEARTBEAT_WINDOW_SECS: u64 = 600;
 /// ping is a missed deadline.
 pub const HEARTBEAT_INTERVAL_DIVISOR: u32 = 3;
 
-/// Signing scheme used for license/machine checkout files and (always,
-/// regardless of this value) machine offline proofs.
+/// Signing scheme of a policy or licence.
 ///
-/// The wire field (`license.scheme`/`policy.scheme`) is `Option<String>` —
-/// `None` or `""` means "legacy plain/unsigned key" and has **no**
-/// corresponding variant here. When generating a **machine** file the
-/// server defaults an unset scheme to [`LicenseScheme::Ed25519Sign`] on
-/// machine check-out; callers of
-/// [`crate::checkout::machine_file::verify_machine_file`] whose license
-/// has no `scheme` set must pass `Ed25519Sign` to match, not skip
-/// verification.
+/// There is exactly one: every licence file, machine file, offline proof and
+/// validation reply is signed with the account's ML-DSA-87 key, so
+/// the scheme selects nothing at verification time. The wire field
+/// (`license.scheme` / `policy.scheme`) stays `Option<String>`, and reading a
+/// resource never fails on its value; use [`LicenseScheme::resolve`] to
+/// interpret it.
+///
+/// Ed25519, ECDSA P-256/P-384 and every RSA scheme were removed server-side;
+/// the server answers `422 SCHEME_NOT_SUPPORTED` for any of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LicenseScheme {
-    /// Ed25519 signature. The machine-file default when a license has no
-    /// `scheme` set.
-    Ed25519Sign,
-    /// RSA-2048 PKCS#1 v1.5 / SHA-256.
-    Rsa2048Pkcs1Sign,
-    /// RSA-2048 PSS / SHA-256.
-    Rsa2048Pkcs1PssSign,
-    /// ECDSA P-256 / SHA-256 (ASN.1 DER signature).
-    EcdsaP256Sign,
-    /// RS256-signed JWT. **Not supported for machine file checkout** — the
-    /// server returns `422 SCHEME_NOT_SUPPORTED`; a verifier must reject
-    /// this scheme up front rather than attempt JWT parsing.
-    Rsa2048JwtRs256,
+    /// `ML_DSA_87_SIGN`: ML-DSA-87 (FIPS 204), 4627-byte signatures.
+    MlDsa87Sign,
 }
 
 impl LicenseScheme {
-    /// Parses the wire string (`license.scheme`/`policy.scheme`, when
-    /// `Some`). Returns `None` for an unrecognized string, mirroring the
-    /// server's own `LicenseScheme::from_str` — this crate has no
-    /// `Unknown` fallback variant for a scheme, since an unrecognized
-    /// signing algorithm can't be dispatched to any verifier.
+    /// Parses a wire string (`license.scheme`/`policy.scheme`, when `Some`).
+    /// Returns `None` for anything but `ML_DSA_87_SIGN` — including the
+    /// removed `ED25519_SIGN`, `ECDSA_P256_SIGN`, `ECDSA_P384_SIGN` and `RSA_*` values, which
+    /// are *unknown*, not "unsigned". To also give the unset case its meaning,
+    /// use [`LicenseScheme::resolve`].
     pub fn parse(s: &str) -> Option<Self> {
         match s {
-            "ED25519_SIGN" => Some(LicenseScheme::Ed25519Sign),
-            "RSA_2048_PKCS1_SIGN" => Some(LicenseScheme::Rsa2048Pkcs1Sign),
-            "RSA_2048_PKCS1_PSS_SIGN" => Some(LicenseScheme::Rsa2048Pkcs1PssSign),
-            "ECDSA_P256_SIGN" => Some(LicenseScheme::EcdsaP256Sign),
-            "RSA_2048_JWT_RS256" => Some(LicenseScheme::Rsa2048JwtRs256),
+            "ML_DSA_87_SIGN" => Some(LicenseScheme::MlDsa87Sign),
             _ => None,
+        }
+    }
+
+    /// The scheme a licence or policy's `scheme` field means.
+    ///
+    /// A missing or empty value means [`LicenseScheme::MlDsa87Sign`], the
+    /// server's only scheme. `None` comes back **only** for a non-empty string
+    /// this SDK does not recognise (a leftover removed scheme, or a future
+    /// one): that is an unknown scheme, never an unsigned legacy key, so do not
+    /// treat it as "no signature expected".
+    pub fn resolve(scheme: Option<&str>) -> Option<Self> {
+        match scheme {
+            None | Some("") => Some(LicenseScheme::MlDsa87Sign),
+            Some(other) => LicenseScheme::parse(other),
         }
     }
 }
@@ -129,33 +127,48 @@ mod license_scheme_tests {
     use super::*;
 
     #[test]
-    fn parses_all_5_known_wire_strings() {
+    fn parses_the_one_known_wire_string() {
         assert_eq!(
-            LicenseScheme::parse("ED25519_SIGN"),
-            Some(LicenseScheme::Ed25519Sign)
-        );
-        assert_eq!(
-            LicenseScheme::parse("RSA_2048_PKCS1_SIGN"),
-            Some(LicenseScheme::Rsa2048Pkcs1Sign)
-        );
-        assert_eq!(
-            LicenseScheme::parse("RSA_2048_PKCS1_PSS_SIGN"),
-            Some(LicenseScheme::Rsa2048Pkcs1PssSign)
-        );
-        assert_eq!(
-            LicenseScheme::parse("ECDSA_P256_SIGN"),
-            Some(LicenseScheme::EcdsaP256Sign)
-        );
-        assert_eq!(
-            LicenseScheme::parse("RSA_2048_JWT_RS256"),
-            Some(LicenseScheme::Rsa2048JwtRs256)
+            LicenseScheme::parse("ML_DSA_87_SIGN"),
+            Some(LicenseScheme::MlDsa87Sign)
         );
     }
 
     #[test]
-    fn rejects_unrecognized_scheme_string() {
-        assert_eq!(LicenseScheme::parse("BOGUS"), None);
-        assert_eq!(LicenseScheme::parse(""), None);
+    fn removed_and_unknown_schemes_do_not_parse() {
+        for removed in [
+            "ED25519_SIGN",
+            "ECDSA_P256_SIGN",
+            "ECDSA_P384_SIGN",
+            "RSA_2048_PKCS1_SIGN",
+            "RSA_2048_PKCS1_PSS_SIGN",
+            "RSA_2048_PKCS1_PSS",
+            "RSA_2048_JWT_RS256",
+            "BOGUS",
+            "",
+            "ml_dsa_87_sign",
+        ] {
+            assert_eq!(LicenseScheme::parse(removed), None, "{removed:?}");
+        }
+    }
+
+    #[test]
+    fn an_unset_scheme_means_ml_dsa_87_and_an_unknown_one_means_nothing() {
+        assert_eq!(
+            LicenseScheme::resolve(None),
+            Some(LicenseScheme::MlDsa87Sign)
+        );
+        assert_eq!(
+            LicenseScheme::resolve(Some("")),
+            Some(LicenseScheme::MlDsa87Sign)
+        );
+        assert_eq!(
+            LicenseScheme::resolve(Some("ML_DSA_87_SIGN")),
+            Some(LicenseScheme::MlDsa87Sign)
+        );
+        // Unknown is not "unsigned legacy".
+        assert_eq!(LicenseScheme::resolve(Some("ED25519_SIGN")), None);
+        assert_eq!(LicenseScheme::resolve(Some("SOMETHING_NEW")), None);
     }
 }
 
@@ -568,8 +581,9 @@ pub struct PolicyAttributes {
     pub strict: bool,
     /// Floating license flag (server-side semantics not yet SDK-relevant).
     pub floating: bool,
-    /// Signing scheme — see [`LicenseScheme`]. `None`/absent means legacy
-    /// plain/unsigned key.
+    /// Signing scheme — see [`LicenseScheme`]. `None`/absent means the same as
+    /// `ML_DSA_87_SIGN`. Kept as the raw string, so an unrecognised value
+    /// still deserialises.
     pub scheme: Option<String>,
     /// Whether checkout files are encrypted by default under this policy.
     pub encrypted: bool,

@@ -13,7 +13,6 @@ use tamga::checkout::machine_file::{
 use tamga::checkout::options::{LicenseVerifyOptions, MachineVerifyOptions};
 use tamga::checkout::pair::verify_license_and_machine_at;
 use tamga::error::CheckoutError;
-use tamga::models::policy::LicenseScheme;
 
 fn product() -> uuid::Uuid {
     PRODUCT_ID.parse().unwrap()
@@ -179,8 +178,8 @@ fn the_encryption_requirement_applies_after_the_signature_not_before() {
     .unwrap_err();
     assert!(
         matches!(
-            err,
-            CheckoutError::UnknownSigningKey { .. } | CheckoutError::Crypto(_)
+            &err,
+            CheckoutError::VerificationFailed { trusted_kids } if *trusted_kids == [signer.kid()]
         ),
         "{err:?}"
     );
@@ -394,7 +393,7 @@ fn the_old_entry_points_enforce_the_always_on_checks_too() {
         |p| p["data"]["attributes"]["suspended"] = true.into(),
         false,
     );
-    let pubkey: [u8; 32] = signer.signing.verifying_key().to_bytes();
+    let pubkey = signer.public_key();
     let err = tamga::checkout::license_file::verify_license_file_at(&pem, &pubkey, None, NOW)
         .unwrap_err();
     assert!(matches!(err, CheckoutError::LicenseSuspended(_)));
@@ -411,7 +410,7 @@ fn the_old_entry_points_enforce_the_always_on_checks_too() {
 #[test]
 fn single_key_options_entry_point_applies_options() {
     let signer = Signer1::new();
-    let pubkey: [u8; 32] = signer.signing.verifying_key().to_bytes();
+    let pubkey = signer.public_key();
     let pem = lic_with(&signer, |_| {}, false);
     let err = verify_license_file_with_options_at(
         &pem,
@@ -455,10 +454,9 @@ fn a_plain_machine_file_is_bound_to_its_fingerprint() {
 fn the_single_key_machine_entry_point_compares_the_fingerprint_too() {
     let signer = Signer1::new();
     let pem = build_mach(&signer, &machine_payload(&signer.kid()), false);
-    let pubkey = signer.signing.verifying_key().to_bytes();
+    let pubkey = signer.public_key();
     let err = verify_machine_file_with_options_at(
         &pem,
-        LicenseScheme::Ed25519Sign,
         &pubkey,
         None,
         Some("fp-another-machine"),
