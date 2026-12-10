@@ -928,12 +928,11 @@ fresh files, and generate fresh proofs, after the server upgrade.
   that failure from a host-header misconfiguration.
 - `tests/fixtures/ml-dsa/` holds the server's own ML-DSA-87 conformance
   vectors: a licence file, a machine file, certificates signed under the wrong
-  context, proofs and signed replies. Their licence and machine payloads carry
-  only some attributes, so those tests assert that every cryptographic gate
-  passes and the typed parse (or the machine id check) is what refuses them.
-  Full machine files written by the server's real encoder are in
-  `tests/fixtures/machine-file-ml-dsa/` and verify end to end; the rest of the
-  licence and machine coverage uses files built in-process.
+  context, proofs and signed replies. The licence and machine vectors carry
+  every attribute the server serializes and verify end to end. Machine files
+  written by the server's real encoder are in
+  `tests/fixtures/machine-file-ml-dsa/` and verify end to end too; the rest of
+  the licence and machine coverage uses files built in-process.
 
 ## Documentation
 

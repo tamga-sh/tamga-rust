@@ -1,5 +1,5 @@
 //! The Tamga API's ML-DSA-87 conformance vectors (`ml_dsa_vectors.json`), run
-//! through every verifier this crate has, plus the negative cases the
+//! end to end through every verifier this crate has, plus the negative cases the
 //! migration calls for: every `wrong_context` certificate, a genuine file of
 //! one kind handed to the verifier of the other (with and without a forged
 //! `BEGIN` label), tampered message, tampered signature, wrong key, a
@@ -98,14 +98,29 @@ struct Artefact {
     fingerprint: Option<String>,
 }
 
+/// The signed payload of a vector, parsed.
+fn payload(case: &serde_json::Value) -> serde_json::Value {
+    serde_json::from_str(case["payload_json"].as_str().unwrap()).unwrap()
+}
+
 fn artefacts(v: &serde_json::Value) -> Vec<Artefact> {
     let lic = &v["licence_file"];
+    // A plain file is compared with the licence key or fingerprint the caller
+    // holds, so the plain vectors are verified with the values they carry.
+    let plain_key = payload(&lic["plain"])["data"]["attributes"]["key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let fingerprint = payload(&v["machine_file"])["data"]["attributes"]["fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_string();
     vec![
         Artefact {
             name: "licence (plain)",
             pem: lic["plain"]["certificate"].as_str().unwrap().into(),
             kind: Kind::License,
-            license_key: None,
+            license_key: Some(plain_key),
             fingerprint: None,
         },
         Artefact {
@@ -120,7 +135,7 @@ fn artefacts(v: &serde_json::Value) -> Vec<Artefact> {
             pem: v["machine_file"]["certificate"].as_str().unwrap().into(),
             kind: Kind::Machine,
             license_key: None,
-            fingerprint: None,
+            fingerprint: Some(fingerprint),
         },
     ]
 }
@@ -166,20 +181,6 @@ impl Artefact {
     }
 }
 
-/// The vectors' payloads carry only the attributes the vector generator
-/// writes, so the typed parse after a successful verification may refuse
-/// them, and a machine payload without `policy_id` is refused by the id check
-/// that every machine verifier runs. Reaching one of exactly those errors (or
-/// success) proves the `alg`, the signature, the decryption and the expiry all
-/// passed; anything else is a failure earlier in the pipeline.
-fn passed_every_cryptographic_gate(outcome: &Result<(), CheckoutError>) -> bool {
-    match outcome {
-        Ok(()) => true,
-        Err(CheckoutError::InvalidJson(_)) => true,
-        Err(other) => other.to_string().contains("policy_id"),
-    }
-}
-
 fn is_signature_failure(outcome: &Result<(), CheckoutError>) -> bool {
     matches!(
         outcome,
@@ -217,17 +218,90 @@ fn the_vector_context_strings_are_the_ones_this_crate_uses() {
 // ── the vectors verify ──────────────────────────────────────────────────────
 
 #[test]
-fn every_licence_and_machine_vector_clears_every_cryptographic_gate() {
+fn every_licence_and_machine_vector_verifies_end_to_end() {
+    // The vectors carry every attribute the server serializes, so each one
+    // passes the whole verify path: alg, signature, decryption, payload shape,
+    // ids, licence key or fingerprint, iat/exp and licence state.
     let v = vectors();
     for a in artefacts(&v) {
         for outcome in a.run(&a.pem, &public_key(&v), &key_set(&v)) {
-            assert!(
-                passed_every_cryptographic_gate(&outcome),
-                "{}: {outcome:?}",
-                a.name
-            );
+            outcome.unwrap_or_else(|e| panic!("{}: {e:?}", a.name));
         }
     }
+}
+
+#[test]
+fn the_verified_vectors_carry_the_signed_ids_and_claims() {
+    let v = vectors();
+    let kid = v["key"]["kid"].as_str().unwrap();
+    let lic = &v["licence_file"];
+    for (case, key) in [
+        (
+            &lic["plain"],
+            payload(&lic["plain"])["data"]["attributes"]["key"].clone(),
+        ),
+        (&lic["encrypted"], lic["encrypted"]["license_key"].clone()),
+    ] {
+        let signed = payload(case);
+        let verified = verify_license_file_at(
+            case["certificate"].as_str().unwrap(),
+            &public_key(&v),
+            key.as_str(),
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(
+            verified.license.id.to_string(),
+            signed["data"]["id"].as_str().unwrap()
+        );
+        assert_eq!(verified.claims.kid, kid);
+        assert_eq!(verified.claims.jti, signed["meta"]["jti"].as_str().unwrap());
+        assert_eq!(verified.claims.exp, signed["meta"]["exp"].as_i64());
+    }
+
+    let signed = payload(&v["machine_file"]);
+    let attrs = &signed["data"]["attributes"];
+    let verified = verify_machine_file_at(
+        v["machine_file"]["certificate"].as_str().unwrap(),
+        &public_key(&v),
+        None,
+        attrs["fingerprint"].as_str(),
+        NOW,
+    )
+    .unwrap();
+    let id = |value: &serde_json::Value| value.as_str().unwrap().parse::<uuid::Uuid>().unwrap();
+    assert_eq!(verified.machine.id, id(&signed["data"]["id"]));
+    assert_eq!(
+        verified.machine.attributes.license_id,
+        Some(id(&attrs["license_id"]))
+    );
+    assert_eq!(
+        verified.machine.attributes.policy_id,
+        Some(id(&attrs["policy_id"]))
+    );
+    assert_eq!(verified.claims.kid, kid);
+    assert_eq!(verified.claims.jti, signed["meta"]["jti"].as_str().unwrap());
+}
+
+#[test]
+fn the_plain_vectors_are_bound_to_the_key_and_fingerprint_held() {
+    let v = vectors();
+    let lic = v["licence_file"]["plain"]["certificate"].as_str().unwrap();
+    assert!(matches!(
+        verify_license_file_at(lic, &public_key(&v), Some("ANOTHER-KEY"), NOW),
+        Err(CheckoutError::LicenseKeyMismatch)
+    ));
+    let mach = v["machine_file"]["certificate"].as_str().unwrap();
+    assert!(matches!(
+        verify_machine_file_at(
+            mach,
+            &public_key(&v),
+            None,
+            Some("another-fingerprint"),
+            NOW
+        ),
+        Err(CheckoutError::FingerprintMismatch)
+    ));
 }
 
 #[test]
@@ -633,6 +707,6 @@ fn the_vector_key_re_signs_a_modified_file_that_then_verifies() {
         cert["enc"] = enc.into();
     });
     for outcome in a.run(&pem, &public_key(&v), &key_set(&v)) {
-        assert!(passed_every_cryptographic_gate(&outcome), "{outcome:?}");
+        outcome.unwrap_or_else(|e| panic!("re-signed file: {e:?}"));
     }
 }

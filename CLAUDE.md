@@ -520,9 +520,9 @@ is no byte-exact JSON re-serialisation to get right on the verifier side. The co
   a committed one. `tests/ml_dsa_vectors.rs` runs the licence/machine vectors, every `wrong_context`
   certificate, the cross-kind cases and the other negative cases; `tests/machine_file_fixtures.rs`
   runs the server's machine files end to end; `tests/proof_v3.rs` and `tests/response_signing.rs`
-  run every proof and reply case. The vectors' licence and machine payloads carry only some
-  attributes, so those tests assert the typed parse (or the machine id check) is what refuses them,
-  after `alg`, signature, decryption and expiry passed.
+  run every proof and reply case. The licence and machine vectors carry every attribute the server
+  serializes, so they must pass the whole verify path (pass the plain licence's key and the machine's
+  fingerprint: a plain file is compared with what the caller holds).
 - **`src/crypto/`, `src/checkout/` and `src/proof_v3.rs` require a `security-reviewer` pass before
   merge.** Do not batch multiple crypto areas into one PR; each covers materially different
   primitives.

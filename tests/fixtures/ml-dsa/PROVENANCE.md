@@ -12,7 +12,7 @@ asserted against by the server's own test suite:
 Generator: `tests/fixtures/generate_ml_dsa_vectors.py` in that repository
 (Python `cryptography` 48 or later, an implementation independent of the
 aws-lc the server and this crate use). Source: branch
-`feat/p384-signing-migration`, commit `3551a92`, the release that made
+`feat/p384-signing-migration`, commit `908f22c`, the release that made
 ML-DSA-87 (FIPS 204, with a context string per format) the only signature.
 
 `ml_dsa_vectors.json`'s `wrong_context` set holds three certificates, two
