@@ -5,9 +5,11 @@
 //! ```bash
 //! TAMGA_ACCOUNT_ID=... TAMGA_HOST=api.tamga.sh TAMGA_PRODUCT_ID=... \
 //!     TAMGA_LICENSE_ID=... TAMGA_LICENSE_KEY=... TAMGA_MACHINE_ID=... \
-//!     TAMGA_FINGERPRINT=... TAMGA_ED25519_PUBKEYS_B64=KEY1,KEY2 \
+//!     TAMGA_FINGERPRINT=... TAMGA_ML_DSA_PUBKEYS_B64=KEY1,KEY2 \
 //!     cargo run --example secure_integration
 //! ```
+//!
+//! The keys are the account's ML-DSA-87 public keys (SPKI DER, base64).
 
 use tamga::checkout::key_set::SigningKeySet;
 use tamga::checkout::options::LicenseVerifyOptions;
@@ -28,7 +30,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 1. Keys compiled into the build: current key plus every retired one.
     //    Never fetched at runtime, never merged with fetched keys.
-    let keys_b64 = std::env::var("TAMGA_ED25519_PUBKEYS_B64")?;
+    let keys_b64 = std::env::var("TAMGA_ML_DSA_PUBKEYS_B64")?;
     let keys = SigningKeySet::from_public_keys(keys_b64.split(','))?;
 
     // 3. Product-pinned client, 4. signed validation replies (required).

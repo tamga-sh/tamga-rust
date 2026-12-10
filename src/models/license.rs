@@ -59,9 +59,9 @@ pub struct LicenseAttributes {
     pub suspended: bool,
     /// Whether checkout/download of this license's key is protected.
     pub protected: bool,
-    /// Signing scheme for checkout files — see
-    /// [`crate::models::policy::LicenseScheme`]. `None` means a legacy
-    /// plain/unsigned key.
+    /// Signing scheme — see [`crate::models::policy::LicenseScheme`]. `None`
+    /// means `ML_DSA_87_SIGN`. Kept as the raw string, so an unrecognised
+    /// value still deserialises.
     pub scheme: Option<String>,
     /// Whether checkout files for this license are encrypted by default.
     pub encrypted: bool,

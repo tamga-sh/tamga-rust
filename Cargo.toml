@@ -55,11 +55,14 @@ jiff = { version = "1", default-features = false, features = ["std", "serde"] }
 uuid = { version = "1", features = ["v7", "serde"] }
 
 # --- Crypto ---
-ed25519-dalek = "3"
-# RSA-PKCS1v1.5 / RSA-PSS. Deliberately NOT the `rsa` crate — RUSTSEC-2023-0071
-# (Marvin timing attack) is unpatched; `aws-lc-rs` is used instead and the `rsa`
-# crate is banned outright via deny.toml `bans.deny`.
-aws-lc-rs = "1"
+# ML-DSA-87 (FIPS 204) verification with a context string. aws-lc-rs's safe API
+# verifies with an empty context only, so `src/crypto/ml_dsa.rs` calls aws-lc
+# through its sys crate, the same functions the Tamga API signs with. 0.47 is the
+# version aws-lc-rs 1.19 links.
+# No `rsa` crate (RUSTSEC-2023-0071), banned in deny.toml.
+aws-lc-sys = { version = "0.47", default-features = false }
+# CSPRNG for the signed-response nonce. Already in the tree through aes-gcm.
+getrandom = "0.4"
 aes-gcm = "0.11"
 hkdf = "0.13"
 sha2 = "0.11"
@@ -70,7 +73,7 @@ sha2 = "0.11"
 # dependency of crates like aes-gcm itself.
 zeroize = "1.9"
 # Constant-time comparison of the licence key a plain `.lic` carries with the one the
-# caller holds. Already in the tree through ed25519-dalek.
+# caller holds.
 subtle = "2"
 
 # --- Hardware fingerprint platform bindings (target-gated, behind the feature) ---
@@ -110,8 +113,8 @@ tokio = { version = "1", features = ["test-util", "macros", "rt-multi-thread"] }
 wiremock = "0.6"
 proptest = "1"
 insta = { version = "1", features = ["json"] }
-# Test-only: generating fresh Ed25519 keypairs for crypto unit tests
-# (production code only ever verifies, never generates, keys).
+# Test-only: random AES-GCM nonces for the self-built offline files in the unit
+# tests (production code only ever decrypts).
 rand = { version = "0.10", default-features = false, features = ["sys_rng"] }
 
 # macOS: incremental caches and unpacked split-debuginfo grew target/ to hundreds of GB

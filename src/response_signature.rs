@@ -1,24 +1,43 @@
-//! Signed validation responses: an RFC 9421 subset, Ed25519 only.
+//! Signed validation responses: an RFC 9421 subset, ML-DSA-87 only, carried
+//! in the response body.
 //!
 //! The server signs the reply to the three validation endpoints when the
-//! request carries `Tamga-Accept-Signature: algorithm="ed25519"; nonce="<n>"`.
-//! Configure it with [`ResponseSigning`] on [`crate::ClientConfig`]; the client
-//! then sends the header with a fresh nonce on every validation call and
-//! verifies the reply before returning it. [`verify_response_signature`] is the
-//! same check as a standalone function.
+//! request carries `Tamga-Accept-Signature: algorithm="ml-dsa-87"; nonce="<n>"`.
+//! A signed `2xx` reply keeps its status but its body becomes an envelope that
+//! has nothing but `meta.signed`:
 //!
-//! A reply that fails is an error ([`ResponseSignatureError`]); its verdict is
-//! never returned. The local clock plays no part: freshness is the distance
-//! between the signed `created` parameter and the signed `meta.ts`.
+//! ```json
+//! {"meta":{"signed":{"body":"<std-base64 of the original body>",
+//!   "content_digest":"sha-512=:...:","signature_input":"sig1=(...);...","signature":"sig1=:...:"}}}
+//! ```
+//!
+//! The last three values are the RFC 9421 `Content-Digest`, `Signature-Input`
+//! and `Signature` field values; they travel in the body because a 4627-byte
+//! signature does not fit a reverse proxy's default response-header buffer.
+//! No signature headers exist. The signature is ML-DSA-87 with the FIPS 204
+//! context string `tamga/validation-response/v1`.
+//!
+//! Configure it with [`ResponseSigning`] on [`crate::ClientConfig`]; the client
+//! then sends the header with a fresh nonce on every validation call, verifies
+//! the envelope, and hands the endpoint's original body (decoded from
+//! `meta.signed.body`) to the rest of the program. [`verify_response_signature`]
+//! is the same check as a standalone function.
+//!
+//! A reply that fails is an error ([`ResponseSignatureError`]); neither its
+//! verdict nor the unverified inner body is ever returned. The local clock
+//! plays no part: freshness is the distance between the signed `created`
+//! parameter and the signed body's `ts`.
 
 use base64::Engine as _;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha512};
 use std::sync::Arc;
 
 use crate::checkout::key_set::SigningKeySet;
+use crate::crypto::ml_dsa::Context;
 
 /// Largest accepted distance between the signature's `created` and the signed
-/// body's `meta.ts`, in seconds.
+/// body's `ts` (`meta.ts`, or the top-level `ts` of quick-validate), in
+/// seconds.
 pub const MAX_CREATED_TS_SKEW_SECS: i64 = 60;
 
 /// A replaceable nonce generator. `RefUnwindSafe` keeps [`ResponseSigning`] (and
@@ -31,13 +50,13 @@ const NONCE_MAX_LEN: usize = 64;
 const KID_LEN: usize = 16;
 const CREATED_MAX_DIGITS: usize = 12;
 
-/// `Signature-Input` up to `created=`, for a request that had no body.
+/// `signature_input` up to `created=`, for a request that had no body.
 const INPUT_PREFIX_NO_BODY: &str =
     "sig1=(\"@status\" \"content-digest\" \"@method\";req \"@path\";req);created=";
 /// The same for a request that had a body: it adds `"content-digest";req`.
 const INPUT_PREFIX_WITH_BODY: &str = "sig1=(\"@status\" \"content-digest\" \"@method\";req \"@path\";req \"content-digest\";req);created=";
 const KEYID_MARKER: &str = ";keyid=\"";
-const ALG_AND_NONCE_MARKER: &str = "\";alg=\"ed25519\";nonce=\"";
+const ALG_AND_NONCE_MARKER: &str = "\";alg=\"ml-dsa-87\";nonce=\"";
 
 /// Request header that asks the server to sign a validation reply.
 pub(crate) const ACCEPT_SIGNATURE_HEADER: &str = "Tamga-Accept-Signature";
@@ -48,10 +67,10 @@ pub(crate) const ACCEPT_SIGNATURE_HEADER: &str = "Tamga-Accept-Signature";
 /// `RESPONSE_SIGNATURE_MISSING`; see [`ResponseSignatureError::code`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ResponseSignatureError {
-    /// The signature headers were absent and `require` was set.
+    /// The `2xx` reply was not a signed envelope and `require` was set.
     #[error("the server did not sign the validation response (RESPONSE_SIGNATURE_MISSING)")]
     Missing,
-    /// The signature headers were present but the reply does not verify.
+    /// The reply is (or claims to be) a signed envelope but does not verify.
     /// `reason` names the failed step and never contains response data.
     #[error("validation response signature is invalid: {reason} (RESPONSE_SIGNATURE_INVALID)")]
     Invalid {
@@ -81,18 +100,19 @@ fn invalid(reason: &'static str) -> ResponseSignatureError {
 /// `quick_validate`, and so the validate step of `activate_machine`) sends
 /// `Tamga-Accept-Signature` and verifies the reply against `key_set`.
 ///
-/// `key_set` must be the account's Ed25519 key set, compiled into your build
+/// `key_set` must be the account's ML-DSA-87 key set, compiled into your build
 /// (see [`SigningKeySet::from_public_keys`]); a key set fetched at runtime
 /// from the server being verified proves nothing.
 #[derive(Clone)]
 pub struct ResponseSigning {
     /// Keys a reply may be signed by.
     pub key_set: SigningKeySet,
-    /// Fail with [`ResponseSignatureError::Missing`] when the reply carries no
-    /// signature. When `false`, an unsigned reply passes through unverified
-    /// (a server that predates response signing), while a reply that *is*
-    /// signed is always verified. Set it to `true`: with `false`, anyone who
-    /// can strip headers can downgrade verification away.
+    /// Fail with [`ResponseSignatureError::Missing`] when a `2xx` reply is not
+    /// a signed envelope. When `false`, an unsigned reply passes through
+    /// unverified (a server that predates response signing), while a reply
+    /// that claims to be signed ([`is_signed_envelope`]) is always verified.
+    /// Set it to `true` once the server is upgraded: with `false`, anyone who
+    /// can rewrite the body can downgrade verification away.
     pub require: bool,
     nonce_source: Option<Arc<NonceSource>>,
 }
@@ -139,7 +159,7 @@ impl ResponseSigning {
 
 fn generate_nonce() -> Result<String, ResponseSignatureError> {
     let mut bytes = [0u8; NONCE_BYTES];
-    aws_lc_rs::rand::fill(&mut bytes).map_err(|_| ResponseSignatureError::Invalid {
+    getrandom::fill(&mut bytes).map_err(|_| ResponseSignatureError::Invalid {
         reason: "the operating system random number generator failed",
     })?;
     Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
@@ -147,34 +167,69 @@ fn generate_nonce() -> Result<String, ResponseSignatureError> {
 
 /// The `Tamga-Accept-Signature` header value for `nonce`.
 pub(crate) fn accept_signature_value(nonce: &str) -> String {
-    format!("algorithm=\"ed25519\"; nonce=\"{nonce}\"")
-}
-
-/// What the three signature headers of a reply carried, as raw text.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SignatureHeaders<'a> {
-    /// `Content-Digest`.
-    pub content_digest: Option<&'a str>,
-    /// `Signature-Input`.
-    pub signature_input: Option<&'a str>,
-    /// `Signature`.
-    pub signature: Option<&'a str>,
-}
-
-impl SignatureHeaders<'_> {
-    /// Whether the reply carried none of the three headers.
-    pub fn is_absent(&self) -> bool {
-        self.content_digest.is_none() && self.signature_input.is_none() && self.signature.is_none()
-    }
+    format!("algorithm=\"ml-dsa-87\"; nonce=\"{nonce}\"")
 }
 
 /// The result of a successful [`verify_response_signature`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VerifiedResponseSignature {
+#[derive(Clone, PartialEq, Eq)]
+pub struct VerifiedResponse {
+    /// The endpoint's original response body, decoded from `meta.signed.body`.
+    /// This, not the envelope, is what the caller reads.
+    pub body: Vec<u8>,
     /// The signature's `created` parameter, Unix seconds.
     pub created: i64,
-    /// The `kid` of the key the signature named.
+    /// The `kid` of the key that signed the reply.
     pub kid: String,
+}
+
+impl std::fmt::Debug for VerifiedResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The body is a licence resource, licence key included.
+        f.debug_struct("VerifiedResponse")
+            .field("body_len", &self.body.len())
+            .field("created", &self.created)
+            .field("kid", &self.kid)
+            .finish()
+    }
+}
+
+/// `{"meta":{"signed":{...}}}` and nothing else. `deny_unknown_fields` refuses
+/// any extra member at every level, and serde's derived visitor refuses a
+/// duplicated key, so a relay cannot put an unsigned `data` or `meta.valid`
+/// beside a genuine envelope.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Envelope {
+    meta: EnvelopeMeta,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnvelopeMeta {
+    signed: SignedParts,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignedParts {
+    body: String,
+    content_digest: String,
+    signature_input: String,
+    signature: String,
+}
+
+/// Whether a reply body is (or claims to be) a signed envelope: a JSON object
+/// whose `meta` member is an object with a `signed` member.
+///
+/// A body that claims it is held to the strict envelope rules by
+/// [`verify_response_signature`]; a body that does not is an unsigned reply,
+/// which [`ResponseSigning::require`] decides about. The client uses exactly
+/// this test.
+pub fn is_signed_envelope(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| value.get("meta")?.get("signed").map(|_| ()))
+        .is_some()
 }
 
 struct SignatureParams<'a> {
@@ -185,11 +240,13 @@ struct SignatureParams<'a> {
     raw: &'a str,
 }
 
-/// Strict parse of `Signature-Input`; anything else is refused.
+/// Strict, whole-string parse of `signature_input`; anything else is refused.
 ///
-/// The form is chosen by what the SDK sent, never by what the reply claims:
-/// a request with a body gets the 5-component form, a request without one the
-/// 4-component form, and the other form is refused.
+/// Equivalent to a full match of the contract's regular expression (ASCII
+/// digits only, lower-case hex `kid`, nonce `[A-Za-z0-9_-]{16,64}`, nothing
+/// after the closing quote). The form is chosen by what the SDK sent, never by
+/// what the reply claims: a request with a body gets the 5-component form, a
+/// request without one the 4-component form, and the other form is refused.
 fn parse_signature_input(input: &str, request_had_body: bool) -> Option<SignatureParams<'_>> {
     let prefix = if request_had_body {
         INPUT_PREFIX_WITH_BODY
@@ -225,20 +282,20 @@ fn parse_signature_input(input: &str, request_had_body: bool) -> Option<Signatur
     })
 }
 
-/// `sig1=:<std-base64>:` to the 64 raw signature bytes.
-fn parse_signature_header(header: &str) -> Option<Vec<u8>> {
-    let encoded = header.strip_prefix("sig1=:")?.strip_suffix(':')?;
+/// `sig1=:<std-base64>:` to the 4627 raw signature bytes.
+fn parse_signature_value(value: &str) -> Option<Vec<u8>> {
+    let encoded = value.strip_prefix("sig1=:")?.strip_suffix(':')?;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(encoded)
         .ok()?;
-    (bytes.len() == 64).then_some(bytes)
+    (bytes.len() == crate::crypto::ml_dsa::SIGNATURE_LEN).then_some(bytes)
 }
 
-/// `sha-256=:<std-base64(SHA-256(bytes))>:`, the `Content-Digest` field value.
+/// `sha-512=:<std-base64(SHA-512(bytes))>:`, the `Content-Digest` field value.
 pub fn content_digest_of(body: &[u8]) -> String {
-    let digest = Sha256::digest(body);
+    let digest = Sha512::digest(body);
     format!(
-        "sha-256=:{}:",
+        "sha-512=:{}:",
         base64::engine::general_purpose::STANDARD.encode(digest)
     )
 }
@@ -262,16 +319,22 @@ fn body_timestamp(body: &[u8]) -> Option<i64> {
     ts.parse::<jiff::Timestamp>().ok().map(|t| t.as_second())
 }
 
-/// Verifies a signed validation reply (contract A5).
+/// Verifies a signed validation reply and returns the original body it
+/// carries.
 ///
 /// `expected_nonce` is the nonce this request sent, `method` its HTTP method
-/// and `requested_path` the path it actually requested. `request_body` is the
-/// exact byte string the request carried (`None` or empty when it had none):
-/// the reply must be bound to it, and its digest is recomputed here, never
-/// read from the reply. `status` and `body` are the reply's. Steps run in the
-/// order the contract lists them, and the body is parsed only after the
-/// signature has verified.
-#[allow(clippy::too_many_arguments)]
+/// and `requested_path` the path it actually requested (raw, as put on the
+/// wire). `request_body` is the exact byte string the request carried (`None`
+/// or empty when it had none): the reply must be bound to it, and its digest is
+/// recomputed here, never read from the reply. `status` is the reply's status
+/// and `response_body` its (decompressed) body, the envelope.
+///
+/// Steps, in the contract's order: strict envelope parse and base64 decode of
+/// `body`; the `signature_input` form this request calls for; nonce;
+/// `content_digest`; the signature base, built from this request; a 4627-byte
+/// signature verified with **the key whose `kid` equals `keyid` only** (no
+/// fallback to the other keys of the set); and `|created − ts| ≤ 60 s`. The
+/// inner body is parsed only after the signature has verified.
 pub fn verify_response_signature(
     keys: &SigningKeySet,
     expected_nonce: &str,
@@ -279,29 +342,26 @@ pub fn verify_response_signature(
     requested_path: &str,
     request_body: Option<&[u8]>,
     status: u16,
-    headers: SignatureHeaders<'_>,
-    body: &[u8],
-) -> Result<VerifiedResponseSignature, ResponseSignatureError> {
-    let (Some(digest_header), Some(input_header), Some(signature_header)) = (
-        headers.content_digest,
-        headers.signature_input,
-        headers.signature,
-    ) else {
-        return Err(invalid("a signature header is missing"));
-    };
+    response_body: &[u8],
+) -> Result<VerifiedResponse, ResponseSignatureError> {
+    let signed = serde_json::from_slice::<Envelope>(response_body)
+        .map_err(|_| invalid("the body is not exactly a meta.signed envelope"))?
+        .meta
+        .signed;
+    let body = base64::engine::general_purpose::STANDARD
+        .decode(&signed.body)
+        .map_err(|_| invalid("meta.signed.body is not standard base64"))?;
 
     let request_body = request_body.filter(|bytes| !bytes.is_empty());
-    let params = parse_signature_input(input_header, request_body.is_some())
-        .ok_or_else(|| invalid("Signature-Input is not the form this request calls for"))?;
+    let params = parse_signature_input(&signed.signature_input, request_body.is_some())
+        .ok_or_else(|| invalid("signature_input is not the form this request calls for"))?;
     if params.nonce != expected_nonce {
         return Err(invalid("nonce does not match the request"));
     }
-    if digest_header != content_digest_of(body) {
-        return Err(invalid("Content-Digest does not match the body"));
+    if signed.content_digest != content_digest_of(&body) {
+        return Err(invalid("content_digest does not match the body"));
     }
     let path = signed_path(requested_path).ok_or_else(|| invalid("request path has no /v1/"))?;
-    let signature =
-        parse_signature_header(signature_header).ok_or_else(|| invalid("malformed Signature"))?;
 
     // Built from this SDK's own request, never from the reply: the request
     // digest is recomputed from the bytes that were sent.
@@ -309,31 +369,36 @@ pub fn verify_response_signature(
         .map(|bytes| format!("\n\"content-digest\";req: {}", content_digest_of(bytes)))
         .unwrap_or_default();
     let base = format!(
-        "\"@status\": {status}\n\"content-digest\": {digest_header}\n\"@method\";req: {}\n\"@path\";req: {path}{request_line}\n\"@signature-params\": {}",
+        "\"@status\": {status}\n\"content-digest\": {}\n\"@method\";req: {}\n\"@path\";req: {path}{request_line}\n\"@signature-params\": {}",
+        signed.content_digest,
         method.to_ascii_uppercase(),
         params.raw,
     );
-    if !signature_verifies(keys, params.kid, base.as_bytes(), &signature) {
+    let signature = parse_signature_value(&signed.signature)
+        .ok_or_else(|| invalid("signature is not sig1=:<4627 bytes>:"))?;
+    let key = keys
+        .find(params.kid)
+        .ok_or_else(|| invalid("keyid names no key in the configured key set"))?;
+    if crate::crypto::ml_dsa::verify(
+        key,
+        Context::ValidationResponse,
+        base.as_bytes(),
+        &signature,
+    )
+    .is_err()
+    {
         return Err(invalid("signature does not verify"));
     }
 
-    let ts = body_timestamp(body).ok_or_else(|| invalid("body carries no meta.ts"))?;
+    let ts = body_timestamp(&body).ok_or_else(|| invalid("body carries no ts"))?;
     if params.created.saturating_sub(ts).abs() > MAX_CREATED_TS_SKEW_SECS {
-        return Err(invalid("created is too far from meta.ts"));
+        return Err(invalid("created is too far from ts"));
     }
-    Ok(VerifiedResponseSignature {
+    Ok(VerifiedResponse {
+        body,
         created: params.created,
         kid: params.kid.to_string(),
     })
-}
-
-/// Keys named by `kid` first, then every other key.
-fn signature_verifies(keys: &SigningKeySet, kid: &str, message: &[u8], signature: &[u8]) -> bool {
-    let verifies = |key: &[u8; 32]| crate::crypto::ed25519::verify(key, message, signature).is_ok();
-    if keys.find(kid).is_some_and(verifies) {
-        return true;
-    }
-    keys.keys().any(verifies)
 }
 
 #[cfg(test)]
@@ -356,13 +421,13 @@ mod tests {
     fn the_accept_header_is_the_contract_form() {
         assert_eq!(
             accept_signature_value("abc"),
-            "algorithm=\"ed25519\"; nonce=\"abc\""
+            "algorithm=\"ml-dsa-87\"; nonce=\"abc\""
         );
     }
 
     #[test]
     fn signature_input_rejects_every_deviation() {
-        let good = "sig1=(\"@status\" \"content-digest\" \"@method\";req \"@path\";req);created=1764460800;keyid=\"0123456789abcdef\";alg=\"ed25519\";nonce=\"q3JpX0dLm9wT2fV8aZcE1uYbN4sRhK7d\"";
+        let good = "sig1=(\"@status\" \"content-digest\" \"@method\";req \"@path\";req);created=1764460800;keyid=\"0123456789abcdef\";alg=\"ml-dsa-87\";nonce=\"q3JpX0dLm9wT2fV8aZcE1uYbN4sRhK7d\"";
         assert!(parse_signature_input(good, false).is_some());
         // The other form is refused, in both directions.
         assert!(parse_signature_input(good, true).is_none());
@@ -374,7 +439,11 @@ mod tests {
             good.replace("created=1764460800", "created=1764460800123456"),
             good.replace("0123456789abcdef", "0123456789ABCDEF"),
             good.replace("0123456789abcdef", "0123456789abcde"),
-            good.replace("alg=\"ed25519\"", "alg=\"rsa\""),
+            good.replace("alg=\"ml-dsa-87\"", "alg=\"ed25519\""),
+            good.replace("alg=\"ml-dsa-87\"", "alg=\"ecdsa-p384-sha384\""),
+            good.replace("alg=\"ml-dsa-87\"", "alg=\"ML-DSA-87\""),
+            good.replace("created=1764460800", "created=\u{0661}764460800"),
+            format!("{good}\n"),
             good.replace(
                 "nonce=\"q3JpX0dLm9wT2fV8aZcE1uYbN4sRhK7d\"",
                 "nonce=\"short\"",
@@ -383,6 +452,32 @@ mod tests {
             good.replace("\"@path\";req", "\"@query\";req"),
         ] {
             assert!(parse_signature_input(&bad, false).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn envelope_detection_and_strict_parse() {
+        assert!(is_signed_envelope(br#"{"meta":{"signed":{}}}"#));
+        assert!(is_signed_envelope(br#"{"data":1,"meta":{"signed":1}}"#));
+        assert!(!is_signed_envelope(br#"{"meta":{"ts":"x"}}"#));
+        assert!(!is_signed_envelope(br#"{"ts":"x","valid":true}"#));
+        assert!(!is_signed_envelope(b"not json"));
+
+        let parts = r#""body":"e30=","content_digest":"d","signature_input":"i","signature":"s""#;
+        let ok = format!(r#"{{"meta":{{"signed":{{{parts}}}}}}}"#);
+        assert!(serde_json::from_str::<Envelope>(&ok).is_ok());
+        for bad in [
+            format!(r#"{{"data":{{}},"meta":{{"signed":{{{parts}}}}}}}"#),
+            format!(r#"{{"meta":{{"valid":true,"signed":{{{parts}}}}}}}"#),
+            format!(r#"{{"meta":{{"signed":{{{parts},"extra":"x"}}}}}}"#),
+            format!(r#"{{"meta":{{"signed":{{{parts},"body":"e30="}}}}}}"#),
+            format!(r#"{{"meta":{{"signed":{{{parts}}}}},"meta":{{"signed":{{{parts}}}}}}}"#),
+            r#"{"meta":{"signed":{"body":"e30=","content_digest":"d","signature_input":"i"}}}"#
+                .to_string(),
+            r#"{"meta":{"signed":{"body":1,"content_digest":"d","signature_input":"i","signature":"s"}}}"#
+                .to_string(),
+        ] {
+            assert!(serde_json::from_str::<Envelope>(&bad).is_err(), "{bad}");
         }
     }
 

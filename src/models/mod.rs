@@ -27,7 +27,7 @@
 //! - [`release`] — `ReleaseResource`, returned by the auto-update check. Its
 //!   attributes are **camelCase** on the wire, unlike every other resource.
 //! - [`health`] — `HealthStatus`, the one non-JSON:API response body.
-//! - [`signing_key`] — `SigningKeyResource`, the account's published Ed25519
+//! - [`signing_key`] — `SigningKeyResource`, the account's published ML-DSA-87
 //!   key set including retired keys. Its `id` is the `kid`, not a UUID, and
 //!   `publicKey` is its one camelCase field.
 //!

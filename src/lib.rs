@@ -8,22 +8,42 @@
 //! A single [`client::Client`] built from a [`client::ClientConfig`] exposes every
 //! server endpoint (validate, check-in, checkout, machine management,
 //! components/processes, entitlements, offline proof) as an async method. In
-//! addition, standalone verification functions in [`checkout`] and [`proof`]
-//! work with **no network access at all** once the relevant public key
+//! addition, standalone verification functions in [`checkout`] and
+//! [`proof_v3`] work with **no network access at all** once the relevant public key
 //! material is embedded in the application — this offline-verification path
 //! is the core value proposition of this SDK over hand-rolling HTTP calls.
 //!
-//! ## Offline files are format v2 only
+//! ## ML-DSA-87 only
+//!
+//! Every asymmetric signature Tamga produces is ML-DSA-87 (FIPS 204, pure,
+//! hedged): licence files, machine files, the `v3.` offline proof and signed
+//! validation replies, all under the account's ML-DSA-87 key (a 2614-byte SPKI
+//! DER on the wire, 4627-byte signatures). Each format is signed under its own
+//! FIPS 204 context string, and this crate verifies each one under exactly
+//! that string, chosen by the function you call and never read from the input:
+//!
+//! | Format | Context string |
+//! |---|---|
+//! | licence file (`.lic`) | `tamga/license-file/v1` |
+//! | machine file (`.mach`) | `tamga/machine-file/v1` |
+//! | offline proof `v3.` | `tamga/offline-proof/v3` |
+//! | signed validation reply | `tamga/validation-response/v1` |
+//!
+//! So a genuine machine file handed to the licence-file verifier (or the other
+//! way round) never verifies, even with its `BEGIN` label edited. No other
+//! algorithm is supported and there is no fallback: a file, proof or reply
+//! made by a server from before the ML-DSA-87 release does not verify. Build
+//! the key with [`crypto::ml_dsa::PublicKey::from_base64`] or a
+//! [`checkout::key_set::SigningKeySet`].
 //!
 //! [`checkout::license_file::verify_license_file`] and
-//! [`checkout::machine_file::verify_machine_file`] accept only an `alg`
-//! ending in `+v2` and enforce the signed `exp` claim against the same 60
-//! second clock-skew tolerance, reporting
-//! [`error::CheckoutError::Expired`] for a file that has simply run out. A
-//! v1-issued `.lic` or `.mach` file is rejected outright — there is no
-//! fallback path. See [`checkout::license_file`] for why, and
-//! [`checkout::machine_file`] for the two places the `.mach` wire format
-//! differs (a three-field `alg`, and a dot-separated encrypted `enc`).
+//! [`checkout::machine_file::verify_machine_file`] accept only an `alg` of
+//! `base64+ml-dsa-87` or `aes-256-gcm+ml-dsa-87` and enforce
+//! the signed `exp` claim against a 60 second clock-skew tolerance, reporting
+//! [`error::CheckoutError::Expired`] for a file that has simply run out. See
+//! [`checkout::license_file`] for the format, and [`checkout::machine_file`]
+//! for the one place the `.mach` wire format differs (a dot-separated
+//! encrypted `enc`).
 //!
 //! Pass a server-derived timestamp to
 //! [`checkout::license_file::verify_license_file_at`] or
@@ -39,7 +59,7 @@
 //! [`error::CheckoutError::UnknownSigningKey`] (this build predates the
 //! rotation) versus [`error::CryptoError::VerificationFailed`] (refuse the
 //! file). The `kid` a file names is computable locally with
-//! [`crypto::ed25519::key_id`].
+//! [`crypto::ml_dsa::key_id`].
 //!
 //! **Trust anchor.** A key set fetched at runtime is only trustworthy in a
 //! backend the vendor controls. An application installed on a customer's
@@ -52,15 +72,13 @@
 //! cannot call `GET /signing-keys` in any case (it needs `account.read`);
 //! [`Client::signing_key_set`] is for vendor tooling and backends.
 //!
-//! Only Ed25519-signed files are covered.
-//!
 //! ## Secure integration
 //!
 //! The README's "Secure integration checklist" is the minimal correct setup:
 //! embedded keys, [`checkout::pair::verify_license_and_machine`] with
 //! [`checkout::options::LicenseVerifyOptions`], a product-pinned client,
 //! [`response_signature::ResponseSigning`] with `require`, entitlement gating
-//! through the signed file, and [`proof_v2::verify_offline_proof_v2`].
+//! through the signed file, and [`proof_v3::verify_offline_proof_v3`].
 //!
 //! ## Rate limiting
 //!
@@ -117,10 +135,6 @@
 //!   [`models::policy::CheckInInterval`].
 //! - The machine collection is the one **offset**-paginated route this crate
 //!   calls; every other listing is keyset. See [`models::page`].
-//! - Both checkout handlers compute a file's `kid` claim from the account's
-//!   **Ed25519** public key whatever scheme actually signed the bytes, and
-//!   rotation only ever mints Ed25519 keys, so `kid` is meaningful for
-//!   Ed25519-signed files only. See [`checkout::key_set`].
 //!
 //! ## Artifacts and the download redirect
 //!
@@ -195,8 +209,7 @@ pub mod crypto;
 pub mod error;
 pub mod fingerprint;
 pub mod models;
-pub mod proof;
-pub mod proof_v2;
+pub mod proof_v3;
 pub mod response_signature;
 pub mod transport;
 

@@ -1,4 +1,4 @@
-//! [`SigningKeySet`] — the trusted Ed25519 keys an offline file is allowed to
+//! [`SigningKeySet`] — the trusted ML-DSA-87 keys an offline file is allowed to
 //! have been signed by, indexed by the `kid` its claims name.
 //!
 //! # The problem this closes
@@ -49,16 +49,19 @@
 //! is a release, never a fetch. Re-fetching on that error is fine in a vendor
 //! backend and nowhere else.
 //!
-//! # Ed25519 only
+//! # ML-DSA-87 only
 //!
-//! Every key the server publishes is Ed25519 (rotation is `rotate_ed25519`),
-//! and `.lic` files are Ed25519-signed regardless of the licence's own
-//! `scheme`. A `.mach` file signed under an RSA or ECDSA scheme cannot be
-//! verified through this path at all — its key is not published, is never
-//! rotated, and its `kid` claim names the account's Ed25519 key anyway. See
-//! [`crate::models::signing_key`].
+//! Every key the server publishes is an ML-DSA-87 key, and every licence
+//! file, machine file, offline proof and signed validation reply is signed by
+//! the account's active one, each under its own FIPS 204 context string
+//! ([`crate::crypto::ml_dsa::Context`]). A key set can therefore verify all of
+//! them; there is no per-licence scheme to select from any more. A key whose published
+//! `algorithm` is anything else is skipped by
+//! [`SigningKeySet::from_resources`].
 
-/// A set of trusted Ed25519 public keys, indexed by `kid`.
+use crate::crypto::ml_dsa::{Context, PublicKey};
+
+/// A set of trusted ML-DSA-87 public keys, indexed by `kid`.
 ///
 /// Build one from keys embedded in the binary with
 /// [`SigningKeySet::from_public_keys`] — what an application on a customer's
@@ -71,24 +74,27 @@
 /// [`crate::checkout::machine_file::verify_machine_file_with_key_set`].
 #[derive(Debug, Clone, Default)]
 pub struct SigningKeySet {
-    entries: Vec<(String, [u8; 32])>,
+    entries: Vec<(String, PublicKey)>,
 }
 
 /// The algorithm string the server writes for every key it publishes.
-const ED25519_ALGORITHM: &str = "ed25519";
+const ML_DSA_87_ALGORITHM: &str = "ml_dsa_87";
 
 impl SigningKeySet {
-    /// Builds a key set from public keys the caller holds, each standard
-    /// base64 of the raw 32 bytes — the format the server publishes and stores.
+    /// Builds a key set from public keys the caller holds, each the standard
+    /// base64 of a 2614-byte ML-DSA-87 SubjectPublicKeyInfo DER — the format the
+    /// server publishes (`mlDsa87PublicKey`, key-set `publicKey`).
     ///
-    /// Strict on purpose: a key that is not valid base64 of exactly 32 bytes is
+    /// Strict on purpose: a key that is not valid base64 of an ML-DSA-87 SPKI (an
+    /// ECDSA, Ed25519 or RSA key, another ML-DSA parameter set, a wrong length,
+    /// a raw key without its SPKI prefix) is
     /// [`crate::error::CryptoError::InvalidKey`] rather than being skipped. A
     /// typo in a key pinned in an application binary must fail loudly at
     /// startup, not silently produce a set that reports every genuine file as
     /// signed by an unknown key.
     ///
-    /// Each key's `kid` is derived with [`crate::crypto::ed25519::key_id`], so
-    /// this works with no network access at all.
+    /// Each key's `kid` is derived with [`crate::crypto::ml_dsa::key_id`] (SHA-384
+    /// over the SPKI DER), so this works with no network access at all.
     ///
     /// **This is the constructor for an application installed on a customer's
     /// machine**, fed with public keys compiled into the build. Include the
@@ -101,9 +107,8 @@ impl SigningKeySet {
     {
         let mut entries = Vec::new();
         for key in public_keys {
-            let b64 = key.as_ref();
-            let bytes = crate::crypto::ed25519::public_key_from_base64(b64)?;
-            entries.push((crate::crypto::ed25519::key_id(b64), bytes));
+            let key = PublicKey::from_base64(key.as_ref())?;
+            entries.push((key.kid(), key));
         }
         Ok(SigningKeySet { entries })
     }
@@ -118,7 +123,7 @@ impl SigningKeySet {
     ///
     /// Lenient where [`SigningKeySet::from_public_keys`] is strict, and for the
     /// opposite reason: this input is the server's whole key history, and one
-    /// unusable row — a future non-Ed25519 algorithm, a legacy key that does
+    /// unusable row — a future non-ML-DSA-87 algorithm, a legacy key that does
     /// not decode — must not strand every file the account has already signed.
     /// Such entries are skipped, and a file naming one surfaces as
     /// [`crate::error::CheckoutError::UnknownSigningKey`] with the `kid` in
@@ -134,22 +139,22 @@ impl SigningKeySet {
             .filter(|r| {
                 r.attributes
                     .algorithm
-                    .eq_ignore_ascii_case(ED25519_ALGORITHM)
+                    .eq_ignore_ascii_case(ML_DSA_87_ALGORITHM)
             })
             .filter_map(|r| {
-                crate::crypto::ed25519::public_key_from_base64(&r.attributes.public_key)
+                PublicKey::from_base64(&r.attributes.public_key)
                     .ok()
-                    .map(|bytes| (r.id.clone(), bytes))
+                    .map(|key| (r.id.clone(), key))
             })
             .collect();
         SigningKeySet { entries }
     }
 
-    /// The raw 32-byte public key this set holds under `kid`, if any.
+    /// The public key this set holds under `kid`, if any.
     ///
     /// Matching is exact and case-sensitive: the server emits lowercase hex on
     /// both sides, in the resource `id` and in the file's claim alike.
-    pub fn find(&self, kid: &str) -> Option<&[u8; 32]> {
+    pub fn find(&self, kid: &str) -> Option<&PublicKey> {
         self.entries
             .iter()
             .find(|(candidate, _)| candidate == kid)
@@ -183,26 +188,27 @@ impl SigningKeySet {
 
     /// Every key the set holds, in insertion order. Crate-private: the
     /// verify-first paths in `license_file`/`machine_file` try each one
-    /// against the signature, and nothing outside needs the raw bytes.
-    pub(crate) fn keys(&self) -> impl Iterator<Item = &[u8; 32]> {
+    /// against the signature.
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &PublicKey> {
         self.entries.iter().map(|(_, key)| key)
     }
 
-    /// Tries every held key against `signature` over `message`, returning
-    /// the first that verifies.
+    /// Tries every held key against `signature` over `message` under
+    /// `context`, returning the first that verifies.
     ///
     /// `Err` only for a signature malformed for *every* key
-    /// ([`crate::error::CryptoError::InvalidSignature`]: the wrong length). A
+    /// ([`crate::error::CryptoError::InvalidSignature`]: not 4627 bytes). A
     /// plain mismatch under every key is `Ok(None)`, which the caller then
     /// labels through [`SigningKeySet::label_failure`]. An empty set is
     /// `Ok(None)` too.
     pub(crate) fn find_verifying_key(
         &self,
+        context: Context,
         message: &[u8],
         signature: &[u8],
-    ) -> Result<Option<&[u8; 32]>, crate::error::CryptoError> {
+    ) -> Result<Option<&PublicKey>, crate::error::CryptoError> {
         for key in self.keys() {
-            match crate::crypto::ed25519::verify(key, message, signature) {
+            match crate::crypto::ml_dsa::verify(key, context, message, signature) {
                 Ok(()) => return Ok(Some(key)),
                 Err(crate::error::CryptoError::InvalidSignature) => {
                     return Err(crate::error::CryptoError::InvalidSignature)
@@ -259,10 +265,31 @@ impl SigningKeySet {
 mod tests {
     use super::*;
 
-    /// Base64 of 32 zero bytes — a well-formed key encoding, used here only
-    /// for its length and its `kid`.
-    const ZERO_KEY_B64: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
-    const ZERO_KEY_KID: &str = "51643eac9777b63a";
+    fn vectors() -> serde_json::Value {
+        serde_json::from_str(include_str!(
+            "../../tests/fixtures/ml-dsa/ml_dsa_vectors.json"
+        ))
+        .unwrap()
+    }
+
+    /// The SPKI of the shared conformance key (`ml_dsa_vectors.json`).
+    fn key_b64() -> String {
+        vectors()["key"]["public_key_spki_b64"]
+            .as_str()
+            .unwrap()
+            .into()
+    }
+
+    /// The conformance suite's second key, which signed nothing.
+    fn other_key_b64() -> String {
+        vectors()["other_public_key_spki_b64"]
+            .as_str()
+            .unwrap()
+            .into()
+    }
+
+    /// The `kid` the conformance key names.
+    const KEY_KID: &str = "b3ff80b967190625";
 
     fn resource(
         id: &str,
@@ -284,11 +311,11 @@ mod tests {
 
     #[test]
     fn a_key_embedded_in_the_binary_indexes_itself_by_its_computed_kid() {
-        let set = SigningKeySet::from_public_keys([ZERO_KEY_B64]).unwrap();
+        let set = SigningKeySet::from_public_keys([key_b64()]).unwrap();
         assert_eq!(set.len(), 1);
         assert!(!set.is_empty());
-        assert!(set.find(ZERO_KEY_KID).is_some());
-        assert_eq!(set.kids().collect::<Vec<_>>(), vec![ZERO_KEY_KID]);
+        assert!(set.find(KEY_KID).is_some());
+        assert_eq!(set.kids().collect::<Vec<_>>(), vec![KEY_KID]);
     }
 
     #[test]
@@ -300,37 +327,49 @@ mod tests {
             SigningKeySet::from_public_keys(["QUJD"]).is_err(),
             "3 bytes is not a key"
         );
+        // An Ed25519 SPKI and a P-256 SPKI are not ML-DSA-87 keys.
+        assert!(SigningKeySet::from_public_keys([
+            "MCowBQYDK2VwAyEAopAdLG3v33VRxRyLll26zCQEkDcg/HN0jHlvaU/hrr4="
+        ])
+        .is_err());
+        assert!(SigningKeySet::from_public_keys([
+            "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEfdrj2IPc7ULSLQtPyXJsK9yA7EAgNvm/+w/m5pqDxIC+BkIAmz8cpgrNa4/mYGmd1yUfms2aF0/snj4r6Ep9AA=="
+        ])
+        .is_err());
     }
 
     #[test]
     fn a_fetched_key_set_takes_the_kid_from_the_resource_id() {
         // The server's `id` *is* the kid; nothing is hashed on this path.
         let set =
-            SigningKeySet::from_resources(&[resource("deadbeefdeadbeef", "ed25519", ZERO_KEY_B64)]);
+            SigningKeySet::from_resources(&[resource("deadbeefdeadbeef", "ml_dsa_87", &key_b64())]);
         assert!(set.find("deadbeefdeadbeef").is_some());
-        assert!(set.find(ZERO_KEY_KID).is_none());
+        assert!(set.find(KEY_KID).is_none());
     }
 
     #[test]
     fn one_unusable_published_key_does_not_strand_the_others() {
-        // A future algorithm and a key that does not decode are both skipped;
-        // the Ed25519 rows around them still verify their files.
+        // A retired Ed25519 row, a future algorithm and a key that does not
+        // decode are all skipped; the ML-DSA-87 rows around them still verify
+        // their files.
         let set = SigningKeySet::from_resources(&[
-            resource("0000000000000000", "ml-dsa-44", ZERO_KEY_B64),
-            resource("1111111111111111", "ed25519", "!!!not base64!!!"),
-            resource("2222222222222222", "ed25519", ZERO_KEY_B64),
+            resource("0000000000000000", "ml-dsa-44", &key_b64()),
+            resource("3333333333333333", "ed25519", &key_b64()),
+            resource("1111111111111111", "ml_dsa_87", "!!!not base64!!!"),
+            resource("2222222222222222", "ml_dsa_87", &other_key_b64()),
         ]);
         assert_eq!(set.len(), 1);
         assert!(set.find("2222222222222222").is_some());
         assert!(set.find("0000000000000000").is_none());
         assert!(set.find("1111111111111111").is_none());
+        assert!(set.find("3333333333333333").is_none());
     }
 
     #[test]
     fn kid_matching_is_exact() {
-        let set = SigningKeySet::from_public_keys([ZERO_KEY_B64]).unwrap();
-        assert!(set.find(&ZERO_KEY_KID.to_uppercase()).is_none());
-        assert!(set.find("51643eac9777b63").is_none());
+        let set = SigningKeySet::from_public_keys([key_b64()]).unwrap();
+        assert!(set.find(&KEY_KID.to_uppercase()).is_none());
+        assert!(set.find("b3ff80b96719062").is_none());
         assert!(set.find("").is_none());
     }
 
@@ -339,7 +378,7 @@ mod tests {
         let set = SigningKeySet::default();
         assert!(set.is_empty());
         assert_eq!(set.len(), 0);
-        assert!(set.find(ZERO_KEY_KID).is_none());
+        assert!(set.find(KEY_KID).is_none());
         assert_eq!(SigningKeySet::from_resources(&[]).len(), 0);
         assert_eq!(
             SigningKeySet::from_public_keys(Vec::<String>::new())

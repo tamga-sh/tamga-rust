@@ -3,12 +3,12 @@
 //!
 //! ```bash
 //! TAMGA_ACCOUNT_ID=... TAMGA_HOST=api.tamga.sh TAMGA_LICENSE_ID=... \
-//!     TAMGA_LICENSE_KEY=... TAMGA_PRODUCT_ID=... TAMGA_ED25519_PUBKEY_B64=... \
+//!     TAMGA_LICENSE_KEY=... TAMGA_PRODUCT_ID=... TAMGA_ML_DSA_PUBKEY_B64=... \
 //!     cargo run --example verify_license_file
 //! ```
 //!
-//! `TAMGA_ED25519_PUBKEY_B64` stands in for the public key you compile into
-//! your application. Do not fetch it at runtime: a key set from the network is
+//! `TAMGA_ML_DSA_PUBKEY_B64` stands in for the account's ML-DSA-87 public key
+//! (SPKI DER, base64) that you compile into your application. Do not fetch it at runtime: a key set from the network is
 //! only trustworthy in a backend you control (see
 //! `tamga::checkout::key_set::SigningKeySet`).
 
@@ -26,7 +26,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let license_id: uuid::Uuid = std::env::var("TAMGA_LICENSE_ID")?.parse()?;
     let license_key = std::env::var("TAMGA_LICENSE_KEY")?;
     let product_id: uuid::Uuid = std::env::var("TAMGA_PRODUCT_ID")?.parse()?;
-    let keys = SigningKeySet::from_public_keys([std::env::var("TAMGA_ED25519_PUBKEY_B64")?])?;
+    let keys = SigningKeySet::from_public_keys([std::env::var("TAMGA_ML_DSA_PUBKEY_B64")?])?;
 
     let config = ClientConfig::builder(account_id, host)
         .auth(AuthTransport::License(license_key.clone()))
