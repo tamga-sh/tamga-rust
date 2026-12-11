@@ -1,5 +1,6 @@
-//! Licence and machine file builders: the server's `encode_license_file` and
-//! `encode_machine_file`, byte for byte, with a test key.
+//! Licence and machine file builders: the wire format of the server's
+//! `encode_license_file` and `encode_machine_file`, signed with a test key.
+//! JSON member order may differ from the server's, which no verifier depends on.
 
 use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};

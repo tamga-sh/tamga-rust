@@ -85,7 +85,8 @@ impl ProofPayload {
         }
     }
 
-    /// The payload JSON, field order as the server writes it.
+    /// The payload JSON. Member order is not the server's (the signature covers the
+    /// encoded segment, so no verifier depends on it).
     pub fn to_value(&self, signer_kid: &str) -> Value {
         json!({
             "v": self.version,
