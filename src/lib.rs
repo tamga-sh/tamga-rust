@@ -82,6 +82,15 @@
 //! [`response_signature::ResponseSigning`] with `require`, entitlement gating
 //! through the signed file, and [`proof_v3::verify_offline_proof_v3`].
 //!
+//! ## Testing your integration
+//!
+//! The optional `testing` cargo feature adds a `tamga::testing` module: a
+//! throwaway ML-DSA-87 key and builders for licence files, machine files,
+//! offline proofs and signed validation replies that this crate's verifiers
+//! accept. It is test-only (enable it in `[dev-dependencies]`, never embed a
+//! test key in a shipped build) and absent from a default build; see the
+//! README's "Testing your integration".
+//!
 //! ## Rate limiting
 //!
 //! The server does return `429 Too Many Requests`. It surfaces as
@@ -213,6 +222,10 @@ pub mod fingerprint;
 pub mod models;
 pub mod proof_v3;
 pub mod response_signature;
+// Compiled for this crate's own unit tests and, publicly, under the `testing`
+// feature. A default build contains none of it.
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 pub mod transport;
 
 // Re-exports of the crate's most commonly used public API surface.

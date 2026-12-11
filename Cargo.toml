@@ -22,6 +22,11 @@ native-tls = ["reqwest/native-tls"]
 # Optional synchronous wrapper around the async `Client`, for callers that
 # cannot or do not want to depend on a Tokio runtime directly.
 blocking = []
+# Public test-only ML-DSA-87 signer and signed-artefact builders (`tamga::testing`),
+# so an application's own tests can produce licence files, machine files, offline
+# proofs and signed replies that this crate's verifiers accept. Off by default and
+# additive: enable it as a dev-dependency only, never in a shipped build.
+testing = []
 # Hardware fingerprint detection (`fingerprint::hardware`). On by default; the
 # Windows and macOS readers need the platform bindings below, so a build that
 # never calls the detector can switch the feature off and drop them. Linux
@@ -126,3 +131,10 @@ split-debuginfo = "off"
 [[example]]
 name = "machine_fingerprint"
 required-features = ["hardware-fingerprint"]
+
+# The public test signer is only compiled with the `testing` feature, so this file
+# is skipped (not failed) by a plain `cargo test`; its unit-level twin lives in
+# `src/testing/tests.rs` and runs in every build.
+[[test]]
+name = "testing_feature"
+required-features = ["testing"]

@@ -290,27 +290,69 @@ fn clear_errors() {
     unsafe { ERR_clear_error() }
 }
 
-/// A throwaway ML-DSA-87 signing key for unit tests. Production code only ever
+/// A throwaway ML-DSA-87 signing key for tests. Production code only ever
 /// verifies; the server signs.
-#[cfg(test)]
+///
+/// Compiled for this crate's own unit tests and, publicly as
+/// [`crate::testing`], under the `testing` cargo feature. Nothing in the
+/// verification path above depends on it.
+#[cfg(any(test, feature = "testing"))]
 pub(crate) mod testing {
-    use super::{Context, MdCtx, Pkey, PublicKey, SIGNATURE_LEN, SPKI_PREFIX};
+    use super::{Context, MdCtx, Pkey, PublicKey, RAW_PUBLIC_KEY_LEN, SIGNATURE_LEN, SPKI_PREFIX};
     use aws_lc_sys::{
         EVP_DigestSign, EVP_DigestSignInit, EVP_PKEY_CTX_free, EVP_PKEY_CTX_new_id,
         EVP_PKEY_CTX_pqdsa_set_params, EVP_PKEY_CTX_set1_signature_context_string,
-        EVP_PKEY_get_raw_public_key, EVP_PKEY_keygen, EVP_PKEY_keygen_init, EVP_PKEY_PQDSA,
-        NID_MLDSA87,
+        EVP_PKEY_get_raw_public_key, EVP_PKEY_keygen, EVP_PKEY_keygen_init,
+        EVP_PKEY_pqdsa_new_raw_private_key, EVP_PKEY_PQDSA, NID_MLDSA87,
     };
     use base64::Engine as _;
     use std::ptr::{null, null_mut};
 
-    pub(crate) struct TestKey {
+    /// Length of the FIPS 204 key-generation seed (`ξ`) in bytes.
+    pub const SEED_LEN: usize = 32;
+
+    /// A throwaway ML-DSA-87 signing key for tests.
+    ///
+    /// It signs with the same aws-lc functions the Tamga API signs with, so
+    /// everything it produces is accepted by this crate's public verifiers.
+    /// The private half cannot be exported, printed or imported from any
+    /// format other than a 32-byte FIPS 204 seed; [`std::fmt::Debug`] shows
+    /// the `kid` only.
+    ///
+    /// **Test-only.** Never embed the public key of a test key in a shipped
+    /// build and never use one with real data: whoever holds the private half
+    /// can forge any licence.
+    pub struct TestKey {
         pkey: Pkey,
-        pub(crate) public: PublicKey,
+        /// The public half, as a validated [`PublicKey`].
+        pub public: PublicKey,
+    }
+
+    // SAFETY: the `EVP_PKEY` is created once, never mutated afterwards, and
+    // signing only reads it; aws-lc reference-counts keys atomically and
+    // documents concurrent use of one key from several threads as safe
+    // (aws-lc-rs marks its own key types `Send + Sync` for the same reason).
+    unsafe impl Send for TestKey {}
+    // SAFETY: see the `Send` impl above.
+    unsafe impl Sync for TestKey {}
+
+    impl std::fmt::Debug for TestKey {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("TestKey")
+                .field("algorithm", &"ml-dsa-87")
+                .field("kid", &self.kid())
+                .finish_non_exhaustive()
+        }
     }
 
     impl TestKey {
-        pub(crate) fn generate() -> Self {
+        /// A fresh random key pair.
+        ///
+        /// # Panics
+        ///
+        /// If aws-lc cannot generate a key (an operating-system entropy
+        /// failure); a test should fail loudly in that case.
+        pub fn generate() -> Self {
             // SAFETY: each pointer is checked before use; the key-generation
             // context is freed on every path, the generated key is owned by
             // the returned `Pkey`.
@@ -325,11 +367,36 @@ pub(crate) mod testing {
                 assert!(ok && !pkey.is_null(), "ML-DSA-87 key generation failed");
                 Pkey(pkey)
             };
-            let mut raw = vec![0u8; super::RAW_PUBLIC_KEY_LEN];
+            Self::from_pkey(pkey)
+        }
+
+        /// The key pair FIPS 204 derives from `seed` (`ML-DSA.KeyGen_internal`),
+        /// for reproducible fixtures: the same seed always gives the same
+        /// public key and `kid`. Signatures stay randomised (hedged), so two
+        /// signatures over one message differ even for one seed.
+        ///
+        /// Only the 32-byte seed is accepted; there is no way to import any
+        /// other private-key encoding.
+        ///
+        /// # Panics
+        ///
+        /// If aws-lc rejects the seed, which a 32-byte value never is.
+        pub fn from_seed(seed: &[u8; SEED_LEN]) -> Self {
+            // SAFETY: `seed` is a live 32-byte buffer and the call is told its
+            // length; aws-lc treats a 32-byte input as a seed, expands it and
+            // copies what it needs.
+            let pkey =
+                unsafe { EVP_PKEY_pqdsa_new_raw_private_key(NID_MLDSA87, seed.as_ptr(), SEED_LEN) };
+            assert!(!pkey.is_null(), "ML-DSA-87 seed expansion failed");
+            Self::from_pkey(Pkey(pkey))
+        }
+
+        fn from_pkey(pkey: Pkey) -> Self {
+            let mut raw = vec![0u8; RAW_PUBLIC_KEY_LEN];
             let mut raw_len = raw.len();
             // SAFETY: `raw` has room for `raw_len` bytes, as the call is told.
             let ok = unsafe { EVP_PKEY_get_raw_public_key(pkey.0, raw.as_mut_ptr(), &mut raw_len) };
-            assert!(ok == 1 && raw_len == super::RAW_PUBLIC_KEY_LEN);
+            assert!(ok == 1 && raw_len == RAW_PUBLIC_KEY_LEN);
             let mut der = SPKI_PREFIX.to_vec();
             der.extend_from_slice(&raw);
             TestKey {
@@ -338,13 +405,27 @@ pub(crate) mod testing {
             }
         }
 
-        /// A 4627-byte signature over `message` under `context`.
-        pub(crate) fn sign(&self, context: Context, message: &[u8]) -> Vec<u8> {
+        /// A 4627-byte pure ML-DSA-87 signature over `message` under the FIPS 204
+        /// context string of `context`.
+        ///
+        /// # Panics
+        ///
+        /// If aws-lc fails to sign.
+        pub fn sign(&self, context: Context, message: &[u8]) -> Vec<u8> {
             self.sign_with_context_bytes(context.as_bytes(), message)
         }
 
         /// A signature under an arbitrary (possibly empty) context string.
-        pub(crate) fn sign_with_context_bytes(&self, ctx_str: &[u8], message: &[u8]) -> Vec<u8> {
+        ///
+        /// **For negative tests only**: it produces signatures that no
+        /// verifier of this crate accepts, which is how to prove one refuses
+        /// a signature made for another format. Use [`TestKey::sign`] for
+        /// anything that should verify.
+        ///
+        /// # Panics
+        ///
+        /// If aws-lc fails to sign, or `ctx_str` is longer than 255 bytes.
+        pub fn sign_with_context_bytes(&self, ctx_str: &[u8], message: &[u8]) -> Vec<u8> {
             let md = MdCtx::new().unwrap();
             let mut sig = vec![0u8; SIGNATURE_LEN];
             let mut sig_len = SIGNATURE_LEN;
@@ -370,12 +451,20 @@ pub(crate) mod testing {
             sig
         }
 
+        /// The public key's 2614-byte SubjectPublicKeyInfo DER, what `kid` is
+        /// computed over.
+        pub fn public_spki_der(&self) -> &[u8] {
+            self.public.to_spki_der()
+        }
+
         /// Standard base64 of the SPKI DER, what the server publishes.
-        pub(crate) fn public_b64(&self) -> String {
+        pub fn public_b64(&self) -> String {
             base64::engine::general_purpose::STANDARD.encode(self.public.to_spki_der())
         }
 
-        pub(crate) fn kid(&self) -> String {
+        /// The key's `kid`: the first eight bytes of SHA-384 over the SPKI DER,
+        /// lower-case hex ([`super::key_id`]).
+        pub fn kid(&self) -> String {
             self.public.kid()
         }
     }
