@@ -754,6 +754,52 @@ draft of this change was superseded before it shipped.
 Nothing signed by an older server verifies, whatever its `alg`. Check out
 fresh files, and generate fresh proofs, after the server upgrade.
 
+## Testing your integration
+
+Every Tamga signature is ML-DSA-87 under a FIPS 204 context string, so a test
+can no longer sign its own licence file with a few lines of crypto. The
+`testing` cargo feature adds `tamga::testing`: a throwaway ML-DSA-87 key and
+builders for licence files, machine files, offline proofs and signed validation
+replies in the exact server format, accepted by this crate's public verifiers.
+
+```bash
+cargo add tamga --dev --features testing
+```
+
+```rust
+use tamga::checkout::key_set::SigningKeySet;
+use tamga::checkout::license_file::verify_license_file_with_key_set_at;
+use tamga::testing::{encrypted_license_file, LicensePayload, TestKey};
+
+const NOW: i64 = 1_800_000_000;
+
+let key = TestKey::generate(); // or `TestKey::from_seed(&[7; 32])` for a fixed fixture
+let mut payload = LicensePayload::issued_at(NOW);
+payload.entitlements = vec!["enterprise".to_string()];
+let pem = encrypted_license_file(&key, &payload);
+
+// Pin the test key where your application would pin the account key.
+let keys = SigningKeySet::from_public_keys([key.public_b64()])?;
+let verified = verify_license_file_with_key_set_at(&pem, &keys, Some(&payload.key), NOW)?;
+assert_eq!(verified.license.id, payload.id);
+```
+
+What is there: `license_file` / `encrypted_license_file`, `machine_file` /
+`encrypted_machine_file`, `offline_proof_v3`, `signed_validation_response` (with
+`validation_body`), `key_set` / `signing_keys_document` for a current key plus
+retired ones, and `_from_json` twins that sign any raw payload as given. The
+payload structs (`LicensePayload`, `MachinePayload`, `ProofPayload`,
+`SignedResponse`) start valid and have public fields; `attributes` and
+`claims.extra` override anything without a field of its own. For a negative
+test, `TestKey::sign_with_context_bytes` signs under any context string.
+
+**Test-only.** A `TestKey` is a signing key nobody protects: never embed the
+public key of a test key in a shipped build and never use one with real data.
+Enable the feature in `[dev-dependencies]` only; it is off by default, additive,
+and a build without it contains none of this code. The production verifiers are
+unchanged, and signatures are randomised, so assert on what a verifier returns,
+never on the bytes of a signature.
+
 ## Security notes
 
 - **License-file keys are HKDF-SHA256 derived.** `salt =
