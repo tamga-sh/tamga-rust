@@ -22,20 +22,14 @@ pub(crate) const POLICY_ID: Uuid = Uuid::from_u128(0x01936f3e_0000_7000_8000_000
 pub(crate) const PRODUCT_ID: Uuid = Uuid::from_u128(0x01936f3e_0000_7000_8000_00000000d001);
 pub(crate) const MACHINE_ID: Uuid = Uuid::from_u128(0x01936f3e_0000_7000_8000_00000000e001);
 
-/// Merges `overrides` over `base`, member by member: an override replaces the
-/// attribute of the same name (including with `null`) and adds new ones.
-fn merged(mut base: Map<String, Value>, overrides: &Map<String, Value>) -> Value {
-    for (name, value) in overrides {
-        base.insert(name.clone(), value.clone());
+/// Merges `overrides` over the JSON object `base`, member by member: an
+/// override replaces the attribute of the same name (including with `null`) and
+/// adds new ones.
+fn merged(mut base: Value, overrides: &Map<String, Value>) -> Value {
+    if let Some(members) = base.as_object_mut() {
+        members.extend(overrides.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
-    Value::Object(base)
-}
-
-fn object(value: Value) -> Map<String, Value> {
-    match value {
-        Value::Object(map) => map,
-        _ => unreachable!("every default attribute set is a JSON object"),
-    }
+    base
 }
 
 /// The signed `meta` of a licence or machine file.
@@ -85,7 +79,7 @@ impl FileClaims {
             "kid".into(),
             json!(self.kid.as_deref().unwrap_or(signer_kid)),
         );
-        merged(meta, &self.extra)
+        merged(Value::Object(meta), &self.extra)
     }
 }
 
@@ -153,7 +147,7 @@ impl LicensePayload {
 
     /// The licence resource alone (`data`), as the server serialises it.
     pub fn resource(&self) -> Value {
-        let attributes = object(json!({
+        let attributes = json!({
             "policy_id": self.policy_id, "product_id": self.product_id,
             "owner_id": null, "group_id": null, "environment_id": null,
             "name": self.name, "key": self.key, "status": self.status,
@@ -166,7 +160,7 @@ impl LicensePayload {
             "last_validated_at": null, "last_check_in_at": null, "last_check_out_at": null,
             "machines_count": 0, "metadata": self.metadata,
             "created": CREATED, "updated": CREATED,
-        }));
+        });
         json!({
             "type": "licenses",
             "id": self.id,
@@ -235,7 +229,7 @@ impl MachinePayload {
 
     /// The machine resource alone (`data`), as the server serialises it.
     pub fn resource(&self) -> Value {
-        let attributes = object(json!({
+        let attributes = json!({
             "license_id": self.license_id, "policy_id": self.policy_id,
             "owner_id": null, "group_id": null, "environment_id": null,
             "fingerprint": self.fingerprint, "cores": self.cores, "memory": null, "disk": null,
@@ -243,7 +237,7 @@ impl MachinePayload {
             "heartbeat_status": self.heartbeat_status, "last_heartbeat_at": null,
             "next_heartbeat_at": null, "last_check_out_at": null, "metadata": {},
             "created": CREATED, "updated": CREATED,
-        }));
+        });
         json!({
             "type": "machines",
             "id": self.id,

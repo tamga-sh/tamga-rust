@@ -783,3 +783,27 @@ fn a_reply_for_another_key_id_is_refused_even_with_a_valid_signature() {
     let envelope = signed_validation_response(&key, &reply);
     assert!(check(&envelope, &keys_of(&key), &reply).is_err());
 }
+
+#[test]
+fn the_now_constructors_read_the_system_clock() {
+    let before = crate::checkout::license_file::unix_now();
+    let claims = FileClaims::now();
+    let proof = ProofPayload::now();
+    let after = crate::checkout::license_file::unix_now();
+    for iat in [claims.iat, proof.iat] {
+        assert!((before..=after).contains(&iat));
+    }
+    assert_eq!(claims.exp, Some(claims.iat + DEFAULT_TTL_SECS));
+
+    let key = TestKey::generate();
+    let keys = keys_of(&key);
+    let verified = verify_offline_proof_v3(
+        &offline_proof_v3(&key, &proof),
+        &keys,
+        &proof.expected(),
+        MaxAge::Seconds(60),
+        crate::checkout::license_file::unix_now(),
+    )
+    .unwrap();
+    assert_eq!(verified.iat, proof.iat);
+}
