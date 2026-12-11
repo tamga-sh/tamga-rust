@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.9.1](https://github.com/tamga-sh/tamga-rust/compare/v0.9.0...v0.9.1) - 2026-12-11
+
+### Bug Fixes
+
+- Add a test-only ML-DSA-87 signer and signed-artefact builders ([#84](https://github.com/tamga-sh/tamga-rust/pull/84)) (0443140)
+
+
+
 ## [0.9.0](https://github.com/tamga-sh/tamga-rust/compare/v0.8.0...v0.9.0) - 2026-12-10
 
 ### Features
