@@ -560,3 +560,37 @@ fn discarding_with_a_record_but_nothing_pending_changes_nothing() {
     empty.act.discard_pending().unwrap();
     assert!(empty.backend.snapshot().is_none());
 }
+
+#[test]
+fn nothing_installed_and_no_state_answer_the_same_three_ways() {
+    // A25: no record and no pending request is OFFLINE_NO_PENDING_REQUEST for
+    // an import of either kind; renewing nothing and verifying nothing are
+    // STATE_MISSING.
+    let fx = fixture();
+    let request = fx.request(RequestKind::Activate);
+    let activate_bundle = fx.bundle_for(&request, NOW);
+    let mut renewal = fx.params(&request, NOW);
+    renewal.kind = RequestKind::Renew;
+    let renew_bundle = build_offline_bundle(&fx.key, &renewal);
+
+    for state in ["no record", "a record with nothing pending"] {
+        if state == "no record" {
+            fx.backend.set(None);
+        } else {
+            fx.request(RequestKind::Activate);
+            fx.act.discard_pending().unwrap();
+            assert!(fx.backend.snapshot().is_some());
+        }
+        for bundle in [&activate_bundle, &renew_bundle] {
+            let err = fx.act.import_bundle(bundle).unwrap_err();
+            assert_eq!(code(&err), "OFFLINE_NO_PENDING_REQUEST", "{state}: {err}");
+        }
+        let err = fx
+            .act
+            .create_request(RequestKind::Renew, MachineInfo::default())
+            .unwrap_err();
+        assert_eq!(code(&err), "STATE_MISSING", "{state}");
+        let err = fx.act.verify_installed().unwrap_err();
+        assert_eq!(code(&err), "STATE_MISSING", "{state}");
+    }
+}

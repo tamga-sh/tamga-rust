@@ -35,3 +35,7 @@ this crate produces equals a committed one.
 Used by `src/offline/tests/vectors.rs` and `src/offline/tests/server_minted.rs`;
 `tests/offline_fixtures_provenance.rs` fails when a file no longer matches the
 hash above.
+
+The API repository commits only the generator; `server-minted/` here is the
+copy this crate generated and tests, and other SDKs vendor it byte for byte
+(same SHA-256 as the table above) instead of regenerating it.

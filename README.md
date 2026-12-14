@@ -830,7 +830,7 @@ between never overwrites one. While a bundle is installed, a new activation
 is refused (`OFFLINE_ALREADY_INSTALLED`): renew it, or deactivate it first. The methods are synchronous and hold a lock across
 file I/O: from async code use `spawn_blocking`. `verify_installed()` is not cached:
 each call authenticates the state, verifies the envelope and both files' ML-DSA-87
-signatures and decrypts both files, which is cheap enough for a start-up check, so
+signatures and decrypts both files, which takes a few milliseconds (hardware-dependent) and is cheap enough for a start-up check, so
 keep the result instead of calling it per operation. `examples/offline_activation.rs`
 runs the whole exchange; it reads the licence key from the environment or
 standard input, and so should you, never from a command-line argument.

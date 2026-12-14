@@ -374,8 +374,8 @@ impl OfflineActivator {
     ///
     /// Nothing is cached between calls: each one opens and authenticates the
     /// state, verifies the envelope signature and both files' signatures
-    /// (ML-DSA-87) and decrypts both files. That is cheap enough for a start-up
-    /// check; keep the returned [`VerifiedOffline`] instead of calling it per
+    /// (ML-DSA-87) and decrypts both files. That is a few milliseconds
+    /// (hardware-dependent), cheap enough for a start-up check; keep the returned [`VerifiedOffline`] instead of calling it per
     /// operation, and call it again when the clock may have moved far.
     ///
     /// Re-checks the signature, the identity and the pair at the trusted time,
