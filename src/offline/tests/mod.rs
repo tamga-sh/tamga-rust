@@ -119,6 +119,7 @@ pub(super) fn code(err: &OfflineError) -> &'static str {
 mod config;
 mod deactivation;
 mod import;
+mod lifecycle;
 mod no_panic;
 mod renewal;
 mod request;

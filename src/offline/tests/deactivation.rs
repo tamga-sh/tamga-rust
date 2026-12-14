@@ -21,7 +21,12 @@ fn the_receipt_disables_the_licence_before_it_is_returned() {
     let record = fx.record();
     assert!(record.installed.is_none());
     assert_eq!(record.tombstones, vec![verified.bundle.jti]);
-    assert_eq!(record.pending.unwrap().kind, RequestKind::Deactivate);
+    assert!(record.pending.is_none());
+    let stored = record.receipt.unwrap();
+    assert_eq!(
+        (stored.nonce, stored.digest),
+        (receipt.nonce, receipt.digest)
+    );
     assert_eq!(
         code(&fx.act.verify_installed().unwrap_err()),
         "STATE_MISSING"

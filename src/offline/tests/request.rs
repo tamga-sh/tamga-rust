@@ -51,20 +51,6 @@ fn an_activation_request_names_this_account_product_and_machine() {
 }
 
 #[test]
-fn a_new_request_replaces_the_pending_one() {
-    let fx = fixture();
-    let first = fx.request(RequestKind::Activate);
-    let second = fx.request(RequestKind::Activate);
-    assert_ne!(first.nonce, second.nonce);
-    assert_eq!(fx.record().pending.unwrap().nonce, second.nonce);
-    let err = fx
-        .act
-        .import_bundle(&fx.bundle_for(&first, NOW))
-        .unwrap_err();
-    assert!(matches!(err, OfflineError::NonceMismatch), "{err}");
-}
-
-#[test]
 fn the_configured_licence_id_and_page_url_appear_in_the_request() {
     let lic_id = Uuid::from_u128(77);
     let fx = fixture_with(|c| {

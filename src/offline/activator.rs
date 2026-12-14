@@ -9,7 +9,9 @@ use zeroize::Zeroizing;
 use super::bundle::{self, BundleInfo, OpenedBundle};
 use super::error::OfflineError;
 use super::request::{self, MachineInfo, OfflineRequest, RequestInputs, RequestKind};
-use super::state::{FileStateBackend, Installed, Pending, Sealer, StateBackend, StateRecord};
+use super::state::{
+    FileStateBackend, Installed, Pending, Receipt, Sealer, StateBackend, StateRecord,
+};
 use crate::checkout::key_set::SigningKeySet;
 use crate::checkout::license_file::{unix_now, VerifiedLicenseFile};
 use crate::checkout::machine_file::VerifiedMachineFile;
@@ -215,8 +217,10 @@ pub enum OfflineStatus {
         /// Unix seconds; `None` for a file that never expires.
         expiry: Option<i64>,
     },
-    /// The bundle was handed back; the deactivation receipt is waiting to be
-    /// carried to the page.
+    /// The bundle was handed back and nothing else is pending; the
+    /// deactivation receipt is waiting to be carried to the page. While a new
+    /// request is also pending the status is [`OfflineStatus::Pending`] and the
+    /// receipt is still available from [`OfflineActivator::pending_receipt`].
     Tombstoned,
 }
 
@@ -286,12 +290,24 @@ impl OfflineActivator {
         })
     }
 
-    /// Builds an activation, renewal request. A new request replaces any earlier
-    /// pending one. `Deactivate` is refused here: use
-    /// [`OfflineActivator::create_deactivation_receipt`].
+    /// Builds an activation or renewal request.
     ///
-    /// `Renew` needs an installed bundle ([`OfflineError::StateMissing`]
-    /// otherwise).
+    /// Idempotent: while a request of the same kind is still waiting for its
+    /// bundle, the same request comes back (and `machine` is ignored), so an
+    /// application that calls this at every start never invalidates the request
+    /// the customer is carrying to the page. A request of the other kind
+    /// replaces the pending one; [`OfflineActivator::discard_pending`] drops it.
+    ///
+    /// `Deactivate` is refused here: use
+    /// [`OfflineActivator::create_deactivation_receipt`]. `Renew` needs an
+    /// installed bundle ([`OfflineError::StateMissing`] otherwise).
+    ///
+    /// **Unreadable state.** An `Activate` request over a state record that
+    /// fails authentication ([`OfflineError::StateTampered`]) starts from an
+    /// empty record: the only way out of a corrupted or foreign file short of
+    /// deleting it. That drops the rollback high-water mark and the list of
+    /// handed-back bundles, so treat it as the deliberate reset it is. No other
+    /// operation resets anything.
     pub fn create_request(
         &self,
         kind: RequestKind,
@@ -303,7 +319,13 @@ impl OfflineActivator {
             ));
         }
         let _guard = self.guard();
-        let mut record = self.load()?.unwrap_or_else(StateRecord::empty);
+        let mut record = match self.load() {
+            Ok(record) => record.unwrap_or_else(StateRecord::empty),
+            Err(OfflineError::StateTampered) if kind == RequestKind::Activate => {
+                StateRecord::empty()
+            }
+            Err(err) => return Err(err),
+        };
         let (license_id, machine_id) = match kind {
             RequestKind::Renew => {
                 let installed = record
@@ -314,10 +336,51 @@ impl OfflineActivator {
             }
             _ => (self.cfg.license_id, None),
         };
+        if let Some(pending) = &record.pending {
+            if pending.kind == kind
+                && pending.license_id == license_id
+                && pending.machine_id == machine_id
+            {
+                return Ok(self.rebuild(pending.kind, &pending.text, &pending.nonce));
+            }
+        }
         let request = self.build(kind, license_id, machine_id, &machine)?;
-        record.pending = Some(pending_of(&request, self.cfg.clock.now_unix()));
+        record.pending = Some(Pending {
+            kind,
+            nonce: request.nonce.clone(),
+            digest: request.digest.clone(),
+            created: self.cfg.clock.now_unix(),
+            text: request.text.clone(),
+            license_id,
+            machine_id,
+        });
         self.save(record)?;
         Ok(request)
+    }
+
+    /// The activation or renewal request still waiting for its bundle, if any,
+    /// exactly as it was handed out. A deactivation receipt is not a pending
+    /// request: see [`OfflineActivator::pending_receipt`].
+    pub fn pending_request(&self) -> Result<Option<OfflineRequest>, OfflineError> {
+        let _guard = self.guard();
+        Ok(self
+            .load()?
+            .and_then(|record| record.pending)
+            .map(|p| self.rebuild(p.kind, &p.text, &p.nonce)))
+    }
+
+    /// Forgets the pending request, for example because the customer gave up
+    /// on it. A bundle that answers it is refused afterwards
+    /// ([`OfflineError::NoPendingRequest`]). Does nothing without one.
+    pub fn discard_pending(&self) -> Result<(), OfflineError> {
+        let _guard = self.guard();
+        let Some(mut record) = self.load()? else {
+            return Ok(());
+        };
+        if record.pending.take().is_some() {
+            self.save(record)?;
+        }
+        Ok(())
     }
 
     /// Imports the bundle the page returned.
@@ -394,16 +457,26 @@ impl OfflineActivator {
     /// the page. The state is written before the request is returned, so a crash
     /// in between leaves the licence disabled locally, the safe direction.
     ///
-    /// Calling it again before a new request was made returns the same receipt.
+    /// The receipt is kept apart from the pending request and stays until
+    /// [`OfflineActivator::clear_deactivation_receipt`], however many
+    /// activation requests are made meanwhile. Calling this again returns the
+    /// same receipt. A second deactivation while an earlier receipt is still
+    /// outstanding is refused ([`OfflineError::InvalidRequest`]) rather than
+    /// overwriting the first: clear it once the page accepted it.
     pub fn create_deactivation_receipt(&self) -> Result<OfflineRequest, OfflineError> {
         let _guard = self.guard();
         let mut record = self.load()?.ok_or(OfflineError::StateMissing)?;
         let Some(installed) = record.installed.take() else {
-            return match record.pending {
-                Some(p) if p.kind == RequestKind::Deactivate => Ok(self.rebuild(&p)),
-                _ => Err(OfflineError::StateMissing),
+            return match &record.receipt {
+                Some(r) => Ok(self.rebuild(RequestKind::Deactivate, &r.text, &r.nonce)),
+                None => Err(OfflineError::StateMissing),
             };
         };
+        if record.receipt.is_some() {
+            return Err(OfflineError::InvalidRequest(
+                "an earlier deactivation receipt is still outstanding: clear it first",
+            ));
+        }
         let request = self.build(
             RequestKind::Deactivate,
             Some(installed.license_id),
@@ -411,9 +484,38 @@ impl OfflineActivator {
             &MachineInfo::default(),
         )?;
         record.tombstone(installed.jti);
-        record.pending = Some(pending_of(&request, self.cfg.clock.now_unix()));
+        record.receipt = Some(Receipt {
+            nonce: request.nonce.clone(),
+            digest: request.digest.clone(),
+            created: self.cfg.clock.now_unix(),
+            text: request.text.clone(),
+            license_id: installed.license_id,
+            machine_id: installed.machine_id,
+        });
         self.save(record)?;
         Ok(request)
+    }
+
+    /// The deactivation receipt that has not been cleared yet, to show again.
+    pub fn pending_receipt(&self) -> Result<Option<OfflineRequest>, OfflineError> {
+        let _guard = self.guard();
+        Ok(self
+            .load()?
+            .and_then(|record| record.receipt)
+            .map(|r| self.rebuild(RequestKind::Deactivate, &r.text, &r.nonce)))
+    }
+
+    /// Drops the deactivation receipt once the page accepted it. Does nothing
+    /// without one.
+    pub fn clear_deactivation_receipt(&self) -> Result<(), OfflineError> {
+        let _guard = self.guard();
+        let Some(mut record) = self.load()? else {
+            return Ok(());
+        };
+        if record.receipt.take().is_some() {
+            self.save(record)?;
+        }
+        Ok(())
     }
 
     /// `max(system clock, high-water mark)`. Fails with
@@ -434,14 +536,16 @@ impl OfflineActivator {
         let Some(record) = self.load()? else {
             return Ok(OfflineStatus::None);
         };
-        Ok(match (&record.installed, &record.pending) {
-            (Some(installed), _) => OfflineStatus::Installed {
-                expiry: installed.exp,
+        Ok(
+            match (&record.installed, &record.receipt, &record.pending) {
+                (Some(installed), _, _) => OfflineStatus::Installed {
+                    expiry: installed.exp,
+                },
+                (None, _, Some(p)) => OfflineStatus::Pending(p.kind),
+                (None, Some(_), None) => OfflineStatus::Tombstoned,
+                (None, None, None) => OfflineStatus::None,
             },
-            (None, Some(p)) if p.kind == RequestKind::Deactivate => OfflineStatus::Tombstoned,
-            (None, Some(p)) => OfflineStatus::Pending(p.kind),
-            (None, None) => OfflineStatus::None,
-        })
+        )
     }
 
     fn guard(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -490,11 +594,11 @@ impl OfflineActivator {
         )
     }
 
-    fn rebuild(&self, pending: &Pending) -> OfflineRequest {
+    fn rebuild(&self, kind: RequestKind, text: &str, nonce: &str) -> OfflineRequest {
         request::wrap(
-            pending.kind,
-            pending.text.clone(),
-            &pending.nonce,
+            kind,
+            text.to_owned(),
+            nonce,
             self.cfg.account_id,
             self.cfg.fingerprint.value(),
             self.cfg.page_base_url.as_deref(),
@@ -588,15 +692,5 @@ impl OfflineActivator {
             bundle: info.clone(),
             trusted_now,
         })
-    }
-}
-
-fn pending_of(request: &OfflineRequest, created: i64) -> Pending {
-    Pending {
-        kind: request.kind,
-        nonce: request.nonce.clone(),
-        digest: request.digest.clone(),
-        created,
-        text: request.text.clone(),
     }
 }

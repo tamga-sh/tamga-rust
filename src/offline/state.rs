@@ -40,15 +40,31 @@ pub trait StateBackend: Send + Sync {
     fn store(&self, bytes: &[u8]) -> std::io::Result<()>;
 }
 
-/// A request waiting for its answer.
+/// An activation or renewal request waiting for its bundle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Pending {
     pub kind: RequestKind,
     pub nonce: String,
     pub digest: String,
     pub created: i64,
-    /// The request text, so a lost deactivation receipt can be shown again.
+    /// The full request text, so a request lost on its way to the page can be
+    /// shown again instead of minting a new one.
     pub text: String,
+    pub license_id: Option<Uuid>,
+    pub machine_id: Option<Uuid>,
+}
+
+/// The deactivation request handed out when the seat was given back. It lives
+/// apart from [`Pending`] so a later activation request can never overwrite it:
+/// only an explicit clear removes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Receipt {
+    pub nonce: String,
+    pub digest: String,
+    pub created: i64,
+    pub text: String,
+    pub license_id: Uuid,
+    pub machine_id: Uuid,
 }
 
 /// The bundle in force.
@@ -77,6 +93,8 @@ impl std::fmt::Debug for Installed {
 pub(crate) struct StateRecord {
     pub v: u8,
     pub pending: Option<Pending>,
+    #[serde(default)]
+    pub receipt: Option<Receipt>,
     pub installed: Option<Installed>,
     pub high_water: i64,
     /// The last [`MAX_TOMBSTONES`] deactivated bundle ids, oldest first.
@@ -89,6 +107,7 @@ impl StateRecord {
         StateRecord {
             v: 1,
             pending: None,
+            receipt: None,
             installed: None,
             high_water: 0,
             tombstones: Vec::new(),

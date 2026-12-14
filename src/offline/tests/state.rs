@@ -23,8 +23,12 @@ fn a_modified_state_record_is_tampered_everywhere() {
         fx.act.trusted_now().map(|_| ()),
         fx.act.create_deactivation_receipt().map(|_| ()),
         fx.act
-            .create_request(RequestKind::Activate, MachineInfo::default())
+            .create_request(RequestKind::Renew, MachineInfo::default())
             .map(|_| ()),
+        fx.act.pending_request().map(|_| ()),
+        fx.act.pending_receipt().map(|_| ()),
+        fx.act.discard_pending(),
+        fx.act.clear_deactivation_receipt(),
     ] {
         let err = result.unwrap_err();
         assert_eq!(code(&err), "STATE_TAMPERED");
