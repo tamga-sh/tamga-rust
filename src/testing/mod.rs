@@ -47,6 +47,7 @@
 //! | offline proof `v3.` | [`offline_proof_v3`], [`ProofPayload`] |
 //! | signed validation reply | [`signed_validation_response`], [`SignedResponse`] |
 //! | a key set, current and retired | [`key_set`], [`signing_keys_document`] |
+//! | offline activation bundle `.tamga` | [`build_offline_bundle`], [`OfflineBundleParams`] |
 //!
 //! Signing is randomised, so two builds of the same payload differ; assert on
 //! what a verifier returns, never on the bytes. The production verifiers are
@@ -54,6 +55,7 @@
 
 mod files;
 mod keys;
+mod offline;
 mod payload;
 mod proof;
 mod response;
@@ -68,6 +70,12 @@ pub use files::{
     machine_file_from_json,
 };
 pub use keys::{key_set, signing_keys_document};
+#[cfg(test)]
+pub(crate) use offline::payload_json as offline_payload_json;
+pub use offline::{
+    armour as offline_bundle_armour, build_offline_bundle, offline_bundle_from_json,
+    OfflineBundleParams,
+};
 pub use payload::{
     FileClaims, LicensePayload, MachinePayload, DEFAULT_FINGERPRINT, DEFAULT_LICENSE_KEY,
     DEFAULT_TTL_SECS,
