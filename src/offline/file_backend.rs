@@ -314,9 +314,7 @@ fn lock_failed(path: &Path, err: &std::io::Error) -> std::io::Error {
 }
 
 fn not_regular_what(meta: &std::fs::Metadata) -> &'static str {
-    if meta.file_type().is_symlink() {
-        "the state path is a symbolic link"
-    } else if meta.is_dir() {
+    if meta.is_dir() {
         "the state path is a directory"
     } else {
         "the state path is not a regular file"
@@ -574,12 +572,11 @@ mod tests {
 
     #[test]
     fn the_default_backend_lives_in_the_namespaced_default_directory() {
-        if let Some(backend) = FileStateBackend::with_default_dir(ACCOUNT, PRODUCT) {
-            assert_eq!(
-                backend.path().parent().unwrap(),
-                FileStateBackend::default_dir(ACCOUNT, PRODUCT).unwrap()
-            );
-        }
+        let backend = FileStateBackend::with_default_dir(ACCOUNT, PRODUCT).expect("a home");
+        assert_eq!(
+            backend.path().parent().unwrap(),
+            FileStateBackend::default_dir(ACCOUNT, PRODUCT).unwrap()
+        );
     }
 
     #[cfg(unix)]
@@ -591,9 +588,11 @@ mod tests {
         backend.store(b"record").unwrap();
         std::fs::set_permissions(backend.path(), std::fs::Permissions::from_mode(0o000)).unwrap();
         // The superuser reads anything: then there is no error to look at.
-        if let Err(err) = backend.load() {
-            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
-        }
+        let loaded = backend.load();
+        assert!(
+            matches!(&loaded, Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied)
+                || matches!(loaded, Ok(Some(_)))
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -606,12 +605,14 @@ mod tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
         let backend = FileStateBackend::in_dir(&dir);
         // The superuser writes anywhere: then there is no error to look at.
-        if let Err(err) = backend.store(b"record") {
-            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
-        }
+        let stored = backend.store(b"record");
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            matches!(&stored, Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied)
+                || stored.is_ok()
+        );
+        // A refused write leaves nothing behind (not even a temp file).
+        assert!(stored.is_ok() || std::fs::read_dir(&dir).unwrap().count() == 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -763,20 +764,23 @@ mod tests {
         let made = std::process::Command::new("mkfifo")
             .arg(&lock_path)
             .status();
-        if matches!(made, Ok(status) if status.success()) {
-            let err = backend.lock().unwrap_err();
-            assert!(err.to_string().contains("not a regular file"), "{err}");
-        }
+        // Without a `mkfifo` on the machine there is no FIFO to refuse.
+        let made = matches!(made, Ok(status) if status.success());
+        assert!(
+            !made
+                || backend
+                    .lock()
+                    .is_err_and(|err| err.to_string().contains("not a regular file"))
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn default_dir_is_namespaced_by_account_and_product() {
-        if let Some(dir) = FileStateBackend::default_dir(ACCOUNT, PRODUCT) {
-            let text = dir.to_string_lossy().into_owned();
-            assert!(text.contains("tamga"));
-            assert!(text.contains(&ACCOUNT.to_string()) && text.contains(&PRODUCT.to_string()));
-        }
+        let dir = FileStateBackend::default_dir(ACCOUNT, PRODUCT).expect("a home");
+        let text = dir.to_string_lossy().into_owned();
+        assert!(text.contains("tamga"));
+        assert!(text.contains(&ACCOUNT.to_string()) && text.contains(&PRODUCT.to_string()));
     }
 
     #[cfg(unix)]
@@ -954,13 +958,16 @@ mod tests {
         let made = std::process::Command::new("mkfifo")
             .arg(backend.path())
             .status();
-        // Without a `mkfifo` on the machine there is nothing to look at.
-        if matches!(made, Ok(status) if status.success()) {
-            // A blocking open of a FIFO with no writer would hang this test.
-            let err = backend.load().unwrap_err();
-            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-            assert!(backend.store(b"x").is_err());
-        }
+        // Without a `mkfifo` on the machine there is nothing to look at. A
+        // blocking open of a FIFO with no writer would hang this test.
+        let made = matches!(made, Ok(status) if status.success());
+        assert!(
+            !made
+                || (backend
+                    .load()
+                    .is_err_and(|err| err.kind() == std::io::ErrorKind::InvalidData)
+                    && backend.store(b"x").is_err())
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

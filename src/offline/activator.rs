@@ -680,16 +680,15 @@ impl OfflineActivator {
                         &MachineInfo::default(),
                         trusted,
                     )
-                    .map_or_else(
-                        |_| receipt.clone(),
-                        |request| Receipt {
-                            nonce: request.nonce,
-                            digest: request.digest,
-                            text: request.text,
-                            created: trusted,
-                            ..receipt.clone()
-                        },
-                    ),
+                    .ok()
+                    .map(|request| Receipt {
+                        nonce: request.nonce,
+                        digest: request.digest,
+                        text: request.text,
+                        created: trusted,
+                        ..receipt.clone()
+                    })
+                    .unwrap_or(receipt.clone()),
             };
             cache.insert(receipt.jti, again.clone());
             *receipt = again;

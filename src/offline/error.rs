@@ -132,3 +132,15 @@ pub(crate) fn internal<E>(what: &'static str) -> impl FnOnce(E) -> OfflineError 
 }
 
 pub(crate) const RNG_FAILED: &str = "the operating system random number generator failed";
+
+#[cfg(test)]
+mod internal_tests {
+    use super::*;
+
+    #[test]
+    fn the_internal_adapter_discards_the_cause_and_keeps_the_what() {
+        let err = internal::<std::io::Error>("encoder")(std::io::Error::other("secret detail"));
+        assert!(matches!(err, OfflineError::Internal("encoder")));
+        assert!(!err.to_string().contains("secret"));
+    }
+}
