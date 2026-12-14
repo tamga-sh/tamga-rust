@@ -144,7 +144,7 @@ fn counting_fixture() -> (Fx, Arc<std::sync::atomic::AtomicUsize>) {
 fn every_public_call_reads_the_clock_once() {
     use std::sync::atomic::Ordering;
     let (fx, reads) = counting_fixture();
-    let mut once = |name: &str, call: &mut dyn FnMut()| {
+    let once = |name: &str, call: &mut dyn FnMut()| {
         reads.store(0, Ordering::SeqCst);
         call();
         assert_eq!(reads.load(Ordering::SeqCst), 1, "{name}");

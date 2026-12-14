@@ -70,7 +70,7 @@ impl Fx {
     }
 
     pub(super) fn sealer(&self) -> Sealer {
-        Sealer::new(&license().key, ACCOUNT, license().product_id, FINGERPRINT)
+        Sealer::new(&license().key, ACCOUNT, license().product_id, FINGERPRINT).unwrap()
     }
 
     pub(super) fn record(&self) -> StateRecord {

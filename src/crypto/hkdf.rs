@@ -78,6 +78,9 @@ const OFFLINE_STATE_SALT: &[u8] = b"tamga:offline-state-v1";
 /// The state is sealed so that editing it (to wind the high-water mark back)
 /// is detectable by anything short of the licence key and the fingerprint.
 ///
+/// The output length is fixed and valid, so the error cannot happen in
+/// practice; it is returned rather than unwrapped so this path has no panic.
+///
 /// Crate-private: the sealed-state format is an internal detail of
 /// [`crate::offline`], not an API to build on.
 ///
@@ -89,7 +92,7 @@ pub(crate) fn derive_offline_state_key(
     account_id: &str,
     product_id: &str,
     fingerprint: &str,
-) -> Zeroizing<[u8; 32]> {
+) -> Result<Zeroizing<[u8; 32]>, hkdf::InvalidLength> {
     let hk = Hkdf::<Sha256>::new(Some(OFFLINE_STATE_SALT), license_key.as_bytes());
     let mut info = Vec::with_capacity(account_id.len() + product_id.len() + fingerprint.len() + 2);
     info.extend_from_slice(account_id.as_bytes());
@@ -98,14 +101,17 @@ pub(crate) fn derive_offline_state_key(
     info.push(0);
     info.extend_from_slice(fingerprint.as_bytes());
     let mut key = Zeroizing::new([0u8; 32]);
-    hk.expand(&info, &mut key[..])
-        .expect("32 bytes is a valid HKDF-SHA256 output length (max is 255*32)");
-    key
+    hk.expand(&info, &mut key[..])?;
+    Ok(key)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn offline_key(lk: &str, account: &str, product: &str, fp: &str) -> Zeroizing<[u8; 32]> {
+        derive_offline_state_key(lk, account, product, fp).unwrap()
+    }
 
     #[test]
     fn the_license_key_is_not_recoverable_from_the_derived_key() {
@@ -140,16 +146,16 @@ mod tests {
 
     #[test]
     fn offline_state_key_binds_every_input() {
-        let base = derive_offline_state_key("lk", "acc", "prod", "fp");
-        assert_eq!(base, derive_offline_state_key("lk", "acc", "prod", "fp"));
-        assert_ne!(base, derive_offline_state_key("lk2", "acc", "prod", "fp"));
-        assert_ne!(base, derive_offline_state_key("lk", "acc2", "prod", "fp"));
-        assert_ne!(base, derive_offline_state_key("lk", "acc", "prod2", "fp"));
-        assert_ne!(base, derive_offline_state_key("lk", "acc", "prod", "fp2"));
+        let base = offline_key("lk", "acc", "prod", "fp");
+        assert_eq!(base, offline_key("lk", "acc", "prod", "fp"));
+        assert_ne!(base, offline_key("lk2", "acc", "prod", "fp"));
+        assert_ne!(base, offline_key("lk", "acc2", "prod", "fp"));
+        assert_ne!(base, offline_key("lk", "acc", "prod2", "fp"));
+        assert_ne!(base, offline_key("lk", "acc", "prod", "fp2"));
         // The 0x00 separators keep ("ab","c") and ("a","bc") apart.
         assert_ne!(
-            derive_offline_state_key("lk", "ab", "c", "fp"),
-            derive_offline_state_key("lk", "a", "bc", "fp")
+            offline_key("lk", "ab", "c", "fp"),
+            offline_key("lk", "a", "bc", "fp")
         );
         assert_ne!(base, derive_machine_file_key("lk", "fp"));
     }

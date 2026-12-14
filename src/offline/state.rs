@@ -136,15 +136,20 @@ pub(crate) struct Sealer {
 }
 
 impl Sealer {
-    pub(crate) fn new(license_key: &str, account: Uuid, product: Uuid, fingerprint: &str) -> Self {
-        Sealer {
-            key: hkdf::derive_offline_state_key(
-                license_key,
-                &account.to_string(),
-                &product.to_string(),
-                fingerprint,
-            ),
-        }
+    pub(crate) fn new(
+        license_key: &str,
+        account: Uuid,
+        product: Uuid,
+        fingerprint: &str,
+    ) -> Result<Self, OfflineError> {
+        let key = hkdf::derive_offline_state_key(
+            license_key,
+            &account.to_string(),
+            &product.to_string(),
+            fingerprint,
+        )
+        .map_err(|_| OfflineError::Internal("key derivation"))?;
+        Ok(Sealer { key })
     }
 
     /// `nonce(12) ‖ ciphertext ‖ tag(16)`, a fresh random nonce per write.
@@ -233,7 +238,7 @@ mod tests {
     const PRODUCT: Uuid = Uuid::from_u128(5);
 
     fn sealer() -> Sealer {
-        Sealer::new("LK", ACCOUNT, PRODUCT, "fp")
+        Sealer::new("LK", ACCOUNT, PRODUCT, "fp").unwrap()
     }
 
     fn record() -> StateRecord {
@@ -275,10 +280,10 @@ mod tests {
     fn a_record_does_not_open_under_another_identity() {
         let sealed = sealer().seal(&record()).unwrap();
         for other in [
-            Sealer::new("LK2", ACCOUNT, PRODUCT, "fp"),
-            Sealer::new("LK", Uuid::from_u128(40), PRODUCT, "fp"),
-            Sealer::new("LK", ACCOUNT, Uuid::from_u128(50), "fp"),
-            Sealer::new("LK", ACCOUNT, PRODUCT, "fp2"),
+            Sealer::new("LK2", ACCOUNT, PRODUCT, "fp").unwrap(),
+            Sealer::new("LK", Uuid::from_u128(40), PRODUCT, "fp").unwrap(),
+            Sealer::new("LK", ACCOUNT, Uuid::from_u128(50), "fp").unwrap(),
+            Sealer::new("LK", ACCOUNT, PRODUCT, "fp2").unwrap(),
         ] {
             assert!(matches!(
                 other.open(&sealed),
@@ -298,7 +303,8 @@ mod tests {
     #[test]
     fn a_sealed_non_record_is_tampered() {
         let key =
-            hkdf::derive_offline_state_key("LK", &ACCOUNT.to_string(), &PRODUCT.to_string(), "fp");
+            hkdf::derive_offline_state_key("LK", &ACCOUNT.to_string(), &PRODUCT.to_string(), "fp")
+                .unwrap();
         let nonce = [1u8; NONCE_LEN];
         let mut bytes = nonce.to_vec();
         bytes.extend(aes_gcm::encrypt_with_aad(&key, &nonce, AAD, b"not json").unwrap());

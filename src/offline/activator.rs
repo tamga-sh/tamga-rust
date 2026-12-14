@@ -176,7 +176,7 @@ impl OfflineActivator {
             cfg.account_id,
             cfg.product_id,
             cfg.fingerprint.value(),
-        );
+        )?;
         Ok(OfflineActivator {
             cfg,
             backend,
