@@ -32,7 +32,11 @@ pub fn decrypt(
 
 /// AES-256-GCM decryption that also authenticates `aad`, for the sealed
 /// offline state record. Same failure semantics as [`decrypt`].
-pub fn decrypt_with_aad(
+///
+/// ```compile_fail,E0603
+/// let _ = tamga::crypto::aes_gcm::decrypt_with_aad(&[0; 32], &[0; 12], b"", b"");
+/// ```
+pub(crate) fn decrypt_with_aad(
     key: &[u8; 32],
     nonce: &[u8; 12],
     aad: &[u8],
@@ -54,17 +58,24 @@ pub fn decrypt_with_aad(
 ///
 /// The caller owns nonce uniqueness: a nonce must never repeat under one key
 /// (the offline state store draws a fresh random one per write).
-pub fn encrypt_with_aad(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
+///
+/// ```compile_fail,E0603
+/// let _ = tamga::crypto::aes_gcm::encrypt_with_aad(&[0; 32], &[0; 12], b"", b"");
+/// ```
+pub(crate) fn encrypt_with_aad(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, aes_gcm::Error> {
     let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(*key));
-    cipher
-        .encrypt(
-            &Nonce::from(*nonce),
-            Payload {
-                msg: plaintext,
-                aad,
-            },
-        )
-        .expect("AES-256-GCM encryption of an in-memory buffer cannot fail")
+    cipher.encrypt(
+        &Nonce::from(*nonce),
+        Payload {
+            msg: plaintext,
+            aad,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -103,7 +114,7 @@ mod tests {
     fn aad_is_authenticated() {
         let key = [7u8; 32];
         let nonce = [1u8; 12];
-        let sealed = encrypt_with_aad(&key, &nonce, b"aad-a", b"state");
+        let sealed = encrypt_with_aad(&key, &nonce, b"aad-a", b"state").unwrap();
         assert_eq!(
             decrypt_with_aad(&key, &nonce, b"aad-a", &sealed).unwrap(),
             b"state"

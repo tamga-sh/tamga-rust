@@ -132,7 +132,8 @@ impl Sealer {
         getrandom::fill(&mut nonce).map_err(|_| {
             OfflineError::Internal("the operating system random number generator failed")
         })?;
-        let sealed = aes_gcm::encrypt_with_aad(&self.key, &nonce, AAD, &plaintext);
+        let sealed = aes_gcm::encrypt_with_aad(&self.key, &nonce, AAD, &plaintext)
+            .map_err(|_| OfflineError::Internal("the state record could not be sealed"))?;
         let mut out = nonce.to_vec();
         out.extend_from_slice(&sealed);
         Ok(out)
@@ -406,7 +407,7 @@ mod tests {
             hkdf::derive_offline_state_key("LK", &ACCOUNT.to_string(), &PRODUCT.to_string(), "fp");
         let nonce = [1u8; NONCE_LEN];
         let mut bytes = nonce.to_vec();
-        bytes.extend(aes_gcm::encrypt_with_aad(&key, &nonce, AAD, b"not json"));
+        bytes.extend(aes_gcm::encrypt_with_aad(&key, &nonce, AAD, b"not json").unwrap());
         assert!(matches!(
             sealer().open(&bytes),
             Err(OfflineError::StateTampered)

@@ -77,7 +77,14 @@ const OFFLINE_STATE_SALT: &[u8] = b"tamga:offline-state-v1";
 ///
 /// The state is sealed so that editing it (to wind the high-water mark back)
 /// is detectable by anything short of the licence key and the fingerprint.
-pub fn derive_offline_state_key(
+///
+/// Crate-private: the sealed-state format is an internal detail of
+/// [`crate::offline`], not an API to build on.
+///
+/// ```compile_fail,E0603
+/// let _ = tamga::crypto::hkdf::derive_offline_state_key("k", "a", "p", "f");
+/// ```
+pub(crate) fn derive_offline_state_key(
     license_key: &str,
     account_id: &str,
     product_id: &str,
