@@ -93,18 +93,19 @@ fn discarding_the_pending_request_refuses_its_bundle() {
     assert!(empty.backend.snapshot().is_none());
 }
 
-// --- A3: the receipt is its own thing --------------------------------------
+// --- A3: the receipts are their own thing ----------------------------------
 
 #[test]
-fn an_activation_request_never_overwrites_the_receipt() {
+fn an_activation_request_never_overwrites_a_receipt() {
     let fx = fixture();
     fx.activate();
     let receipt = fx.act.create_deactivation_receipt().unwrap();
     let activate = fx.request(RequestKind::Activate);
-    assert_ne!(activate.nonce, receipt.nonce);
+    assert_ne!(activate.nonce, receipt.request.nonce);
     // Both are available, independently.
-    assert_eq!(fx.act.pending_receipt().unwrap().unwrap(), receipt);
+    assert_eq!(fx.act.pending_receipts().unwrap(), vec![receipt.clone()]);
     assert_eq!(fx.act.pending_request().unwrap().unwrap(), activate);
+    assert!(fx.act.receipt_outstanding().unwrap());
     assert_eq!(
         fx.act.status().unwrap(),
         OfflineStatus::Pending(RequestKind::Activate)
@@ -113,41 +114,55 @@ fn an_activation_request_never_overwrites_the_receipt() {
     fx.act
         .import_bundle(&fx.bundle_for(&activate, NOW))
         .unwrap();
-    assert_eq!(fx.act.pending_receipt().unwrap().unwrap(), receipt);
+    assert_eq!(fx.act.pending_receipts().unwrap(), vec![receipt]);
     assert!(matches!(
         fx.act.status().unwrap(),
         OfflineStatus::Installed { .. }
     ));
+    assert!(fx.act.receipt_outstanding().unwrap());
 }
 
 #[test]
-fn the_receipt_stays_until_it_is_cleared() {
+fn a_receipt_stays_until_it_is_cleared_by_its_id() {
     let fx = fixture();
     fx.activate();
     let receipt = fx.act.create_deactivation_receipt().unwrap();
-    assert_eq!(fx.act.pending_receipt().unwrap().unwrap(), receipt);
+    assert_eq!(fx.act.pending_receipts().unwrap(), vec![receipt.clone()]);
+    // With nothing installed, asking again shows the same receipt.
     assert_eq!(fx.act.create_deactivation_receipt().unwrap(), receipt);
-    fx.act.clear_deactivation_receipt().unwrap();
-    assert!(fx.act.pending_receipt().unwrap().is_none());
+    assert_eq!(fx.act.status().unwrap(), OfflineStatus::Tombstoned);
+    // Clearing another id does nothing.
+    fx.act
+        .clear_deactivation_receipt(uuid::Uuid::from_u128(1))
+        .unwrap();
+    assert_eq!(fx.act.pending_receipts().unwrap().len(), 1);
+    fx.act.clear_deactivation_receipt(receipt.jti).unwrap();
+    assert!(fx.act.pending_receipts().unwrap().is_empty());
+    assert!(!fx.act.receipt_outstanding().unwrap());
     assert_eq!(fx.act.status().unwrap(), OfflineStatus::None);
     assert_eq!(
         code(&fx.act.create_deactivation_receipt().unwrap_err()),
         "STATE_MISSING"
     );
     // Clearing twice, or with no state at all, is fine.
-    fx.act.clear_deactivation_receipt().unwrap();
-    fixture().act.clear_deactivation_receipt().unwrap();
+    fx.act.clear_deactivation_receipt(receipt.jti).unwrap();
+    fixture()
+        .act
+        .clear_deactivation_receipt(receipt.jti)
+        .unwrap();
+    assert!(fixture().act.pending_receipts().unwrap().is_empty());
 }
 
 #[test]
 fn the_receipt_carries_the_ids_and_the_tombstone_outlives_the_clear() {
     let fx = fixture();
     let (verified, bundle) = fx.activate();
-    fx.act.create_deactivation_receipt().unwrap();
-    let stored = fx.record().receipt.unwrap();
+    let receipt = fx.act.create_deactivation_receipt().unwrap();
+    let stored = fx.record().receipts.remove(0);
+    assert_eq!(stored.jti, verified.bundle.jti);
     assert_eq!(stored.license_id, verified.bundle.license_id);
     assert_eq!(stored.machine_id, verified.bundle.machine_id);
-    fx.act.clear_deactivation_receipt().unwrap();
+    fx.act.clear_deactivation_receipt(receipt.jti).unwrap();
     // Clearing the receipt does not un-revoke the handed-back bundle.
     fx.request(RequestKind::Activate);
     let err = fx.act.import_bundle(&bundle).unwrap_err();
@@ -155,23 +170,118 @@ fn the_receipt_carries_the_ids_and_the_tombstone_outlives_the_clear() {
 }
 
 #[test]
-fn a_second_deactivation_does_not_overwrite_an_outstanding_receipt() {
+fn deactivate_reactivate_deactivate_gives_two_receipts() {
     let fx = fixture();
-    fx.activate();
+    let (first_verified, _) = fx.activate();
     let first = fx.act.create_deactivation_receipt().unwrap();
-    // A new activation is installed while the first receipt is still unsent.
+    // Activate again while the first receipt is still undelivered.
     let req = fx.request(RequestKind::Activate);
     fx.set_now(NOW + 10);
-    let second = build_offline_bundle(&fx.key, &fx.params(&req, NOW + 10));
-    fx.act.import_bundle(&second).unwrap();
+    let second_bundle = build_offline_bundle(&fx.key, &fx.params(&req, NOW + 10));
+    let second_verified = fx.act.import_bundle(&second_bundle).unwrap();
+    assert_ne!(second_verified.bundle.jti, first_verified.bundle.jti);
+    let second = fx.act.create_deactivation_receipt().unwrap();
+    assert_ne!(second.jti, first.jti);
+    assert_ne!(second.request.nonce, first.request.nonce);
+    assert_eq!(
+        fx.act.pending_receipts().unwrap(),
+        vec![first.clone(), second.clone()]
+    );
+    // Nothing is installed any more.
+    assert_eq!(
+        code(&fx.act.verify_installed().unwrap_err()),
+        "STATE_MISSING"
+    );
+    // With nothing installed, the latest one is what comes back.
+    assert_eq!(fx.act.create_deactivation_receipt().unwrap(), second);
+    // Clearing one leaves the other.
+    fx.act.clear_deactivation_receipt(first.jti).unwrap();
+    assert_eq!(fx.act.pending_receipts().unwrap(), vec![second]);
+}
+
+#[test]
+fn the_seventeenth_outstanding_receipt_is_refused_and_leaves_the_bundle_alone() {
+    let fx = fixture();
+    for i in 0..MAX_OUTSTANDING_RECEIPTS {
+        fx.set_now(NOW + 100 * i as i64);
+        let req = fx.request(RequestKind::Activate);
+        let bundle = build_offline_bundle(&fx.key, &fx.params(&req, NOW + 100 * i as i64));
+        fx.act.import_bundle(&bundle).unwrap();
+        fx.act.create_deactivation_receipt().unwrap();
+    }
+    assert_eq!(
+        fx.act.pending_receipts().unwrap().len(),
+        MAX_OUTSTANDING_RECEIPTS
+    );
+    fx.set_now(NOW + 100_000);
+    let req = fx.request(RequestKind::Activate);
+    let bundle = build_offline_bundle(&fx.key, &fx.params(&req, NOW + 100_000));
+    fx.act.import_bundle(&bundle).unwrap();
     let err = fx.act.create_deactivation_receipt().unwrap_err();
-    assert!(matches!(err, OfflineError::InvalidRequest(_)), "{err}");
-    // The first receipt is intact and the second bundle still installed.
-    assert_eq!(fx.act.pending_receipt().unwrap().unwrap(), first);
+    assert!(matches!(err, OfflineError::ReceiptLimit), "{err}");
+    assert_eq!(code(&err), "OFFLINE_RECEIPT_LIMIT");
     assert!(matches!(
         fx.act.status().unwrap(),
         OfflineStatus::Installed { .. }
     ));
+    fx.act.verify_installed().unwrap();
+    // Clearing one makes room.
+    let oldest = fx.act.pending_receipts().unwrap().remove(0);
+    fx.act.clear_deactivation_receipt(oldest.jti).unwrap();
+    fx.act.create_deactivation_receipt().unwrap();
+}
+
+#[test]
+fn a_receipt_drops_a_pending_renewal_but_not_a_pending_activation() {
+    let fx = fixture();
+    fx.activate();
+    fx.request(RequestKind::Renew);
+    fx.act.create_deactivation_receipt().unwrap();
+    assert!(fx.act.pending_request().unwrap().is_none());
+
+    let fx = fixture();
+    fx.activate();
+    let activate = fx.request(RequestKind::Activate);
+    fx.act.create_deactivation_receipt().unwrap();
+    assert_eq!(fx.act.pending_request().unwrap().unwrap(), activate);
+}
+
+// --- A5b: pending requests age ---------------------------------------------
+
+const THIRTY_DAYS: i64 = 30 * 24 * 60 * 60;
+
+#[test]
+fn a_pending_request_expires_after_thirty_days() {
+    let fx = fixture();
+    let req = fx.request(RequestKind::Activate);
+    let bundle = fx.bundle_for(&req, NOW);
+    fx.set_now(NOW + THIRTY_DAYS);
+    assert_eq!(
+        fx.act.status().unwrap(),
+        OfflineStatus::Pending(RequestKind::Activate),
+        "exactly thirty days is still inside the window"
+    );
+    fx.set_now(NOW + THIRTY_DAYS + 1);
+    assert_eq!(fx.act.status().unwrap(), OfflineStatus::None);
+    assert!(fx.act.pending_request().unwrap().is_none());
+    let err = fx.act.import_bundle(&bundle).unwrap_err();
+    assert!(matches!(err, OfflineError::NoPendingRequest), "{err}");
+    // A new request is a fresh one, not the stale one again.
+    let fresh = fx.request(RequestKind::Activate);
+    assert_ne!(fresh.nonce, req.nonce);
+}
+
+#[test]
+fn a_bundle_issued_before_its_request_cannot_answer_it() {
+    let fx = fixture();
+    fx.set_now(NOW + 1_000);
+    let req = fx.request(RequestKind::Activate);
+    let early = build_offline_bundle(&fx.key, &fx.params(&req, NOW + 1_000 - 301));
+    let err = fx.act.import_bundle(&early).unwrap_err();
+    assert!(matches!(err, OfflineError::NonceMismatch), "{err}");
+    // Inside the five minute slack it is accepted.
+    let ok = build_offline_bundle(&fx.key, &fx.params(&req, NOW + 1_000 - 300));
+    fx.act.import_bundle(&ok).unwrap();
 }
 
 // --- A1: unreadable state --------------------------------------------------
@@ -195,8 +305,13 @@ fn an_activation_over_tampered_state_starts_from_an_empty_record() {
     let req = fx.request(RequestKind::Activate);
     let record = fx.record();
     assert!(record.tombstones.is_empty(), "the reset forgets tombstones");
-    assert!(record.receipt.is_none());
+    assert!(record.receipts.is_empty());
     assert_eq!(record.high_water, 0);
+    assert_eq!(
+        fx.act.trusted_now().unwrap(),
+        NOW,
+        "the mark is reset in this process too"
+    );
     assert_eq!(record.pending.unwrap().nonce, req.nonce);
     assert_eq!(
         fx.act.status().unwrap(),
@@ -206,7 +321,7 @@ fn an_activation_over_tampered_state_starts_from_an_empty_record() {
         .import_bundle(&fx.bundle_for(&req, NOW))
         .expect("the fresh request completes normally");
     // The documented cost: what the old record remembered is gone.
-    assert!(fx.act.pending_receipt().unwrap().is_none());
+    assert!(fx.act.pending_receipts().unwrap().is_empty());
     let _ = (old_bundle, receipt);
 }
 

@@ -19,6 +19,14 @@ use crate::checkout::pair::verify_license_and_machine_at;
 use crate::error::CheckoutError;
 use crate::fingerprint::FingerprintInput;
 
+/// How many deactivation receipts may wait to be carried to the page.
+pub const MAX_OUTSTANDING_RECEIPTS: usize = 16;
+/// A pending request older than this is forgotten (the server's own freshness
+/// window for a request's `iat`).
+const PENDING_TTL_SECS: i64 = 30 * 24 * 60 * 60;
+/// A bundle may carry an `iat` this far before its request was created
+/// (device clock against server clock).
+const PENDING_CLOCK_SLACK_SECS: i64 = 300;
 /// The SDK identifier sent in every request.
 const SDK_ID: &str = concat!("tamga-rust/", env!("CARGO_PKG_VERSION"));
 /// A bundle may be issued this far ahead of the trusted clock.
@@ -193,6 +201,19 @@ pub struct VerifiedOffline {
     pub trusted_now: i64,
 }
 
+/// A deactivation request, with the id of the bundle it frees the seat of.
+///
+/// Non-exhaustive: it is only produced by the activator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DeactivationReceipt {
+    /// The handed-back bundle's id: the key for
+    /// [`OfflineActivator::clear_deactivation_receipt`].
+    pub jti: Uuid,
+    /// The request to carry to the page.
+    pub request: OfflineRequest,
+}
+
 /// Where an activator stands.
 ///
 /// Non-exhaustive: a `match` needs a wildcard arm.
@@ -223,7 +244,7 @@ pub enum OfflineStatus {
     /// The bundle was handed back and nothing else is pending; the
     /// deactivation receipt is waiting to be carried to the page. While a new
     /// request is also pending the status is [`OfflineStatus::Pending`] and the
-    /// receipt is still available from [`OfflineActivator::pending_receipt`].
+    /// receipts are still available from [`OfflineActivator::pending_receipts`].
     Tombstoned,
 }
 
@@ -319,7 +340,10 @@ impl OfflineActivator {
     /// empty record: the only way out of a corrupted or foreign file short of
     /// deleting it. That drops the rollback high-water mark and the list of
     /// handed-back bundles, so treat it as the deliberate reset it is. No other
-    /// operation resets anything.
+    /// operation resets anything. Like deleting the state file, the recovery
+    /// also loses the handed-back bundle ids and every outstanding deactivation
+    /// receipt: a receipt that was lost this way is not on any page, so the
+    /// vendor frees that seat in the console instead.
     pub fn create_request(
         &self,
         kind: RequestKind,
@@ -348,7 +372,7 @@ impl OfflineActivator {
             }
             _ => (self.cfg.license_id, None),
         };
-        if let Some(pending) = &record.pending {
+        if let Some(pending) = live_pending(&record, self.cfg.clock.now_unix()) {
             if pending.kind == kind
                 && pending.license_id == license_id
                 && pending.machine_id == machine_id
@@ -375,10 +399,10 @@ impl OfflineActivator {
     /// request: see [`OfflineActivator::pending_receipt`].
     pub fn pending_request(&self) -> Result<Option<OfflineRequest>, OfflineError> {
         let _guard = self.guard();
-        Ok(self
-            .load()?
-            .and_then(|record| record.pending)
-            .map(|p| self.rebuild(p.kind, &p.text, &p.nonce)))
+        let now = self.cfg.clock.now_unix();
+        Ok(self.load()?.and_then(|record| {
+            live_pending(&record, now).map(|p| self.rebuild(p.kind, &p.text, &p.nonce))
+        }))
     }
 
     /// Forgets the pending request, for example because the customer gave up
@@ -412,13 +436,13 @@ impl OfflineActivator {
         if record.tombstones.contains(&info.jti) {
             return Err(OfflineError::BundleRevoked);
         }
-        let pending = record
-            .pending
-            .as_ref()
+        let pending = live_pending(&record, self.cfg.clock.now_unix())
             .ok_or(OfflineError::NoPendingRequest)?;
         if pending.kind != info.kind
             || !secrets_equal(&pending.nonce, &info.request_nonce)
             || !secrets_equal(&pending.digest, &info.request_digest)
+            // A bundle cannot answer a request made after it was issued.
+            || info.iat < pending.created.saturating_sub(PENDING_CLOCK_SLACK_SECS)
         {
             return Err(OfflineError::NonceMismatch);
         }
@@ -428,7 +452,13 @@ impl OfflineActivator {
         // clock may have inflated, and importing one is how a device recovers
         // from a stuck CLOCK_ROLLBACK. The bundle's own `iat` is therefore the
         // floor of the time its files are checked at.
+        // The one check that still looks at the device clock: a bundle issued
+        // ahead of it means the device is behind, and only the user can fix
+        // that. Everything else is checked at `max(system, iat)`.
         let system_now = self.cfg.clock.now_unix();
+        if info.iat > system_now.saturating_add(ISSUED_AT_SKEW_SECS) {
+            return Err(CheckoutError::FileNotYetValid { iat: info.iat }.into());
+        }
         let trusted = system_now.max(info.iat);
         let verified = self.verify_files(&opened, trusted)?;
         record.installed = Some(Installed {
@@ -447,6 +477,12 @@ impl OfflineActivator {
     }
 
     /// Verifies the installed bundle. Call it at every start.
+    ///
+    /// Nothing is cached between calls: each one opens and authenticates the
+    /// state, verifies the envelope signature and both files' signatures
+    /// (ML-DSA-87) and decrypts both files. That is cheap enough for a start-up
+    /// check; keep the returned [`VerifiedOffline`] instead of calling it per
+    /// operation, and call it again when the clock may have moved far.
     ///
     /// Re-checks the signature, the identity and the pair at the trusted time,
     /// and moves the high-water mark forward (persisted at most once a minute).
@@ -475,29 +511,32 @@ impl OfflineActivator {
     }
 
     /// Hands the seat back: removes the installed bundle, remembers its id so it
-    /// cannot be re-imported, and returns the deactivation request to carry to
-    /// the page. The state is written before the request is returned, so a crash
-    /// in between leaves the licence disabled locally, the safe direction.
+    /// cannot be re-imported, and returns the deactivation receipt to carry to
+    /// the page. The state is written before the receipt is returned, so a
+    /// crash in between leaves the licence disabled locally, the safe
+    /// direction. A renewal request waiting for this seat is dropped.
     ///
-    /// The receipt is kept apart from the pending request and stays until
-    /// [`OfflineActivator::clear_deactivation_receipt`], however many
-    /// activation requests are made meanwhile. Calling this again returns the
-    /// same receipt. A second deactivation while an earlier receipt is still
-    /// outstanding is refused ([`OfflineError::InvalidRequest`]) rather than
-    /// overwriting the first: clear it once the page accepted it.
-    pub fn create_deactivation_receipt(&self) -> Result<OfflineRequest, OfflineError> {
+    /// With a bundle installed this always makes a **new** receipt, keyed by
+    /// the bundle's id, and appends it to the outstanding ones: replacing an
+    /// undelivered receipt would strand the seat it frees. With nothing
+    /// installed it returns the most recent outstanding receipt again (so a
+    /// receipt lost on its way to the page can be shown again), else
+    /// [`OfflineError::StateMissing`]. At most [`MAX_OUTSTANDING_RECEIPTS`] can
+    /// be outstanding; one more fails with [`OfflineError::ReceiptLimit`] and
+    /// leaves the installed bundle alone until one is cleared with
+    /// [`OfflineActivator::clear_deactivation_receipt`].
+    pub fn create_deactivation_receipt(&self) -> Result<DeactivationReceipt, OfflineError> {
         let _guard = self.guard();
         let mut record = self.load()?.ok_or(OfflineError::StateMissing)?;
         let Some(installed) = record.installed.take() else {
-            return match &record.receipt {
-                Some(r) => Ok(self.rebuild(RequestKind::Deactivate, &r.text, &r.nonce)),
-                None => Err(OfflineError::StateMissing),
-            };
+            return record
+                .receipts
+                .last()
+                .map(|r| self.receipt_of(r))
+                .ok_or(OfflineError::StateMissing);
         };
-        if record.receipt.is_some() {
-            return Err(OfflineError::InvalidRequest(
-                "an earlier deactivation receipt is still outstanding: clear it first",
-            ));
+        if record.receipts.len() >= MAX_OUTSTANDING_RECEIPTS {
+            return Err(OfflineError::ReceiptLimit);
         }
         let request = self.build(
             RequestKind::Deactivate,
@@ -506,35 +545,60 @@ impl OfflineActivator {
             &MachineInfo::default(),
         )?;
         record.tombstone(installed.jti);
-        record.receipt = Some(Receipt {
+        // A renewal waiting for the seat just handed back can never complete.
+        if record
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.kind == RequestKind::Renew)
+        {
+            record.pending = None;
+        }
+        let receipt = Receipt {
+            jti: installed.jti,
             nonce: request.nonce.clone(),
             digest: request.digest.clone(),
             created: self.cfg.clock.now_unix(),
             text: request.text.clone(),
             license_id: installed.license_id,
             machine_id: installed.machine_id,
-        });
+        };
+        let shown = self.receipt_of(&receipt);
+        record.receipts.push(receipt);
         self.save(record)?;
-        Ok(request)
+        Ok(shown)
     }
 
-    /// The deactivation receipt that has not been cleared yet, to show again.
-    pub fn pending_receipt(&self) -> Result<Option<OfflineRequest>, OfflineError> {
+    /// Every deactivation receipt that has not been cleared yet, oldest first,
+    /// to show again.
+    pub fn pending_receipts(&self) -> Result<Vec<DeactivationReceipt>, OfflineError> {
         let _guard = self.guard();
         Ok(self
             .load()?
-            .and_then(|record| record.receipt)
-            .map(|r| self.rebuild(RequestKind::Deactivate, &r.text, &r.nonce)))
+            .map(|record| record.receipts.iter().map(|r| self.receipt_of(r)).collect())
+            .unwrap_or_default())
     }
 
-    /// Drops the deactivation receipt once the page accepted it. Does nothing
-    /// without one.
-    pub fn clear_deactivation_receipt(&self) -> Result<(), OfflineError> {
+    /// Whether any deactivation receipt is still waiting to be carried to the
+    /// page, whatever [`OfflineActivator::status`] says (a new activation may
+    /// be installed or pending while it is).
+    pub fn receipt_outstanding(&self) -> Result<bool, OfflineError> {
+        let _guard = self.guard();
+        Ok(self
+            .load()?
+            .is_some_and(|record| !record.receipts.is_empty()))
+    }
+
+    /// Drops the receipt of the bundle `jti` once the page accepted it. Does
+    /// nothing for an id that has no outstanding receipt. The bundle stays
+    /// revoked either way.
+    pub fn clear_deactivation_receipt(&self, jti: Uuid) -> Result<(), OfflineError> {
         let _guard = self.guard();
         let Some(mut record) = self.load()? else {
             return Ok(());
         };
-        if record.receipt.take().is_some() {
+        let before = record.receipts.len();
+        record.receipts.retain(|r| r.jti != jti);
+        if record.receipts.len() != before {
             self.save(record)?;
         }
         Ok(())
@@ -558,16 +622,15 @@ impl OfflineActivator {
         let Some(record) = self.load()? else {
             return Ok(OfflineStatus::None);
         };
-        Ok(
-            match (&record.installed, &record.receipt, &record.pending) {
-                (Some(installed), _, _) => OfflineStatus::Installed {
-                    expiry: installed.exp,
-                },
-                (None, _, Some(p)) => OfflineStatus::Pending(p.kind),
-                (None, Some(_), None) => OfflineStatus::Tombstoned,
-                (None, None, None) => OfflineStatus::None,
+        let pending = live_pending(&record, self.cfg.clock.now_unix());
+        Ok(match (&record.installed, pending) {
+            (Some(installed), _) => OfflineStatus::Installed {
+                expiry: installed.exp,
             },
-        )
+            (None, Some(p)) => OfflineStatus::Pending(p.kind),
+            (None, None) if !record.receipts.is_empty() => OfflineStatus::Tombstoned,
+            (None, None) => OfflineStatus::None,
+        })
     }
 
     fn guard(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -577,9 +640,15 @@ impl OfflineActivator {
     }
 
     fn load(&self) -> Result<Option<StateRecord>, OfflineError> {
-        match self.backend.load()? {
-            Some(bytes) => self.sealer.open(&bytes).map(Some),
-            None => Ok(None),
+        match self.backend.load() {
+            Ok(Some(bytes)) => self.sealer.open(&bytes).map(Some),
+            Ok(None) => Ok(None),
+            // The backend's way of saying "something is there but it cannot be
+            // a record" (oversized, a symlink, not a file).
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+                Err(OfflineError::StateTampered)
+            }
+            Err(err) => Err(err.into()),
         }
     }
 
@@ -614,6 +683,13 @@ impl OfflineActivator {
             },
             self.cfg.page_base_url.as_deref(),
         )
+    }
+
+    fn receipt_of(&self, receipt: &Receipt) -> DeactivationReceipt {
+        DeactivationReceipt {
+            jti: receipt.jti,
+            request: self.rebuild(RequestKind::Deactivate, &receipt.text, &receipt.nonce),
+        }
     }
 
     fn rebuild(&self, kind: RequestKind, text: &str, nonce: &str) -> OfflineRequest {
@@ -715,4 +791,12 @@ impl OfflineActivator {
             trusted_now,
         })
     }
+}
+
+/// The pending request, unless it is older than [`PENDING_TTL_SECS`].
+fn live_pending(record: &StateRecord, now: i64) -> Option<&Pending> {
+    record
+        .pending
+        .as_ref()
+        .filter(|p| now.saturating_sub(p.created) <= PENDING_TTL_SECS)
 }

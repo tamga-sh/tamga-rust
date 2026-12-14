@@ -31,6 +31,12 @@ pub(crate) const MAX_TOMBSTONES: usize = 16;
 /// new one, never a mixture.
 pub trait StateBackend: Send + Sync {
     /// The stored record, or `None` when nothing was stored yet.
+    ///
+    /// An error of kind [`std::io::ErrorKind::InvalidData`] means "something is
+    /// stored but it cannot be a record" (far too large, not a regular file, a
+    /// symbolic link) and is reported as [`OfflineError::StateTampered`], which
+    /// an activation request recovers from; any other error is
+    /// [`OfflineError::Backend`].
     fn load(&self) -> std::io::Result<Option<Vec<u8>>>;
     /// Replaces the stored record.
     fn store(&self, bytes: &[u8]) -> std::io::Result<()>;
@@ -55,6 +61,8 @@ pub(crate) struct Pending {
 /// only an explicit clear removes it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Receipt {
+    /// The handed-back bundle's id, the receipt's key.
+    pub jti: Uuid,
     pub nonce: String,
     pub digest: String,
     pub created: i64,
@@ -89,8 +97,10 @@ impl std::fmt::Debug for Installed {
 pub(crate) struct StateRecord {
     pub v: u8,
     pub pending: Option<Pending>,
+    /// Outstanding deactivation receipts, oldest first, at most
+    /// `MAX_OUTSTANDING_RECEIPTS`.
     #[serde(default)]
-    pub receipt: Option<Receipt>,
+    pub receipts: Vec<Receipt>,
     pub installed: Option<Installed>,
     pub high_water: i64,
     /// The last [`MAX_TOMBSTONES`] deactivated bundle ids, oldest first.
@@ -103,7 +113,7 @@ impl StateRecord {
         StateRecord {
             v: 1,
             pending: None,
-            receipt: None,
+            receipts: Vec::new(),
             installed: None,
             high_water: 0,
             tombstones: Vec::new(),

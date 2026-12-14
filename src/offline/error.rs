@@ -19,7 +19,7 @@ use crate::error::CheckoutError;
 ///     match err {
 ///         E::BundleInvalid | E::NoPendingRequest | E::NonceMismatch | E::BundleOutdated
 ///         | E::BundleRevoked | E::ClockRollback { .. } | E::StateTampered
-///         | E::StateMissing | E::Checkout(_) | E::InvalidRequest(_) | E::Config(_)
+///         | E::StateMissing | E::ReceiptLimit | E::Checkout(_) | E::InvalidRequest(_) | E::Config(_)
 ///         | E::Internal(_) | E::Backend(_) => 1,
 ///     }
 /// }
@@ -80,6 +80,11 @@ pub enum OfflineError {
     /// QR-code budget. Names the problem, never a value.
     #[error("invalid offline request: {0}")]
     InvalidRequest(&'static str),
+    /// Too many deactivation receipts are waiting to be carried to the page;
+    /// the installed bundle was left alone. Clear one first
+    /// (`OFFLINE_RECEIPT_LIMIT`).
+    #[error("too many outstanding deactivation receipts (OFFLINE_RECEIPT_LIMIT)")]
+    ReceiptLimit,
     /// Something that cannot fail in practice did: encoding the state record,
     /// the operating system's random number generator, the AEAD. Never a
     /// statement about the stored state or the backend.
@@ -105,6 +110,7 @@ impl OfflineError {
             OfflineError::ClockRollback { .. } => Some("CLOCK_ROLLBACK"),
             OfflineError::StateTampered => Some("STATE_TAMPERED"),
             OfflineError::StateMissing => Some("STATE_MISSING"),
+            OfflineError::ReceiptLimit => Some("OFFLINE_RECEIPT_LIMIT"),
             OfflineError::Checkout(err) => err.code(),
             _ => None,
         }

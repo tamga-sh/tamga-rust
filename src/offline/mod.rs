@@ -55,8 +55,9 @@ mod state;
 mod tests;
 
 pub use activator::{
-    Clock, OfflineActivator, OfflineConfig, OfflineStatus, SystemClock, VerifiedOffline,
-    DEFAULT_ROLLBACK_TOLERANCE_SECS, MAX_ROLLBACK_TOLERANCE_SECS, MIN_ROLLBACK_TOLERANCE_SECS,
+    Clock, DeactivationReceipt, OfflineActivator, OfflineConfig, OfflineStatus, SystemClock,
+    VerifiedOffline, DEFAULT_ROLLBACK_TOLERANCE_SECS, MAX_OUTSTANDING_RECEIPTS,
+    MAX_ROLLBACK_TOLERANCE_SECS, MIN_ROLLBACK_TOLERANCE_SECS,
 };
 pub use bundle::BundleInfo;
 pub use error::OfflineError;

@@ -7,7 +7,9 @@ use crate::testing::build_offline_bundle;
 fn the_receipt_disables_the_licence_before_it_is_returned() {
     let fx = fixture();
     let (verified, bundle) = fx.activate();
-    let receipt = fx.act.create_deactivation_receipt().unwrap();
+    let made = fx.act.create_deactivation_receipt().unwrap();
+    assert_eq!(made.jti, verified.bundle.jti);
+    let receipt = made.request;
     let json = request_json(&receipt);
     assert_eq!(json["kind"], "deactivate");
     assert_eq!(json["license_id"], verified.bundle.license_id.to_string());
@@ -22,10 +24,12 @@ fn the_receipt_disables_the_licence_before_it_is_returned() {
     assert!(record.installed.is_none());
     assert_eq!(record.tombstones, vec![verified.bundle.jti]);
     assert!(record.pending.is_none());
-    let stored = record.receipt.unwrap();
+    assert_eq!(record.receipts.len(), 1);
+    let stored = &record.receipts[0];
+    assert_eq!(stored.jti, verified.bundle.jti);
     assert_eq!(
-        (stored.nonce, stored.digest),
-        (receipt.nonce, receipt.digest)
+        (&stored.nonce, &stored.digest),
+        (&receipt.nonce, &receipt.digest)
     );
     assert_eq!(
         code(&fx.act.verify_installed().unwrap_err()),

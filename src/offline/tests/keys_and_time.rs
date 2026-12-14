@@ -142,22 +142,29 @@ fn an_import_is_not_blocked_by_the_stored_mark() {
 }
 
 #[test]
-fn a_bundle_ahead_of_a_slow_clock_installs_and_then_the_clock_is_the_problem() {
+fn a_bundle_ahead_of_the_device_clock_is_not_yet_valid_beyond_one_minute() {
     let fx = fixture();
     let req = fx.request(RequestKind::Activate);
+    // The device is behind the issuer: the user has to fix the clock.
+    let err = fx
+        .act
+        .import_bundle(&fx.bundle_for(&req, NOW + 61))
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            OfflineError::Checkout(CheckoutError::FileNotYetValid { iat }) if iat == NOW + 61
+        ),
+        "{err}"
+    );
+    assert!(fx.act.pending_request().unwrap().is_some(), "still pending");
+    // Inside the skew it installs, checked at max(system, iat).
     let verified = fx
         .act
-        .import_bundle(&fx.bundle_for(&req, NOW + 500))
+        .import_bundle(&fx.bundle_for(&req, NOW + 60))
         .unwrap();
-    assert_eq!(verified.trusted_now, NOW + 500);
-    assert_eq!(fx.record().high_water, NOW + 500);
-    // The device clock is 500 s behind the issuer: beyond the 300 s tolerance.
-    assert_eq!(
-        code(&fx.act.verify_installed().unwrap_err()),
-        "CLOCK_ROLLBACK"
-    );
-    fx.set_now(NOW + 300);
-    fx.act.verify_installed().unwrap();
+    assert_eq!(verified.trusted_now, NOW + 60);
+    assert_eq!(fx.record().high_water, NOW + 60);
 }
 
 #[test]

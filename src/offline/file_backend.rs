@@ -97,22 +97,21 @@ fn non_empty_env(name: &str) -> Option<String> {
 }
 
 impl StateBackend for FileStateBackend {
-    /// Reads the file without following a symbolic link. A file larger than
-    /// [`MAX_STATE_BYTES`] is returned truncated to one byte more than that, which
-    /// no sealed record can authenticate as: the caller reports it as tampered
-    /// rather than this backend buffering whatever was put there.
+    /// Reads the file without following a symbolic link. A symbolic link, a
+    /// file that is not a regular file and one larger than [`MAX_STATE_BYTES`]
+    /// are `InvalidData` errors, which the activator reports as tampered state.
     fn load(&self) -> std::io::Result<Option<Vec<u8>>> {
         use std::io::Read as _;
         match std::fs::symlink_metadata(&self.path) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
+                    std::io::ErrorKind::InvalidData,
                     "the state path is a symbolic link; refusing to follow it",
                 ))
             }
             Ok(meta) if !meta.is_file() => {
                 return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
+                    std::io::ErrorKind::InvalidData,
                     "the state path is not a regular file",
                 ))
             }
@@ -128,6 +127,12 @@ impl StateBackend for FileStateBackend {
         let mut bytes = Vec::new();
         file.take(MAX_STATE_BYTES as u64 + 1)
             .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_STATE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the state file is larger than 2 MiB",
+            ));
+        }
         Ok(Some(bytes))
     }
 
@@ -382,7 +387,7 @@ mod tests {
         let backend = FileStateBackend::in_dir(&dir);
         std::os::unix::fs::symlink(&target, backend.path()).unwrap();
         let err = backend.load().unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("symbolic link"), "{err}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -393,7 +398,7 @@ mod tests {
         let backend = FileStateBackend::in_dir(&dir);
         std::fs::create_dir_all(backend.path()).unwrap();
         let err = backend.load().unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -403,8 +408,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let backend = FileStateBackend::in_dir(&dir);
         std::fs::write(backend.path(), vec![7u8; MAX_STATE_BYTES + 4096]).unwrap();
-        let bytes = backend.load().unwrap().unwrap();
-        assert_eq!(bytes.len(), MAX_STATE_BYTES + 1);
+        let err = backend.load().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         // A file exactly at the cap is returned whole.
         std::fs::write(backend.path(), vec![7u8; MAX_STATE_BYTES]).unwrap();
         assert_eq!(backend.load().unwrap().unwrap().len(), MAX_STATE_BYTES);

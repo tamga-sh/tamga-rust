@@ -26,9 +26,9 @@ fn a_modified_state_record_is_tampered_everywhere() {
             .create_request(RequestKind::Renew, MachineInfo::default())
             .map(|_| ()),
         fx.act.pending_request().map(|_| ()),
-        fx.act.pending_receipt().map(|_| ()),
+        fx.act.pending_receipts().map(|_| ()),
         fx.act.discard_pending(),
-        fx.act.clear_deactivation_receipt(),
+        fx.act.clear_deactivation_receipt(Uuid::from_u128(1)),
     ] {
         let err = result.unwrap_err();
         assert_eq!(code(&err), "STATE_TAMPERED");
@@ -212,5 +212,53 @@ fn an_oversized_state_file_is_tampered_and_an_activation_recovers_from_it() {
         act.status().unwrap(),
         OfflineStatus::Pending(RequestKind::Activate)
     ));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn invalid_data_from_a_backend_is_tampered_state_and_other_errors_are_not() {
+    struct Unreadable(std::io::ErrorKind);
+    impl StateBackend for Unreadable {
+        fn load(&self) -> std::io::Result<Option<Vec<u8>>> {
+            Err(std::io::Error::new(self.0, "unreadable"))
+        }
+        fn store(&self, _: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let tampered =
+        fixture_with(|c| c.state_backend(Arc::new(Unreadable(std::io::ErrorKind::InvalidData))));
+    assert_eq!(code(&tampered.act.status().unwrap_err()), "STATE_TAMPERED");
+    // ...which an activation request recovers from.
+    tampered
+        .act
+        .create_request(RequestKind::Activate, MachineInfo::default())
+        .unwrap();
+    let denied = fixture_with(|c| {
+        c.state_backend(Arc::new(Unreadable(std::io::ErrorKind::PermissionDenied)))
+    });
+    assert!(matches!(
+        denied.act.status().unwrap_err(),
+        OfflineError::Backend(_)
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_state_file_is_tampered_state() {
+    let dir = std::env::temp_dir().join(format!("tamga-offline-link-{}", Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let backend = FileStateBackend::in_dir(&dir);
+    let target = dir.join("target");
+    std::fs::write(&target, b"x").unwrap();
+    std::os::unix::fs::symlink(&target, backend.path()).unwrap();
+    let key = TestKey::generate();
+    let act = OfflineActivator::new(config(
+        &key,
+        Arc::new(backend),
+        Arc::new(AtomicI64::new(NOW)),
+    ))
+    .unwrap();
+    assert_eq!(code(&act.status().unwrap_err()), "STATE_TAMPERED");
     std::fs::remove_dir_all(&dir).unwrap();
 }
