@@ -2,7 +2,8 @@
 //! deactivation receipt and recovery from unreadable state.
 
 use super::*;
-use crate::testing::build_offline_bundle;
+use crate::checkout::key_set::SigningKeySet;
+use crate::testing::{build_offline_bundle, TestKey};
 
 // --- A2: pending request ---------------------------------------------------
 
@@ -526,4 +527,36 @@ fn a_pending_activation_is_never_reminted() {
     let req = fx.request(RequestKind::Activate);
     fx.set_now(NOW + 10 * 24 * 60 * 60);
     assert_eq!(fx.act.pending_request().unwrap().unwrap().nonce, req.nonce);
+}
+
+#[test]
+fn an_activator_without_a_backend_uses_the_default_directory_or_says_why_not() {
+    // Construction touches no disk; the default directory exists on desktop
+    // platforms and is a named configuration error where it cannot.
+    let key = TestKey::generate();
+    let lic = license();
+    let cfg = OfflineConfig::new(
+        ACCOUNT,
+        lic.product_id,
+        lic.key,
+        FINGERPRINT,
+        SigningKeySet::from_public_keys([key.public_b64()]).unwrap(),
+    );
+    match OfflineActivator::new(cfg) {
+        Ok(_) => {}
+        Err(err) => assert!(matches!(err, OfflineError::Config(_)), "{err}"),
+    }
+}
+
+#[test]
+fn discarding_with_a_record_but_nothing_pending_changes_nothing() {
+    let fx = fixture();
+    fx.activate();
+    let before = fx.backend.snapshot();
+    fx.act.discard_pending().unwrap();
+    assert_eq!(fx.backend.snapshot(), before);
+    // And with no record at all.
+    let empty = fixture();
+    empty.act.discard_pending().unwrap();
+    assert!(empty.backend.snapshot().is_none());
 }

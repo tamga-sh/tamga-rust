@@ -68,19 +68,24 @@ impl FileStateBackend {
     }
 }
 
-#[cfg(any(target_os = "ios", target_os = "android"))]
 fn default_base() -> Option<PathBuf> {
+    default_base_from(&non_empty_env)
+}
+
+/// The per-user data directory, reading the environment through `env`.
+#[cfg(any(target_os = "ios", target_os = "android"))]
+fn default_base_from(_env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     None
 }
 
 #[cfg(target_os = "windows")]
-fn default_base() -> Option<PathBuf> {
-    non_empty_env("LOCALAPPDATA").map(PathBuf::from)
+fn default_base_from(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    env("LOCALAPPDATA").map(PathBuf::from)
 }
 
 #[cfg(target_os = "macos")]
-fn default_base() -> Option<PathBuf> {
-    non_empty_env("HOME").map(|home| PathBuf::from(home).join("Library/Application Support"))
+fn default_base_from(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    env("HOME").map(|home| PathBuf::from(home).join("Library/Application Support"))
 }
 
 #[cfg(not(any(
@@ -89,11 +94,11 @@ fn default_base() -> Option<PathBuf> {
     target_os = "windows",
     target_os = "macos"
 )))]
-fn default_base() -> Option<PathBuf> {
-    non_empty_env("XDG_DATA_HOME")
+fn default_base_from(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    env("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .or_else(|| non_empty_env("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+        .or_else(|| env("HOME").map(|home| PathBuf::from(home).join(".local/share")))
 }
 
 fn non_empty_env(name: &str) -> Option<String> {
@@ -390,6 +395,141 @@ mod tests {
         assert!(backend.store(b"new").is_err());
         let files: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
         assert_eq!(files.len(), 1, "only the blocking directory remains");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn env_of<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |name| {
+            pairs
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_owned())
+        }
+    }
+
+    #[cfg(all(
+        unix,
+        not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+    ))]
+    #[test]
+    fn the_linux_base_is_xdg_data_home_when_absolute_else_home() {
+        let base = |pairs: &[(&str, &str)]| default_base_from(&env_of(pairs));
+        assert_eq!(
+            base(&[("XDG_DATA_HOME", "/data"), ("HOME", "/home/u")]),
+            Some(PathBuf::from("/data"))
+        );
+        // A relative XDG_DATA_HOME is ignored, as the XDG specification says.
+        assert_eq!(
+            base(&[("XDG_DATA_HOME", "data"), ("HOME", "/home/u")]),
+            Some(PathBuf::from("/home/u/.local/share"))
+        );
+        assert_eq!(
+            base(&[("HOME", "/home/u")]),
+            Some(PathBuf::from("/home/u/.local/share"))
+        );
+        assert_eq!(base(&[]), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_macos_base_is_application_support_under_home() {
+        assert_eq!(
+            default_base_from(&env_of(&[("HOME", "/Users/u")])),
+            Some(PathBuf::from("/Users/u/Library/Application Support"))
+        );
+        assert_eq!(default_base_from(&env_of(&[])), None);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn the_windows_base_is_local_app_data() {
+        assert_eq!(
+            default_base_from(&env_of(&[("LOCALAPPDATA", "C:\\Users\\u\\AppData\\Local")])),
+            Some(PathBuf::from("C:\\Users\\u\\AppData\\Local"))
+        );
+        assert_eq!(default_base_from(&env_of(&[])), None);
+    }
+
+    #[test]
+    fn the_default_backend_lives_in_the_namespaced_default_directory() {
+        if let Some(backend) = FileStateBackend::with_default_dir(ACCOUNT, PRODUCT) {
+            assert_eq!(
+                backend.path().parent().unwrap(),
+                FileStateBackend::default_dir(ACCOUNT, PRODUCT).unwrap()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_state_file_is_a_backend_error_not_tampering() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = scratch_dir("noread");
+        let backend = FileStateBackend::in_dir(&dir);
+        backend.store(b"record").unwrap();
+        std::fs::set_permissions(backend.path(), std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(backend.path()).is_ok() {
+            // The superuser reads anything: nothing to show here.
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+        let err = backend.load().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_cannot_take_a_file_fails_the_store_and_leaves_nothing() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = scratch_dir("nowrite");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        if std::fs::write(dir.join("probe"), b"").is_ok() {
+            // The superuser writes anywhere: nothing to show here.
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+        let backend = FileStateBackend::in_dir(&dir);
+        let err = backend.store(b"record").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_cannot_be_listed_still_takes_the_store() {
+        use std::os::unix::fs::PermissionsExt as _;
+        // The sweep of old temp files is best effort: it must not fail a write.
+        let dir = scratch_dir("nolist");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        if std::fs::read_dir(&dir).is_ok() {
+            // The superuser lists anything: nothing to show here.
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+        let backend = FileStateBackend::in_dir(&dir);
+        backend.store(b"record").unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(backend.load().unwrap().unwrap(), b"record");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_state_directory_under_a_file_is_a_store_error() {
+        let dir = scratch_dir("underfile");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("plain");
+        std::fs::write(&file, b"x").unwrap();
+        let backend = FileStateBackend::in_dir(&file);
+        assert!(backend.store(b"record").is_err());
+        // Loading under a file is "nothing there" on some systems and an
+        // error on others; it is never a panic and never data.
+        assert!(!matches!(backend.load(), Ok(Some(_))));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
