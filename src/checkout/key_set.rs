@@ -270,11 +270,36 @@ impl SigningKeySet {
         message: &[u8],
         signature: &[u8],
     ) -> Result<Option<&PublicKey>, crate::error::CryptoError> {
+        self.find_verifying_among(false, context, message, signature)
+    }
+
+    /// As [`SigningKeySet::find_verifying_key`], restricted to keys not marked
+    /// retired. Used where a signature must come from a key the issuer still
+    /// stands behind (importing a fresh offline bundle).
+    pub(crate) fn find_active_verifying_key(
+        &self,
+        context: Context,
+        message: &[u8],
+        signature: &[u8],
+    ) -> Result<Option<&PublicKey>, crate::error::CryptoError> {
+        self.find_verifying_among(true, context, message, signature)
+    }
+
+    fn find_verifying_among(
+        &self,
+        active_only: bool,
+        context: Context,
+        message: &[u8],
+        signature: &[u8],
+    ) -> Result<Option<&PublicKey>, crate::error::CryptoError> {
         if signature.len() != crate::crypto::ml_dsa::SIGNATURE_LEN {
             return Err(crate::error::CryptoError::InvalidSignature);
         }
         Ok(self
-            .keys()
+            .entries
+            .iter()
+            .filter(|entry| !(active_only && entry.retired))
+            .map(|entry| &entry.key)
             .find(|key| crate::crypto::ml_dsa::verify(key, context, message, signature).is_ok()))
     }
 

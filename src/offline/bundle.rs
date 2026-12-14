@@ -93,7 +93,7 @@ pub struct BundleInfo {
     /// When its files expire, Unix seconds; `None` for a file that never does.
     pub exp: Option<i64>,
     /// The `kid` the server says signed it (informational: the signature was
-    /// checked against every key in the set).
+    /// checked against the keys in the set).
     pub kid: String,
     /// The licence the bundle is for.
     pub license_id: Uuid,
@@ -115,9 +115,23 @@ pub(crate) struct OpenedBundle {
     pub machine_file: String,
 }
 
+/// Which keys of the compiled-in set may vouch for a bundle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyUse {
+    /// A fresh bundle being imported: only keys whose status is `active`.
+    Import,
+    /// A bundle already installed: any key in the set, so rotating a key in a
+    /// later release cannot brick it.
+    Installed,
+}
+
 /// Steps 1-3 of the import order: envelope, signature, then payload shape.
 /// Every failure is [`OfflineError::BundleInvalid`].
-pub(crate) fn open(text: &str, keys: &SigningKeySet) -> Result<OpenedBundle, OfflineError> {
+pub(crate) fn open(
+    text: &str,
+    keys: &SigningKeySet,
+    key_use: KeyUse,
+) -> Result<OpenedBundle, OfflineError> {
     if text.len() > MAX_BUNDLE_BYTES {
         return Err(OfflineError::BundleInvalid);
     }
@@ -142,7 +156,15 @@ pub(crate) fn open(text: &str, keys: &SigningKeySet) -> Result<OpenedBundle, Off
         .decode(&envelope.sig)
         .map_err(|_| OfflineError::BundleInvalid)?;
     // Nothing of `enc` is decoded unless a trusted key vouched for its bytes.
-    match keys.find_verifying_key(Context::OfflineBundle, envelope.enc.as_bytes(), &sig) {
+    let found = match key_use {
+        KeyUse::Import => {
+            keys.find_active_verifying_key(Context::OfflineBundle, envelope.enc.as_bytes(), &sig)
+        }
+        KeyUse::Installed => {
+            keys.find_verifying_key(Context::OfflineBundle, envelope.enc.as_bytes(), &sig)
+        }
+    };
+    match found {
         Ok(Some(_)) => {}
         Ok(None) | Err(_) => return Err(OfflineError::BundleInvalid),
     }

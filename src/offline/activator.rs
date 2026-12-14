@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::bundle::{self, BundleInfo, OpenedBundle};
+use super::bundle::{self, BundleInfo, KeyUse, OpenedBundle};
 use super::error::OfflineError;
 use super::request::{self, MachineInfo, OfflineRequest, RequestInputs, RequestKind};
 use super::state::{
@@ -28,6 +28,9 @@ const ISSUED_AT_SKEW_SECS: i64 = 60;
 const PERSIST_INTERVAL_SECS: i64 = 60;
 /// Default tolerance for a system clock behind the high-water mark.
 pub const DEFAULT_ROLLBACK_TOLERANCE_SECS: i64 = 300;
+/// The smallest tolerance a configuration may ask for: less would turn
+/// ordinary clock adjustments (NTP steps, DST bugs) into `CLOCK_ROLLBACK`.
+pub const MIN_ROLLBACK_TOLERANCE_SECS: i64 = 60;
 /// The largest tolerance a configuration may ask for.
 pub const MAX_ROLLBACK_TOLERANCE_SECS: i64 = 3600;
 
@@ -140,7 +143,7 @@ impl OfflineConfig {
     }
 
     /// How far the system clock may trail the highest time seen before
-    /// `CLOCK_ROLLBACK` (0 to 3600 seconds, default 300).
+    /// `CLOCK_ROLLBACK` (60 to 3600 seconds, default 300).
     #[must_use]
     pub fn rollback_tolerance_secs(mut self, secs: i64) -> Self {
         self.rollback_tolerance_secs = secs;
@@ -247,9 +250,11 @@ impl std::fmt::Debug for OfflineActivator {
 impl OfflineActivator {
     /// Builds an activator, refusing an unusable configuration.
     pub fn new(mut cfg: OfflineConfig) -> Result<Self, OfflineError> {
-        if !(0..=MAX_ROLLBACK_TOLERANCE_SECS).contains(&cfg.rollback_tolerance_secs) {
+        if !(MIN_ROLLBACK_TOLERANCE_SECS..=MAX_ROLLBACK_TOLERANCE_SECS)
+            .contains(&cfg.rollback_tolerance_secs)
+        {
             return Err(OfflineError::Config(
-                "rollback tolerance must be between 0 and 3600 seconds",
+                "rollback tolerance must be between 60 and 3600 seconds",
             ));
         }
         if cfg.license_key.is_empty() {
@@ -389,7 +394,7 @@ impl OfflineActivator {
     /// signature verified against the compiled-in keys. See the module docs of
     /// [`crate::offline`] for the error each step maps to.
     pub fn import_bundle(&self, bundle_text: &str) -> Result<VerifiedOffline, OfflineError> {
-        let opened = bundle::open(bundle_text, &self.cfg.trusted_keys)?;
+        let opened = bundle::open(bundle_text, &self.cfg.trusted_keys, KeyUse::Import)?;
         self.check_identity(&opened)?;
         let _guard = self.guard();
         let mut record = self.load()?.unwrap_or_else(StateRecord::empty);
@@ -411,10 +416,13 @@ impl OfflineActivator {
             return Err(OfflineError::NonceMismatch);
         }
         self.check_continuity(&record, &opened)?;
-        let trusted = self.trusted_from(&record)?;
-        if info.iat > trusted.saturating_add(ISSUED_AT_SKEW_SECS) {
-            return Err(CheckoutError::FileNotYetValid { iat: info.iat }.into());
-        }
+        // No rollback check against the stored mark here: a fresh bundle signed
+        // by the issuer is better evidence of the time than a mark a wrong
+        // clock may have inflated, and importing one is how a device recovers
+        // from a stuck CLOCK_ROLLBACK. The bundle's own `iat` is therefore the
+        // floor of the time its files are checked at.
+        let system_now = self.cfg.clock.now_unix();
+        let trusted = system_now.max(info.iat);
         let verified = self.verify_files(&opened, trusted)?;
         record.installed = Some(Installed {
             bundle: bundle_text.to_owned(),
@@ -425,7 +433,8 @@ impl OfflineActivator {
             machine_id: info.machine_id,
         });
         record.pending = None;
-        record.high_water = record.high_water.max(info.iat);
+        // May go down: see above.
+        record.high_water = trusted;
         self.save(record)?;
         Ok(verified)
     }
@@ -442,8 +451,14 @@ impl OfflineActivator {
         let installed = record.installed.clone().ok_or(OfflineError::StateMissing)?;
         let system_now = self.cfg.clock.now_unix();
         let trusted = self.trusted_from(&record)?;
-        let opened = bundle::open(&installed.bundle, &self.cfg.trusted_keys)?;
+        let opened = bundle::open(&installed.bundle, &self.cfg.trusted_keys, KeyUse::Installed)?;
         self.check_identity(&opened)?;
+        if opened.info.iat > trusted.saturating_add(ISSUED_AT_SKEW_SECS) {
+            return Err(CheckoutError::FileNotYetValid {
+                iat: opened.info.iat,
+            }
+            .into());
+        }
         let verified = self.verify_files(&opened, trusted)?;
         if system_now >= record.high_water.saturating_add(PERSIST_INTERVAL_SECS) {
             record.high_water = system_now;
@@ -613,7 +628,7 @@ impl OfflineActivator {
         if opened.product_id != self.cfg.product_id {
             return Err(CheckoutError::ProductMismatch.into());
         }
-        if opened.fingerprint != self.cfg.fingerprint.value() {
+        if !secrets_equal(&opened.fingerprint, self.cfg.fingerprint.value()) {
             return Err(CheckoutError::FingerprintMismatch.into());
         }
         Ok(())

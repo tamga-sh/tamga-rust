@@ -84,14 +84,16 @@ fn a_late_start_that_fails_does_not_move_the_mark_but_the_last_good_mark_still_b
 
 #[test]
 fn the_tolerance_is_configurable_and_range_checked() {
-    let fx = fixture_with(|c| c.rollback_tolerance_secs(0));
+    let fx = fixture_with(|c| c.rollback_tolerance_secs(60));
     fx.activate();
-    fx.set_now(NOW - 1);
+    fx.set_now(NOW - 60);
+    fx.act.verify_installed().unwrap();
+    fx.set_now(NOW - 61);
     assert!(matches!(
         fx.act.verify_installed().unwrap_err(),
         OfflineError::ClockRollback { .. }
     ));
-    for bad in [-1, 3_601] {
+    for bad in [-1, 0, 59, 3_601] {
         let key = TestKey::generate();
         let cfg = config(
             &key,

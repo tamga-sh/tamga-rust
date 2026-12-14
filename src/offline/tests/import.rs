@@ -338,27 +338,6 @@ fn an_expired_bundle_is_refused_and_leaves_the_request_pending() {
 }
 
 #[test]
-fn a_bundle_from_the_future_is_refused() {
-    let fx = fixture();
-    let req = fx.request(RequestKind::Activate);
-    let err = fx
-        .act
-        .import_bundle(&fx.bundle_for(&req, NOW + 500))
-        .unwrap_err();
-    assert!(
-        matches!(
-            err,
-            OfflineError::Checkout(CheckoutError::FileNotYetValid { .. })
-        ),
-        "{err}"
-    );
-    // 60 seconds ahead is inside the tolerance.
-    fx.act
-        .import_bundle(&fx.bundle_for(&req, NOW + 60))
-        .unwrap();
-}
-
-#[test]
 fn the_licence_state_and_extra_options_are_enforced() {
     let fx = fixture();
     let req = fx.request(RequestKind::Activate);
