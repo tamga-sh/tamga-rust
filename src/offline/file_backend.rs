@@ -251,9 +251,12 @@ fn open_state_file(path: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt as _;
-        // Open a reparse point (a link) itself instead of what it points at.
+        // Open a reparse point (a link) itself instead of what it points at, and
+        // let a directory open too, so that it is reported as "not a regular
+        // file" by the `fstat` after it rather than as an access error.
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
     }
     options.open(path)
 }
