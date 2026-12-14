@@ -157,9 +157,10 @@ impl OfflineConfig {
     }
 
     /// Extra requirements for the bundle's licence file (expected policies,
-    /// entitlements, `require_expiry`, ...). `expected_product_id` and
-    /// `require_encrypted` are always forced: the product is this
-    /// configuration's and an offline bundle is always encrypted.
+    /// entitlements, `require_expiry`, ...). `require_encrypted` is always
+    /// forced (an offline bundle is always encrypted) and the expected product
+    /// is this configuration's: options that name a different product are
+    /// refused by [`OfflineActivator::new`] rather than silently overridden.
     #[must_use]
     pub fn verify_options(mut self, options: LicenseVerifyOptions) -> Self {
         self.verify_options = options;
@@ -255,6 +256,13 @@ impl OfflineActivator {
             return Err(OfflineError::Config(
                 "rollback tolerance must be between 60 and 3600 seconds",
             ));
+        }
+        if let Some(product) = cfg.verify_options.expected_product_id {
+            if product != cfg.product_id {
+                return Err(OfflineError::Config(
+                    "verify options expect a different product than the configuration",
+                ));
+            }
         }
         if cfg.license_key.is_empty() {
             return Err(OfflineError::Config("license key is empty"));

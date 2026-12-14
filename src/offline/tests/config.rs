@@ -100,3 +100,27 @@ fn an_internal_failure_is_not_reported_as_state_or_backend_trouble() {
         OfflineError::StateTampered | OfflineError::Backend(_)
     ));
 }
+
+#[test]
+fn verify_options_naming_another_product_are_refused_not_overridden() {
+    let key = TestKey::generate();
+    let backend = Arc::new(MemoryStateBackend::new());
+    let clock = Arc::new(AtomicI64::new(NOW));
+    let product = license().product_id;
+    let wrong = config(&key, backend.clone(), clock.clone()).verify_options(
+        crate::checkout::options::LicenseVerifyOptions {
+            expected_product_id: Some(Uuid::from_u128(0xdead)),
+            ..Default::default()
+        },
+    );
+    let err = OfflineActivator::new(wrong).unwrap_err();
+    assert!(matches!(err, OfflineError::Config(_)), "{err}");
+    // The same product is fine, and so is leaving it out.
+    let same = config(&key, backend.clone(), clock.clone()).verify_options(
+        crate::checkout::options::LicenseVerifyOptions {
+            expected_product_id: Some(product),
+            ..Default::default()
+        },
+    );
+    assert!(OfflineActivator::new(same).is_ok());
+}

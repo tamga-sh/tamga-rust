@@ -84,6 +84,15 @@ impl MachineInfo {
         {
             check_text(text, MAX_MACHINE_TEXT_BYTES, "machine text member")?;
         }
+        if self.cores.is_some_and(|n| n < 0) {
+            return Err(OfflineError::InvalidRequest("machine cores is negative"));
+        }
+        if self.memory.is_some_and(|n| n < 0) {
+            return Err(OfflineError::InvalidRequest("machine memory is negative"));
+        }
+        if self.disk.is_some_and(|n| n < 0) {
+            return Err(OfflineError::InvalidRequest("machine disk is negative"));
+        }
         Ok(())
     }
 }
@@ -182,11 +191,63 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Free text, as the server accepts it: 1 to `max` bytes, not whitespace-only,
+/// and none of the Unicode categories Cc (control), Cf (format: bidi overrides,
+/// zero-width characters, the BOM, the soft hyphen), Zl and Zp (line and
+/// paragraph separators).
 fn check_text(value: &str, max: usize, what: &'static str) -> Result<(), OfflineError> {
-    if value.is_empty() || value.len() > max || value.chars().any(char::is_control) {
+    if value.is_empty()
+        || value.len() > max
+        || value.chars().all(char::is_whitespace)
+        || value.chars().any(is_forbidden_char)
+    {
         return Err(OfflineError::InvalidRequest(what));
     }
     Ok(())
+}
+
+fn is_forbidden_char(c: char) -> bool {
+    /// General category Cf, Unicode 15.
+    const FORMAT: &[(u32, u32)] = &[
+        (0x00AD, 0x00AD),
+        (0x0600, 0x0605),
+        (0x061C, 0x061C),
+        (0x06DD, 0x06DD),
+        (0x070F, 0x070F),
+        (0x0890, 0x0891),
+        (0x08E2, 0x08E2),
+        (0x180E, 0x180E),
+        (0x200B, 0x200F),
+        (0x202A, 0x202E),
+        (0x2060, 0x2064),
+        (0x2066, 0x206F),
+        (0xFEFF, 0xFEFF),
+        (0xFFF9, 0xFFFB),
+        (0x110BD, 0x110BD),
+        (0x110CD, 0x110CD),
+        (0x13430, 0x1343F),
+        (0x1BCA0, 0x1BCA3),
+        (0x1D173, 0x1D17A),
+        (0xE0001, 0xE0001),
+        (0xE0020, 0xE007F),
+    ];
+    let cp = u32::from(c);
+    c.is_control()
+        || matches!(cp, 0x2028 | 0x2029)
+        || FORMAT.iter().any(|&(lo, hi)| (lo..=hi).contains(&cp))
+}
+
+/// The SDK identifier: ordinary text shaped `<name>/<version>`.
+fn check_sdk(sdk: &str) -> Result<(), OfflineError> {
+    const WHAT: &str = "sdk identifier";
+    if sdk.len() > MAX_SDK_BYTES {
+        return Err(OfflineError::InvalidRequest(WHAT));
+    }
+    check_text(sdk, MAX_SDK_BYTES, WHAT)?;
+    match sdk.split_once('/') {
+        Some((name, version)) if !name.is_empty() && !version.is_empty() => Ok(()),
+        _ => Err(OfflineError::InvalidRequest(WHAT)),
+    }
 }
 
 /// A fresh random nonce, base64url without padding.
@@ -228,9 +289,7 @@ pub(crate) fn encode(
     if inputs.fingerprint.is_empty() || inputs.fingerprint.len() > MAX_FINGERPRINT_BYTES {
         return Err(OfflineError::InvalidRequest("fingerprint length"));
     }
-    if inputs.sdk.is_empty() || inputs.sdk.len() > MAX_SDK_BYTES {
-        return Err(OfflineError::InvalidRequest("sdk identifier length"));
-    }
+    check_sdk(inputs.sdk)?;
     inputs.machine.validate()?;
     let payload = Payload {
         v: 1,
@@ -448,5 +507,112 @@ mod tests {
         let b = new_nonce().unwrap();
         assert_ne!(a, b);
         assert_eq!(URL_SAFE_NO_PAD.decode(&a).unwrap().len(), NONCE_BYTES);
+    }
+
+    fn rejected(machine: MachineInfo) -> bool {
+        let descriptor = json!({"scheme": "custom"});
+        encode(&inputs(&descriptor, &machine, "n"), None).is_err()
+    }
+
+    #[test]
+    fn machine_text_rejects_control_format_and_separator_characters() {
+        for bad in [
+            "a\u{0}b",
+            "a\nb",
+            "a\u{7f}b",
+            "a\u{202e}b",   // right-to-left override (Cf)
+            "a\u{200b}b",   // zero-width space (Cf)
+            "\u{feff}host", // BOM (Cf)
+            "a\u{ad}b",     // soft hyphen (Cf)
+            "a\u{2028}b",   // line separator (Zl)
+            "a\u{2029}b",   // paragraph separator (Zp)
+            "a\u{e0041}b",  // tag character (Cf)
+            "   ",
+            "\u{3000}", // ideographic space: whitespace only
+            "",
+        ] {
+            for member in 0..3 {
+                let mut machine = MachineInfo::default();
+                match member {
+                    0 => machine.name = Some(bad.into()),
+                    1 => machine.hostname = Some(bad.into()),
+                    _ => machine.platform = Some(bad.into()),
+                }
+                assert!(rejected(machine), "member {member}: {bad:?}");
+            }
+        }
+        // Ordinary text, including inner spaces and non-Latin scripts, is fine.
+        let descriptor = json!({"scheme": "custom"});
+        let machine = MachineInfo {
+            name: Some("Ünal's laptop 💻".into()),
+            hostname: Some("host.example".into()),
+            platform: Some("windows 11".into()),
+            ..Default::default()
+        };
+        assert!(encode(&inputs(&descriptor, &machine, "n"), None).is_ok());
+    }
+
+    #[test]
+    fn machine_numbers_must_not_be_negative() {
+        for machine in [
+            MachineInfo {
+                cores: Some(-1),
+                ..Default::default()
+            },
+            MachineInfo {
+                memory: Some(-1),
+                ..Default::default()
+            },
+            MachineInfo {
+                disk: Some(i64::MIN),
+                ..Default::default()
+            },
+        ] {
+            assert!(rejected(machine));
+        }
+        let descriptor = json!({"scheme": "custom"});
+        let zero = MachineInfo {
+            cores: Some(0),
+            memory: Some(0),
+            disk: Some(0),
+            ..Default::default()
+        };
+        assert!(encode(&inputs(&descriptor, &zero, "n"), None).is_ok());
+    }
+
+    #[test]
+    fn the_sdk_identifier_is_name_slash_version_of_ordinary_text() {
+        let descriptor = json!({"scheme": "custom"});
+        let machine = MachineInfo::default();
+        for bad in [
+            "tamga-rust",
+            "/1.0",
+            "tamga-rust/",
+            "/",
+            "   ",
+            "",
+            "tamga\u{202e}/1",
+            "tamga/1\n",
+            "tamga/1\u{200b}",
+        ] {
+            let mut input = inputs(&descriptor, &machine, "n");
+            input.sdk = bad;
+            assert!(encode(&input, None).is_err(), "{bad:?}");
+        }
+        let mut input = inputs(&descriptor, &machine, "n");
+        input.sdk = "tamga-rust/1.2.3-rc.1+build";
+        assert!(encode(&input, None).is_ok());
+    }
+
+    #[test]
+    fn the_fingerprint_has_only_the_length_rule() {
+        let descriptor = json!({"scheme": "custom"});
+        let machine = MachineInfo::default();
+        // Online activation accepts any text of 1 to 255 bytes.
+        for fp in [" ", "a b", "x\u{200b}y", "line\nbreak"] {
+            let mut input = inputs(&descriptor, &machine, "n");
+            input.fingerprint = fp;
+            assert!(encode(&input, None).is_ok(), "{fp:?}");
+        }
     }
 }
