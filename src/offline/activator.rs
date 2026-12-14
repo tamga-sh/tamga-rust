@@ -8,10 +8,9 @@ use zeroize::Zeroizing;
 
 use super::bundle::{self, BundleInfo, KeyUse, OpenedBundle};
 use super::error::OfflineError;
+use super::file_backend::FileStateBackend;
 use super::request::{self, MachineInfo, OfflineRequest, RequestInputs, RequestKind};
-use super::state::{
-    FileStateBackend, Installed, Pending, Receipt, Sealer, StateBackend, StateRecord,
-};
+use super::state::{Installed, Pending, Receipt, Sealer, StateBackend, StateRecord};
 use crate::checkout::key_set::SigningKeySet;
 use crate::checkout::license_file::{unix_now, VerifiedLicenseFile};
 use crate::checkout::machine_file::VerifiedMachineFile;

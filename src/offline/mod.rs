@@ -48,6 +48,7 @@
 mod activator;
 mod bundle;
 mod error;
+mod file_backend;
 mod request;
 mod state;
 #[cfg(test)]
@@ -59,8 +60,9 @@ pub use activator::{
 };
 pub use bundle::BundleInfo;
 pub use error::OfflineError;
+pub use file_backend::FileStateBackend;
 pub use request::{
     request_digest, MachineInfo, OfflineRequest, RequestKind, MAX_REQUEST_BYTES, NONCE_BYTES,
     REQUEST_PREFIX,
 };
-pub use state::{FileStateBackend, MemoryStateBackend, StateBackend};
+pub use state::{MemoryStateBackend, StateBackend};
