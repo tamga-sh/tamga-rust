@@ -323,7 +323,7 @@ fn the_vector_signatures_verify_under_their_own_context_and_no_other() {
             Kind::License => Context::LicenseFile,
             Kind::Machine => Context::MachineFile,
         };
-        for ctx in Context::ALL {
+        for ctx in Context::ALL.iter().copied() {
             assert_eq!(
                 ml_dsa::verify(&key, ctx, enc.as_bytes(), &sig).is_ok(),
                 ctx == own,

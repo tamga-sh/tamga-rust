@@ -72,7 +72,24 @@ const SPKI_PREFIX: [u8; 22] = [
 
 /// The format a signature was made for. Each variant is one FIPS 204 context
 /// string; the strings are part of the wire contract.
+///
+/// Non-exhaustive: a new signed format adds a context in a minor release, so
+/// another crate's `match` needs a wildcard arm.
+///
+/// ```compile_fail,E0004
+/// use tamga::crypto::ml_dsa::Context as C;
+/// fn f(c: C) -> u8 {
+///     match c {
+///         C::LicenseFile => 0,
+///         C::MachineFile => 1,
+///         C::OfflineProof => 2,
+///         C::ValidationResponse => 3,
+///         C::OfflineBundle => 4,
+///     }
+/// }
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Context {
     /// `-----BEGIN LICENSE FILE-----` certificates: `tamga/license-file/v1`.
     LicenseFile,
@@ -89,7 +106,7 @@ pub enum Context {
 
 impl Context {
     /// Every context, in a fixed order.
-    pub const ALL: [Context; 5] = [
+    pub const ALL: &'static [Context] = &[
         Context::LicenseFile,
         Context::MachineFile,
         Context::OfflineProof,
@@ -530,10 +547,10 @@ mod tests {
     #[test]
     fn accepts_a_valid_signature_under_its_own_context_only() {
         let key = TestKey::generate();
-        for signed_as in Context::ALL {
+        for signed_as in Context::ALL.iter().copied() {
             let sig = key.sign(signed_as, b"data");
             assert_eq!(sig.len(), SIGNATURE_LEN);
-            for checked_as in Context::ALL {
+            for checked_as in Context::ALL.iter().copied() {
                 let outcome = verify(&key.public, checked_as, b"data", &sig);
                 if signed_as == checked_as {
                     assert_eq!(outcome, Ok(()));
@@ -549,7 +566,7 @@ mod tests {
     fn an_empty_context_signature_never_verifies() {
         let key = TestKey::generate();
         let sig = key.sign_with_context_bytes(b"", b"data");
-        for ctx in Context::ALL {
+        for ctx in Context::ALL.iter().copied() {
             assert_eq!(
                 verify(&key.public, ctx, b"data", &sig),
                 Err(CryptoError::VerificationFailed)

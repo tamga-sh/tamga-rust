@@ -54,7 +54,7 @@ fn a_generated_key_publishes_the_server_encodings() {
         .kid()
         .bytes()
         .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
-    for context in Context::ALL {
+    for context in Context::ALL.iter().copied() {
         assert_eq!(key.sign(context, b"m").len(), SIGNATURE_LEN);
     }
     assert_ne!(
@@ -138,9 +138,9 @@ fn the_key_can_be_shared_across_threads() {
 #[test]
 fn a_signature_under_another_or_an_empty_context_never_verifies() {
     let key = TestKey::generate();
-    for signed_as in Context::ALL {
+    for signed_as in Context::ALL.iter().copied() {
         let sig = key.sign(signed_as, b"data");
-        for checked_as in Context::ALL.into_iter().filter(|c| *c != signed_as) {
+        for checked_as in Context::ALL.iter().copied().filter(|c| *c != signed_as) {
             assert_eq!(
                 ml_dsa::verify(&key.public, checked_as, b"data", &sig),
                 Err(CryptoError::VerificationFailed)
@@ -148,7 +148,7 @@ fn a_signature_under_another_or_an_empty_context_never_verifies() {
         }
     }
     let empty = key.sign_with_context_bytes(b"", b"data");
-    for context in Context::ALL {
+    for context in Context::ALL.iter().copied() {
         assert!(ml_dsa::verify(&key.public, context, b"data", &empty).is_err());
     }
 }
