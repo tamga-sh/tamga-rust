@@ -7,8 +7,10 @@ use uuid::Uuid;
 
 use super::state::{StateBackend, StateGuard};
 
-const FILE_NAME: &str = "offline-state-v1.bin";
-const TEMP_PREFIX: &str = ".offline-state-v1.bin.";
+/// Per-SDK, so two Tamga SDKs on one host for the same account and product
+/// never read each other's record (each SDK's plaintext layout is its own).
+const FILE_NAME: &str = "offline-state-rust-v1.bin";
+const TEMP_PREFIX: &str = ".offline-state-rust-v1.bin.";
 const TEMP_SUFFIX: &str = ".tmp";
 const LOCK_SUFFIX: &str = ".lock";
 /// How long a writer waits for another process's lock.
@@ -39,7 +41,9 @@ const RENAME_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis
 /// application updating the same record serialise instead of overwriting each
 /// other. The lock is advisory and belongs to the lock file's inode, so a
 /// process that swaps that file out defeats it (inherent to advisory locks).
-/// The directory is made absolute when the backend is built.
+/// The directory is made absolute when the backend is built. The file is named
+/// `offline-state-rust-v1.bin`, so another Tamga SDK sharing the directory keeps
+/// its own file.
 #[derive(Debug, Clone)]
 pub struct FileStateBackend {
     dir: PathBuf,
