@@ -40,6 +40,49 @@ pub trait StateBackend: Send + Sync {
     fn load(&self) -> std::io::Result<Option<Vec<u8>>>;
     /// Replaces the stored record.
     fn store(&self, bytes: &[u8]) -> std::io::Result<()>;
+
+    /// Takes the backend's exclusive lock and returns a guard that releases it
+    /// when dropped.
+    ///
+    /// The activator holds it from the moment it re-loads the record to the
+    /// moment it has stored the changed one, so two writers (two processes of
+    /// one application, say) never overwrite each other's update. The default
+    /// holds nothing, which is right for a backend that is only ever used by
+    /// one activator; a shared store (a file, a keychain item) should return a
+    /// real lock. Never lock the same backend again while holding the guard.
+    fn lock(&self) -> std::io::Result<StateGuard<'_>> {
+        Ok(StateGuard::none())
+    }
+}
+
+/// Holds a [`StateBackend`]'s lock until dropped.
+#[must_use = "the lock is released as soon as the guard is dropped"]
+pub struct StateGuard<'a> {
+    _held: Box<dyn Held + 'a>,
+}
+
+trait Held {}
+impl<T> Held for T {}
+
+impl<'a> StateGuard<'a> {
+    /// A guard that holds nothing.
+    pub fn none() -> Self {
+        Self::new(())
+    }
+
+    /// A guard that keeps `held` (a lock guard, an open lock file) alive until
+    /// it is dropped.
+    pub fn new<T: 'a>(held: T) -> Self {
+        StateGuard {
+            _held: Box::new(held),
+        }
+    }
+}
+
+impl std::fmt::Debug for StateGuard<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StateGuard").finish_non_exhaustive()
+    }
 }
 
 /// An activation or renewal request waiting for its bundle.
@@ -194,6 +237,7 @@ impl Sealer {
 #[derive(Debug, Default)]
 pub struct MemoryStateBackend {
     bytes: std::sync::Mutex<Option<Vec<u8>>>,
+    writer: std::sync::Mutex<()>,
 }
 
 impl MemoryStateBackend {
@@ -227,6 +271,14 @@ impl StateBackend for MemoryStateBackend {
     fn store(&self, bytes: &[u8]) -> std::io::Result<()> {
         self.set(Some(bytes.to_vec()));
         Ok(())
+    }
+
+    fn lock(&self) -> std::io::Result<StateGuard<'_>> {
+        Ok(StateGuard::new(
+            self.writer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        ))
     }
 }
 

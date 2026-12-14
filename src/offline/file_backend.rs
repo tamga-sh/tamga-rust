@@ -5,11 +5,12 @@ use std::path::{Path, PathBuf};
 
 use uuid::Uuid;
 
-use super::state::StateBackend;
+use super::state::{StateBackend, StateGuard};
 
 const FILE_NAME: &str = "offline-state-v1.bin";
 const TEMP_PREFIX: &str = ".offline-state-v1.bin.";
 const TEMP_SUFFIX: &str = ".tmp";
+const LOCK_SUFFIX: &str = ".lock";
 /// A real record is a few kilobytes (it holds one bundle); this is generous.
 pub(crate) const MAX_STATE_BYTES: usize = 2 * 1024 * 1024;
 const STALE_TEMP_AGE: std::time::Duration = std::time::Duration::from_secs(60);
@@ -24,11 +25,14 @@ const RENAME_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis
 /// owns its permissions. The state path is never followed through a symbolic
 /// link, and a directory or other non-regular entry there is neither read nor
 /// replaced nor deleted (`STATE_TAMPERED` on load, an error naming the path on
-/// store). The file is read through a 2 MiB cap. A temp file
+/// store); a symbolic link is the exception on store, which renames the new
+/// file over the link itself (the target is never touched), so the recovery from
+/// tampered state works. The file is read through a 2 MiB cap. A temp file
 /// left behind by a crash is never read, and the next write removes those older
-/// than a minute. The file is not locked: two processes of one application writing the
-/// same record can overwrite each other (the later write wins), so run one
-/// activator per (account, product) per device.
+/// than a minute. A read-modify-write holds an exclusive advisory lock on a
+/// sibling `.lock` file (`flock` / `LockFileEx`), so two processes of one
+/// application updating the same record serialise instead of overwriting each
+/// other. The directory is made absolute when the backend is built.
 #[derive(Debug, Clone)]
 pub struct FileStateBackend {
     path: PathBuf,
@@ -36,9 +40,14 @@ pub struct FileStateBackend {
 
 impl FileStateBackend {
     /// A backend keeping its file in `dir` (created on first write).
+    ///
+    /// The directory is made absolute now, so a later change of the working
+    /// directory cannot move the record.
     pub fn in_dir(dir: impl AsRef<Path>) -> Self {
+        let dir = dir.as_ref();
+        let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
         FileStateBackend {
-            path: dir.as_ref().join(FILE_NAME),
+            path: dir.join(FILE_NAME),
         }
     }
 
@@ -153,10 +162,11 @@ impl StateBackend for FileStateBackend {
             .path
             .parent()
             .ok_or_else(|| std::io::Error::other("state path has no parent directory"))?;
-        // Never replace, and never delete, something that is not a regular file:
-        // the way out is the owner's to take.
+        // Never replace, and never delete, a directory or another entry that is
+        // not a regular file: the way out is the owner's to take. A symbolic
+        // link is replaced itself by the rename, never followed.
         match std::fs::symlink_metadata(&self.path) {
-            Ok(meta) if !meta.is_file() => {
+            Ok(meta) if !meta.is_file() && !meta.file_type().is_symlink() => {
                 return Err(std::io::Error::other(format!(
                     "{}: {}; the SDK never deletes it, remove it by hand and retry",
                     self.path.display(),
@@ -190,6 +200,27 @@ impl StateBackend for FileStateBackend {
         }
         sync_dir(dir);
         Ok(())
+    }
+
+    fn lock(&self) -> std::io::Result<StateGuard<'_>> {
+        let dir = self
+            .path
+            .parent()
+            .ok_or_else(|| std::io::Error::other("state path has no parent directory"))?;
+        create_private_dir(dir)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut name = self.path.clone().into_os_string();
+        name.push(LOCK_SUFFIX);
+        let file = options.open(PathBuf::from(name))?;
+        file.lock()?;
+        // Dropping the file closes it, which releases the lock.
+        Ok(StateGuard::new(file))
     }
 }
 
@@ -534,6 +565,29 @@ mod tests {
     }
 
     #[test]
+    fn the_lock_serialises_writers_across_handles() {
+        let dir = scratch_dir("lock");
+        let first = FileStateBackend::in_dir(&dir);
+        let second = FileStateBackend::in_dir(&dir);
+        let held = first.lock().unwrap();
+        let entered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = entered.clone();
+        let waiter = std::thread::spawn(move || {
+            let _guard = second.lock().unwrap();
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(
+            !entered.load(std::sync::atomic::Ordering::SeqCst),
+            "the second writer got in while the first held the lock"
+        );
+        drop(held);
+        waiter.join().unwrap();
+        assert!(entered.load(std::sync::atomic::Ordering::SeqCst));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn default_dir_is_namespaced_by_account_and_product() {
         if let Some(dir) = FileStateBackend::default_dir(ACCOUNT, PRODUCT) {
             let text = dir.to_string_lossy().into_owned();
@@ -692,19 +746,18 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_symlink_is_neither_followed_nor_replaced() {
+    fn a_symlink_is_replaced_by_a_store_and_never_followed() {
         let dir = scratch_dir("linkstore");
         std::fs::create_dir_all(&dir).unwrap();
         let backend = FileStateBackend::in_dir(&dir);
         let target = dir.join("target");
         std::fs::write(&target, b"precious").unwrap();
         std::os::unix::fs::symlink(&target, backend.path()).unwrap();
-        let err = backend.store(b"new").unwrap_err();
+        let err = backend.load().unwrap_err();
         assert!(err.to_string().contains("symbolic link"), "{err}");
-        assert!(std::fs::symlink_metadata(backend.path())
-            .unwrap()
-            .file_type()
-            .is_symlink());
+        backend.store(b"new").unwrap();
+        assert!(std::fs::symlink_metadata(backend.path()).unwrap().is_file());
+        assert_eq!(backend.load().unwrap().unwrap(), b"new");
         assert_eq!(std::fs::read(&target).unwrap(), b"precious");
         std::fs::remove_dir_all(&dir).unwrap();
     }

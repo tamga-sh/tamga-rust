@@ -116,6 +116,7 @@ pub(super) fn code(err: &OfflineError) -> &'static str {
     err.code().unwrap_or("-")
 }
 
+mod concurrency;
 mod config;
 mod deactivation;
 mod import;

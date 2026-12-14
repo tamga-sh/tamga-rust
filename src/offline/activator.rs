@@ -228,7 +228,7 @@ impl OfflineActivator {
                 "use create_deactivation_receipt for a deactivation",
             ));
         }
-        let _guard = self.guard();
+        let _guard = self.writer()?;
         let now = self.cfg.clock.now_unix();
         let mut record = match self.load() {
             Ok(record) => record.unwrap_or_else(StateRecord::empty),
@@ -289,7 +289,7 @@ impl OfflineActivator {
     /// on it. A bundle that answers it is refused afterwards
     /// ([`OfflineError::NoPendingRequest`]). Does nothing without one.
     pub fn discard_pending(&self) -> Result<(), OfflineError> {
-        let _guard = self.guard();
+        let _guard = self.writer()?;
         let Some(mut record) = self.load()? else {
             return Ok(());
         };
@@ -307,7 +307,7 @@ impl OfflineActivator {
     pub fn import_bundle(&self, bundle_text: &str) -> Result<VerifiedOffline, OfflineError> {
         let opened = bundle::open(bundle_text, &self.cfg.trusted_keys, KeyUse::Import)?;
         self.check_identity(&opened)?;
-        let _guard = self.guard();
+        let _guard = self.writer()?;
         let system_now = self.cfg.clock.now_unix();
         let mut record = self.load()?.unwrap_or_else(StateRecord::empty);
         let info = &opened.info;
@@ -330,7 +330,7 @@ impl OfflineActivator {
         let trusted = system_now.max(info.iat);
         let verified = self.verify_files(&opened, trusted)?;
         record.installed = Some(Installed {
-            bundle: bundle_text.to_owned(),
+            bundle: opened.canonical.clone(),
             jti: info.jti,
             iat: info.iat,
             exp: info.exp,
@@ -383,23 +383,41 @@ impl OfflineActivator {
     /// A persistence failure is returned: continuing without it would silently
     /// weaken the rollback protection.
     pub fn verify_installed(&self) -> Result<VerifiedOffline, OfflineError> {
-        let _guard = self.guard();
         let system_now = self.cfg.clock.now_unix();
-        let mut record = self.load()?.ok_or(OfflineError::StateMissing)?;
-        let installed = record.installed.clone().ok_or(OfflineError::StateMissing)?;
-        let trusted = self.trusted_from(&record, system_now)?;
-        let opened = bundle::open(&installed.bundle, &self.cfg.trusted_keys, KeyUse::Installed)?;
-        self.check_identity(&opened)?;
-        if opened.info.iat > trusted.saturating_add(ISSUED_AT_SKEW_SECS) {
-            return Err(CheckoutError::FileNotYetValid {
-                iat: opened.info.iat,
+        let (verified, raise) = {
+            let _guard = self.guard();
+            let record = self.load()?.ok_or(OfflineError::StateMissing)?;
+            let installed = record.installed.clone().ok_or(OfflineError::StateMissing)?;
+            if record.tombstones.contains(&installed.jti) {
+                return Err(OfflineError::BundleRevoked);
             }
-            .into());
-        }
-        let verified = self.verify_files(&opened, trusted)?;
-        if system_now >= record.high_water.saturating_add(PERSIST_INTERVAL_SECS) {
-            record.high_water = system_now;
-            self.save(record)?;
+            let trusted = self.trusted_from(&record, system_now)?;
+            let opened =
+                bundle::open(&installed.bundle, &self.cfg.trusted_keys, KeyUse::Installed)?;
+            self.check_identity(&opened)?;
+            if opened.info.iat > trusted.saturating_add(ISSUED_AT_SKEW_SECS) {
+                return Err(CheckoutError::FileNotYetValid {
+                    iat: opened.info.iat,
+                }
+                .into());
+            }
+            let verified = self.verify_files(&opened, trusted)?;
+            (
+                verified,
+                system_now >= record.high_water.saturating_add(PERSIST_INTERVAL_SECS),
+            )
+        };
+        if raise {
+            // Never write back the record verified above: another writer may
+            // have changed it since. Re-load under the lock and only raise
+            // the mark on that one (A27).
+            let _guard = self.writer()?;
+            if let Some(mut fresh) = self.load()? {
+                if system_now >= fresh.high_water.saturating_add(PERSIST_INTERVAL_SECS) {
+                    fresh.high_water = fresh.high_water.max(system_now);
+                    self.save(fresh)?;
+                }
+            }
         }
         Ok(verified)
     }
@@ -420,7 +438,7 @@ impl OfflineActivator {
     /// leaves the installed bundle alone until one is cleared with
     /// [`OfflineActivator::clear_deactivation_receipt`].
     pub fn create_deactivation_receipt(&self) -> Result<DeactivationReceipt, OfflineError> {
-        let _guard = self.guard();
+        let _guard = self.writer()?;
         let now = self.cfg.clock.now_unix();
         let mut record = self.load()?.ok_or(OfflineError::StateMissing)?;
         let Some(installed) = record.installed.take() else {
@@ -477,8 +495,18 @@ impl OfflineActivator {
     /// activation and renewal requests are not re-made, a bundle for their nonce
     /// may be on its way.
     pub fn pending_receipts(&self) -> Result<Vec<DeactivationReceipt>, OfflineError> {
-        let _guard = self.guard();
         let now = self.cfg.clock.now_unix();
+        {
+            let _guard = self.guard();
+            let Some(record) = self.load()? else {
+                return Ok(Vec::new());
+            };
+            if !record.receipts.iter().any(|r| receipt_needs_remint(r, now)) {
+                return Ok(record.receipts.iter().map(|r| self.receipt_of(r)).collect());
+            }
+        }
+        // Something has to be made again: do it on a freshly loaded record.
+        let _guard = self.writer()?;
         let Some(mut record) = self.load()? else {
             return Ok(Vec::new());
         };
@@ -488,7 +516,8 @@ impl OfflineActivator {
         Ok(record.receipts.iter().map(|r| self.receipt_of(r)).collect())
     }
 
-    /// Makes every receipt older than seven days again (fresh nonce and time,
+    /// Makes every receipt older than seven days, or dated more than five
+    /// minutes ahead of now, again (fresh nonce and time,
     /// same bundle, licence and machine). Returns whether any changed.
     fn remint_stale_receipts(
         &self,
@@ -497,7 +526,7 @@ impl OfflineActivator {
     ) -> Result<bool, OfflineError> {
         let mut changed = false;
         for receipt in &mut record.receipts {
-            if now.saturating_sub(receipt.created) <= RECEIPT_REMINT_AFTER_SECS {
+            if !receipt_needs_remint(receipt, now) {
                 continue;
             }
             let request = self.build(
@@ -530,7 +559,7 @@ impl OfflineActivator {
     /// nothing for an id that has no outstanding receipt. The bundle stays
     /// revoked either way.
     pub fn clear_deactivation_receipt(&self, jti: Uuid) -> Result<(), OfflineError> {
-        let _guard = self.guard();
+        let _guard = self.writer()?;
         let Some(mut record) = self.load()? else {
             return Ok(());
         };
@@ -562,6 +591,13 @@ impl OfflineActivator {
         let Some(record) = self.load()? else {
             return Ok(OfflineStatus::None);
         };
+        if record
+            .installed
+            .as_ref()
+            .is_some_and(|installed| record.tombstones.contains(&installed.jti))
+        {
+            return Err(OfflineError::BundleRevoked);
+        }
         let pending = live_pending(&record, now);
         Ok(match (&record.installed, pending) {
             (Some(installed), _) => OfflineStatus::Installed {
@@ -570,6 +606,18 @@ impl OfflineActivator {
             (None, Some(p)) => OfflineStatus::Pending(p.kind),
             (None, None) if !record.receipts.is_empty() => OfflineStatus::Tombstoned,
             (None, None) => OfflineStatus::None,
+        })
+    }
+
+    /// The process lock plus the backend's own exclusive lock: held from the
+    /// re-load of a record to the moment its changed copy is stored, so two
+    /// writers never overwrite each other's update (A27).
+    fn writer(&self) -> Result<WriteGuard<'_>, OfflineError> {
+        let process = self.guard();
+        let backend = self.backend.lock()?;
+        Ok(WriteGuard {
+            _backend: backend,
+            _process: process,
         })
     }
 
@@ -736,6 +784,18 @@ impl OfflineActivator {
 
 /// The pending request, unless it is older than [`PENDING_TTL_SECS`] or was
 /// made more than [`PENDING_FUTURE_SLACK_SECS`] ahead of the trusted time.
+/// A receipt older than seven days, or dated more than five minutes ahead.
+fn receipt_needs_remint(receipt: &Receipt, now: i64) -> bool {
+    now.saturating_sub(receipt.created) > RECEIPT_REMINT_AFTER_SECS
+        || receipt.created > now.saturating_add(PENDING_FUTURE_SLACK_SECS)
+}
+
+/// Both locks of a write; the backend's is released first.
+struct WriteGuard<'a> {
+    _backend: super::state::StateGuard<'a>,
+    _process: std::sync::MutexGuard<'a, ()>,
+}
+
 fn live_pending(record: &StateRecord, system_now: i64) -> Option<&Pending> {
     let trusted = system_now.max(record.high_water);
     record.pending.as_ref().filter(|p| {

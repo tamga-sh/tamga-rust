@@ -28,11 +28,32 @@ const SHA256_HEX_LEN: usize = 64;
 /// Unknown members are tolerated here and in the payload: the signature covers
 /// `enc` as a string, so a member the server adds later cannot be smuggled in,
 /// and a deployed SDK must keep working when one appears.
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 struct Envelope {
     enc: String,
     sig: String,
     alg: String,
+}
+
+/// Columns of the armoured body, as the server wraps it.
+const PEM_COLUMNS: usize = 64;
+
+impl Envelope {
+    /// The bundle re-armoured from the three signed members alone: unknown
+    /// members, whitespace and anything around the armour are dropped, so what
+    /// is stored is never larger than what the issuer signed.
+    fn armoured(&self) -> Result<String, OfflineError> {
+        let json = serde_json::to_vec(self).map_err(|_| OfflineError::BundleInvalid)?;
+        let body = B64.encode(json);
+        let mut text = String::from(PEM_HEADER);
+        for line in body.as_bytes().chunks(PEM_COLUMNS) {
+            text.push('\n');
+            text.push_str(std::str::from_utf8(line).map_err(|_| OfflineError::BundleInvalid)?);
+        }
+        text.push('\n');
+        text.push_str(PEM_FOOTER);
+        Ok(text)
+    }
 }
 
 #[derive(Deserialize)]
@@ -116,6 +137,8 @@ pub(crate) struct OpenedBundle {
     pub fingerprint: String,
     pub license_file: String,
     pub machine_file: String,
+    /// The bundle in its canonical armour: what is stored (A29).
+    pub canonical: String,
 }
 
 /// Which keys of the compiled-in set may vouch for a bundle.
@@ -176,10 +199,11 @@ pub(crate) fn open(
         .map_err(|_| OfflineError::BundleInvalid)?;
     let payload: Payload =
         serde_json::from_slice(&payload_json).map_err(|_| OfflineError::BundleInvalid)?;
-    shape(payload)
+    let canonical = envelope.armoured()?;
+    shape(payload, canonical)
 }
 
-fn shape(payload: Payload) -> Result<OpenedBundle, OfflineError> {
+fn shape(payload: Payload, canonical: String) -> Result<OpenedBundle, OfflineError> {
     let Payload { data, meta } = payload;
     let attrs = data.attributes;
     if data.resource_type != RESOURCE_TYPE
@@ -217,5 +241,6 @@ fn shape(payload: Payload) -> Result<OpenedBundle, OfflineError> {
         fingerprint: attrs.fingerprint,
         license_file: attrs.license_file,
         machine_file: attrs.machine_file,
+        canonical,
     })
 }

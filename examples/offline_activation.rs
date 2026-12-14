@@ -102,8 +102,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     }
 
-    // What every start of the application does.
-    let verified = activator.verify_installed()?;
+    // What every start of the application does. A record that stopped
+    // authenticating since the status check above gets the same recovery: an
+    // activation request from an empty record.
+    let verified = match activator.verify_installed() {
+        Ok(verified) => verified,
+        Err(OfflineError::StateTampered) => {
+            let request =
+                activator.create_request(RequestKind::Activate, MachineInfo::default())?;
+            show(&request)?;
+            return Ok(());
+        }
+        Err(other) => return Err(other.into()),
+    };
     println!(
         "licence {} verified at trusted time {}",
         verified.license.license.id, verified.trusted_now

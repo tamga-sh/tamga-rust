@@ -294,14 +294,45 @@ fn recovery_over_a_directory_fails_loudly_and_deletes_nothing() {
 
 #[cfg(unix)]
 #[test]
-fn recovery_over_a_symlink_leaves_the_link_and_its_target_alone() {
+fn recovery_over_a_symlink_replaces_the_link_and_leaves_its_target_alone() {
     let dir = std::env::temp_dir().join(format!("tamga-offline-linkrec-{}", Uuid::now_v7()));
     std::fs::create_dir_all(&dir).unwrap();
     let backend = FileStateBackend::in_dir(&dir);
     let target = dir.join("target");
     std::fs::write(&target, b"precious").unwrap();
     std::os::unix::fs::symlink(&target, backend.path()).unwrap();
-    let link = backend.path().to_path_buf();
+    let state_path = backend.path().to_path_buf();
+    let key = TestKey::generate();
+    let act = OfflineActivator::new(config(
+        &key,
+        Arc::new(backend),
+        Arc::new(AtomicI64::new(NOW)),
+    ))
+    .unwrap();
+    assert_eq!(code(&act.status().unwrap_err()), "STATE_TAMPERED");
+    // A30: the A1 recovery works; the link goes, what it pointed at stays.
+    act.create_request(RequestKind::Activate, MachineInfo::default())
+        .unwrap();
+    assert!(std::fs::symlink_metadata(&state_path).unwrap().is_file());
+    assert_eq!(std::fs::read(&target).unwrap(), b"precious");
+    assert!(matches!(act.status().unwrap(), OfflineStatus::Pending(_)));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn recovery_over_a_fifo_is_refused_and_leaves_it_in_place() {
+    let dir = std::env::temp_dir().join(format!("tamga-offline-fiforec-{}", Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let backend = FileStateBackend::in_dir(&dir);
+    let made = std::process::Command::new("mkfifo")
+        .arg(backend.path())
+        .status();
+    if !made.is_ok_and(|status| status.success()) {
+        std::fs::remove_dir_all(&dir).unwrap();
+        return; // no mkfifo on this machine
+    }
+    let state_path = backend.path().to_path_buf();
     let key = TestKey::generate();
     let act = OfflineActivator::new(config(
         &key,
@@ -313,11 +344,23 @@ fn recovery_over_a_symlink_leaves_the_link_and_its_target_alone() {
     let err = act
         .create_request(RequestKind::Activate, MachineInfo::default())
         .unwrap_err();
-    assert!(matches!(err, OfflineError::Backend(_)), "{err}");
-    assert!(std::fs::symlink_metadata(&link)
+    let OfflineError::Backend(io) = &err else {
+        panic!("expected a backend error, got {err}");
+    };
+    assert!(io.to_string().contains(&state_path.display().to_string()));
+    use std::os::unix::fs::FileTypeExt as _;
+    assert!(std::fs::symlink_metadata(&state_path)
         .unwrap()
         .file_type()
-        .is_symlink());
-    assert_eq!(std::fs::read(&target).unwrap(), b"precious");
+        .is_fifo());
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_relative_state_directory_is_made_absolute_at_construction() {
+    let backend = FileStateBackend::in_dir("relative-state-dir");
+    assert!(backend.path().is_absolute(), "{:?}", backend.path());
+    assert!(backend
+        .path()
+        .ends_with("relative-state-dir/offline-state-v1.bin"));
 }

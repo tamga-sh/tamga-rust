@@ -794,6 +794,14 @@ match status {
         // The system clock is behind the highest time this device has seen.
         // Importing a fresh renewal is the way out: it carries the real time.
         Err(OfflineError::ClockRollback { .. }) => { /* your policy */ }
+        // The record stopped authenticating since `status()` looked at it:
+        // the same recovery, an activation request from an empty record.
+        Err(OfflineError::StateTampered) => {
+            let request = activator.create_request(RequestKind::Activate, MachineInfo::default())?;
+            /* show request.url / request.file_bytes to the customer */
+        }
+        // `OFFLINE_BUNDLE_REVOKED`: the installed bundle was handed back.
+        Err(OfflineError::BundleRevoked) => { /* your policy */ }
         Err(other) => return Err(other.into()),
     },
     // A request is already out: show the same one again, never a new one per
@@ -878,8 +886,19 @@ Also:
   returned on the server.
 - A weak fingerprint (`OS_INSTALL`) on a cloned image lets the clone decrypt the
   same bundle; use hardware fingerprints and a bounded `offline_ttl`.
-- Two processes of one application writing the same state file can overwrite each
-  other; run one activator per (account, product) per device.
+- Every state update is a read-modify-write under an exclusive advisory lock
+  (`StateBackend::lock`; the file backend takes `flock` / `LockFileEx` on a
+  sibling `.lock` file), so two processes of one application serialise instead
+  of overwriting each other. A custom backend shared between processes must
+  implement `lock` too. `verify_installed` only raises the high-water mark on a
+  freshly re-loaded record, and every read refuses an installed bundle whose id
+  is in the handed-back list (`OFFLINE_BUNDLE_REVOKED`).
+- The installed bundle is stored in canonical armour (the signed `enc` and
+  `sig` only), never the imported text, so unsigned padding cannot grow the
+  record. A symbolic link at the state path is `STATE_TAMPERED` on load and is
+  replaced (never followed) by the next store, which is what makes the recovery
+  below work; a directory, FIFO or device there is refused and never deleted.
+  The state directory is made absolute when the backend is built.
 - A failing state write fails the call (`verify_installed` included) rather than
   continuing with weaker rollback protection.
 - A state file that no longer authenticates is `STATE_TAMPERED`. Authentication

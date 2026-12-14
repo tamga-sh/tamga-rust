@@ -87,4 +87,4 @@ pub use request::{
     request_digest, MachineInfo, OfflineRequest, RequestKind, MAX_REQUEST_BYTES, NONCE_BYTES,
     REQUEST_PREFIX,
 };
-pub use state::{MemoryStateBackend, StateBackend};
+pub use state::{MemoryStateBackend, StateBackend, StateGuard};
