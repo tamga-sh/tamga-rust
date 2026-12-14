@@ -24,8 +24,10 @@ const RESOURCE_TYPE: &str = "offline-bundles";
 /// A bundle is ~25-30 KB; anything near this is not one.
 const MAX_BUNDLE_BYTES: usize = 1024 * 1024;
 
+/// Unknown members are tolerated here and in the payload: the signature covers
+/// `enc` as a string, so a member the server adds later cannot be smuggled in,
+/// and a deployed SDK must keep working when one appears.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Envelope {
     enc: String,
     sig: String,

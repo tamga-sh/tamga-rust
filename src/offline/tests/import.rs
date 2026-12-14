@@ -90,6 +90,9 @@ fn a_bundle_of_another_kind_than_the_pending_request_is_a_nonce_mismatch() {
     assert!(matches!(err, OfflineError::NonceMismatch));
 }
 
+/// The one message every refusal up to and including the signature carries.
+const FIXED_MESSAGE: &str = "offline bundle is invalid (OFFLINE_BUNDLE_INVALID)";
+
 #[test]
 fn every_forgery_is_the_same_single_error() {
     let fx = fixture();
@@ -166,6 +169,7 @@ fn every_forgery_is_the_same_single_error() {
     for (name, text) in cases {
         let err = fx.act.import_bundle(&text).unwrap_err();
         assert!(matches!(err, OfflineError::BundleInvalid), "{name}: {err}");
+        assert_eq!(err.to_string(), FIXED_MESSAGE, "{name}");
     }
     // The pending request survives every refused bundle.
     fx.act.import_bundle(&good).unwrap();
@@ -251,7 +255,41 @@ fn a_correctly_signed_but_malformed_payload_is_invalid() {
         };
         let err = fx.act.import_bundle(&text).unwrap_err();
         assert!(matches!(err, OfflineError::BundleInvalid), "{name}: {err}");
+        assert_eq!(err.to_string(), FIXED_MESSAGE, "{name}");
     }
+}
+
+#[test]
+fn members_the_sdk_does_not_know_are_tolerated() {
+    let fx = fixture();
+    let req = fx.request(RequestKind::Activate);
+    let good = fx.bundle_for(&req, NOW);
+
+    // An extra member of the envelope; the signature covers only `enc`.
+    let body: String = good
+        .lines()
+        .filter(|l| !l.starts_with("-----"))
+        .collect::<String>();
+    let mut envelope: Value = serde_json::from_slice(&B64.decode(body).unwrap()).unwrap();
+    envelope["next_year"] = serde_json::json!({"anything": [1, 2]});
+    let widened = wrap_body(envelope.to_string().as_bytes());
+    fx.act.import_bundle(&widened).unwrap();
+    // A fresh activator for the payload case.
+    let second = fixture();
+    let req = second.request(RequestKind::Activate);
+    let mut payload: Value = serde_json::from_str(&crate::testing::offline_payload_json(
+        &second.key,
+        &second.params(&req, NOW),
+    ))
+    .unwrap();
+    payload["links"] = serde_json::json!({"self": "x"});
+    payload["data"]["future"] = 1.into();
+    payload["data"]["attributes"]["future"] = "x".into();
+    payload["meta"]["future"] = true.into();
+    second
+        .act
+        .import_bundle(&offline_bundle_from_json(&second.key, &payload.to_string()))
+        .unwrap();
 }
 
 #[test]
