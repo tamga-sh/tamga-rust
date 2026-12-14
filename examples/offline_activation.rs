@@ -24,8 +24,8 @@ use std::sync::Arc;
 
 use tamga::checkout::key_set::SigningKeySet;
 use tamga::offline::{
-    FileStateBackend, MachineInfo, OfflineActivator, OfflineConfig, OfflineRequest, OfflineStatus,
-    RequestKind,
+    FileStateBackend, MachineInfo, OfflineActivator, OfflineConfig, OfflineError, OfflineRequest,
+    OfflineStatus, RequestKind,
 };
 
 fn show(request: &OfflineRequest) -> std::io::Result<()> {
@@ -71,7 +71,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let verified = activator.import_bundle(&std::fs::read_to_string(path)?)?;
             println!("installed bundle {}", verified.bundle.jti);
         }
-        None => match activator.status()? {
+        None => match activator.status().or_else(|err| match err {
+            // Unreadable state: an activation request starts over from an empty
+            // record (see `create_request` for what that forgets).
+            OfflineError::StateTampered => Ok(OfflineStatus::None),
+            other => Err(other),
+        })? {
             OfflineStatus::Installed { .. } => println!("already activated"),
             // A request is already out: show the same one again. Minting a new
             // one at every start would invalidate the one the customer carries.

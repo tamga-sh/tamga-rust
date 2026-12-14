@@ -777,8 +777,18 @@ let activator = OfflineActivator::new(
         .page_base_url("https://console.example.com"),
 )?;
 
-// At every start of the application:
-match activator.status()? {
+// At every start of the application. A state file that cannot be read
+// (`StateTampered`: corrupted, written for another key, or not a regular file)
+// is not fatal: an activation request starts over from an empty record, which
+// forgets the rollback mark and any receipt still to be handed in (see
+// `create_request`). A directory or link at that path is never deleted: remove
+// it by hand when the backend says so.
+let status = match activator.status() {
+    Ok(status) => status,
+    Err(OfflineError::StateTampered) => OfflineStatus::None,
+    Err(other) => return Err(other.into()),
+};
+match status {
     OfflineStatus::Installed { .. } => match activator.verify_installed() {
         Ok(verified) => { /* run: verified.license / verified.machine are checked */ }
         // The system clock is behind the highest time this device has seen.
@@ -789,7 +799,11 @@ match activator.status()? {
     // A request is already out: show the same one again, never a new one per
     // start, or the bundle the customer is fetching would no longer match.
     OfflineStatus::Pending(_) => {
-        let request = activator.pending_request()?.expect("pending");
+        // `None` only if it expired between the two calls: ask for a new one.
+        let request = match activator.pending_request()? {
+            Some(request) => request,
+            None => activator.create_request(RequestKind::Activate, MachineInfo::default())?,
+        };
         // Show `request.url` as a QR code, or save `request.file_bytes` as `request.file_name`.
     }
     _ => {
