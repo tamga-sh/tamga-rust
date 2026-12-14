@@ -19,7 +19,7 @@ use crate::error::CheckoutError;
 ///     match err {
 ///         E::BundleInvalid | E::NoPendingRequest | E::NonceMismatch | E::BundleOutdated
 ///         | E::BundleRevoked | E::ClockRollback { .. } | E::StateTampered
-///         | E::StateMissing | E::ReceiptLimit | E::AlreadyInstalled | E::Checkout(_) | E::InvalidRequest(_) | E::Config(_)
+///         | E::StateMissing | E::ReceiptLimit | E::AlreadyInstalled | E::Checkout(_) | E::InvalidRequest(_) | E::RequestTooLarge | E::Config(_)
 ///         | E::Internal(_) | E::Backend(_) => 1,
 ///     }
 /// }
@@ -83,6 +83,13 @@ pub enum OfflineError {
     /// QR-code budget. Names the problem, never a value.
     #[error("invalid offline request: {0}")]
     InvalidRequest(&'static str),
+    /// The built request is longer than the 1536 bytes a QR code and the
+    /// server's parser allow (`OFFLINE_REQUEST_TOO_LARGE`). An SDK-only name:
+    /// it never travels on the wire and is not the server's
+    /// `OFFLINE_REQUEST_INVALID`. Shorten the machine name, hostname or
+    /// platform.
+    #[error("offline request is longer than 1536 bytes (OFFLINE_REQUEST_TOO_LARGE)")]
+    RequestTooLarge,
     /// Too many deactivation receipts are waiting to be carried to the page;
     /// the installed bundle was left alone. Clear one first
     /// (`OFFLINE_RECEIPT_LIMIT`).
@@ -119,6 +126,7 @@ impl OfflineError {
             OfflineError::StateMissing => Some("STATE_MISSING"),
             OfflineError::ReceiptLimit => Some("OFFLINE_RECEIPT_LIMIT"),
             OfflineError::AlreadyInstalled => Some("OFFLINE_ALREADY_INSTALLED"),
+            OfflineError::RequestTooLarge => Some("OFFLINE_REQUEST_TOO_LARGE"),
             OfflineError::Checkout(err) => err.code(),
             _ => None,
         }

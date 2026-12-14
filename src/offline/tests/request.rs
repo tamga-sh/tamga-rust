@@ -102,7 +102,10 @@ fn an_oversized_request_is_refused_and_changes_nothing() {
         ..Default::default()
     };
     let err = act.create_request(RequestKind::Activate, big).unwrap_err();
-    assert!(matches!(err, OfflineError::InvalidRequest(_)), "{err}");
+    // A47: the size cap has its own cross-SDK name, never the server's
+    // OFFLINE_REQUEST_INVALID.
+    assert!(matches!(err, OfflineError::RequestTooLarge), "{err}");
+    assert_eq!(code(&err), "OFFLINE_REQUEST_TOO_LARGE");
     assert!(backend.snapshot().is_none());
 }
 
