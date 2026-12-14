@@ -40,7 +40,7 @@ fn no_offline_vector_is_missing_from_provenance() {
                 .strip_prefix(DIR)
                 .unwrap()
                 .to_string_lossy()
-                .into_owned();
+                .replace('\\', "/");
             assert!(provenance.contains(&format!("`{rel}`")), "{rel}");
         }
     }
