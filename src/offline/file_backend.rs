@@ -755,6 +755,11 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), b"precious");
         std::fs::remove_file(&lock_path).unwrap();
 
+        // A directory cannot be opened for writing: the plain open error.
+        std::fs::create_dir(&lock_path).unwrap();
+        assert!(backend.lock().is_err());
+        std::fs::remove_dir(&lock_path).unwrap();
+
         let made = std::process::Command::new("mkfifo")
             .arg(&lock_path)
             .status();

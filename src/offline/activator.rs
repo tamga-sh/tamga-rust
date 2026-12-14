@@ -643,24 +643,26 @@ impl OfflineActivator {
                 {
                     kept.clone()
                 }
-                _ => {
-                    let Ok(request) = self.build(
+                // One that cannot be made again (the system's random number
+                // generator failed) is shown as it is.
+                _ => self
+                    .build(
                         RequestKind::Deactivate,
                         Some(receipt.license_id),
                         Some(receipt.machine_id),
                         &MachineInfo::default(),
                         trusted,
-                    ) else {
-                        continue;
-                    };
-                    Receipt {
-                        nonce: request.nonce,
-                        digest: request.digest,
-                        text: request.text,
-                        created: trusted,
-                        ..receipt.clone()
-                    }
-                }
+                    )
+                    .map_or_else(
+                        |_| receipt.clone(),
+                        |request| Receipt {
+                            nonce: request.nonce,
+                            digest: request.digest,
+                            text: request.text,
+                            created: trusted,
+                            ..receipt.clone()
+                        },
+                    ),
             };
             cache.insert(receipt.jti, again.clone());
             *receipt = again;

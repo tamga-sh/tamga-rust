@@ -704,3 +704,73 @@ fn a_reader_is_not_held_up_by_a_writer_waiting_for_the_backend_lock() {
     release_tx.send(()).unwrap();
     writer.join().unwrap();
 }
+
+#[test]
+fn a_request_another_writer_made_while_this_one_waited_is_handed_out() {
+    let key = TestKey::generate();
+    let clock = Arc::new(AtomicI64::new(NOW));
+    let memory = Arc::new(MemoryStateBackend::new());
+    let other = Arc::new(activator_over(&key, memory.clone(), &clock));
+    let made = Arc::new(Mutex::new(None));
+    let interleaving = Arc::new(Interleaving {
+        inner: memory,
+        hook: Mutex::new(Some(Box::new({
+            let (other, made) = (other.clone(), made.clone());
+            move || {
+                *made.lock().unwrap() = Some(
+                    other
+                        .create_request(RequestKind::Activate, MachineInfo::default())
+                        .unwrap(),
+                );
+            }
+        }))),
+    });
+    let mine = activator_over(&key, interleaving, &clock)
+        .create_request(RequestKind::Activate, MachineInfo::default())
+        .unwrap();
+    // Not a second request that would strand the first.
+    assert_eq!(mine.nonce, made.lock().unwrap().as_ref().unwrap().nonce);
+}
+
+#[test]
+fn a_seat_handed_back_by_another_writer_while_this_one_waited_shows_that_receipt() {
+    let key = TestKey::generate();
+    let clock = Arc::new(AtomicI64::new(NOW));
+    let memory = Arc::new(MemoryStateBackend::new());
+    let other = Arc::new(activator_over(&key, memory.clone(), &clock));
+    install(&key, &other, NOW);
+    let made = Arc::new(Mutex::new(None));
+    let interleaving = Arc::new(Interleaving {
+        inner: memory,
+        hook: Mutex::new(Some(Box::new({
+            let (other, made) = (other.clone(), made.clone());
+            move || *made.lock().unwrap() = Some(other.create_deactivation_receipt().unwrap())
+        }))),
+    });
+    let mine = activator_over(&key, interleaving, &clock)
+        .create_deactivation_receipt()
+        .unwrap();
+    assert_eq!(&mine, made.lock().unwrap().as_ref().unwrap());
+}
+
+#[test]
+fn only_the_receipts_that_need_it_are_made_again() {
+    let fx = fixture();
+    fx.activate();
+    let first = fx.act.create_deactivation_receipt().unwrap();
+    // A second seat, handed back later.
+    let req = fx.request(RequestKind::Activate);
+    let mut params = fx.params(&req, NOW + 1);
+    params.jti = Uuid::from_u128(77);
+    fx.act
+        .import_bundle(&build_offline_bundle(&fx.key, &params))
+        .unwrap();
+    let second = fx.act.create_deactivation_receipt().unwrap();
+    let mut record = fx.record();
+    record.receipts[0].created = NOW - 8 * 24 * 3600;
+    fx.backend.set(Some(fx.sealer().seal(&record).unwrap()));
+    let shown = fx.act.pending_receipts().unwrap();
+    assert_eq!(shown.len(), 2);
+    assert_ne!(shown[0].request.nonce, first.request.nonce, "the stale one");
+    assert_eq!(shown[1], second, "the fresh one is left alone");
+}
