@@ -69,6 +69,33 @@ pub fn derive_license_file_key(license_key: &str) -> Zeroizing<[u8; 32]> {
     key
 }
 
+const OFFLINE_STATE_SALT: &[u8] = b"tamga:offline-state-v1";
+
+/// Derives the 32-byte AES-256-GCM key that seals the offline activation state
+/// record: `salt = "tamga:offline-state-v1"`, `ikm = license_key`,
+/// `info = account_id ‖ 0x00 ‖ product_id ‖ 0x00 ‖ fingerprint`.
+///
+/// The state is sealed so that editing it (to wind the high-water mark back)
+/// is detectable by anything short of the licence key and the fingerprint.
+pub fn derive_offline_state_key(
+    license_key: &str,
+    account_id: &str,
+    product_id: &str,
+    fingerprint: &str,
+) -> Zeroizing<[u8; 32]> {
+    let hk = Hkdf::<Sha256>::new(Some(OFFLINE_STATE_SALT), license_key.as_bytes());
+    let mut info = Vec::with_capacity(account_id.len() + product_id.len() + fingerprint.len() + 2);
+    info.extend_from_slice(account_id.as_bytes());
+    info.push(0);
+    info.extend_from_slice(product_id.as_bytes());
+    info.push(0);
+    info.extend_from_slice(fingerprint.as_bytes());
+    let mut key = Zeroizing::new([0u8; 32]);
+    hk.expand(&info, &mut key[..])
+        .expect("32 bytes is a valid HKDF-SHA256 output length (max is 255*32)");
+    key
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,6 +129,22 @@ mod tests {
             derive_license_file_key("LK-1"),
             derive_license_file_key("LK-2")
         );
+    }
+
+    #[test]
+    fn offline_state_key_binds_every_input() {
+        let base = derive_offline_state_key("lk", "acc", "prod", "fp");
+        assert_eq!(base, derive_offline_state_key("lk", "acc", "prod", "fp"));
+        assert_ne!(base, derive_offline_state_key("lk2", "acc", "prod", "fp"));
+        assert_ne!(base, derive_offline_state_key("lk", "acc2", "prod", "fp"));
+        assert_ne!(base, derive_offline_state_key("lk", "acc", "prod2", "fp"));
+        assert_ne!(base, derive_offline_state_key("lk", "acc", "prod", "fp2"));
+        // The 0x00 separators keep ("ab","c") and ("a","bc") apart.
+        assert_ne!(
+            derive_offline_state_key("lk", "ab", "c", "fp"),
+            derive_offline_state_key("lk", "a", "bc", "fp")
+        );
+        assert_ne!(base, derive_machine_file_key("lk", "fp"));
     }
 
     #[test]

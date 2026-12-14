@@ -82,15 +82,19 @@ pub enum Context {
     OfflineProof,
     /// Signed validation responses: `tamga/validation-response/v1`.
     ValidationResponse,
+    /// `-----BEGIN TAMGA OFFLINE BUNDLE-----` offline activation bundles:
+    /// `tamga/offline-bundle/v1`.
+    OfflineBundle,
 }
 
 impl Context {
     /// Every context, in a fixed order.
-    pub const ALL: [Context; 4] = [
+    pub const ALL: [Context; 5] = [
         Context::LicenseFile,
         Context::MachineFile,
         Context::OfflineProof,
         Context::ValidationResponse,
+        Context::OfflineBundle,
     ];
 
     /// The context string as it is signed: ASCII, no terminator.
@@ -100,6 +104,7 @@ impl Context {
             Context::MachineFile => "tamga/machine-file/v1",
             Context::OfflineProof => "tamga/offline-proof/v3",
             Context::ValidationResponse => "tamga/validation-response/v1",
+            Context::OfflineBundle => "tamga/offline-bundle/v1",
         }
     }
 
@@ -502,6 +507,7 @@ mod tests {
                 "tamga/machine-file/v1",
                 "tamga/offline-proof/v3",
                 "tamga/validation-response/v1",
+                "tamga/offline-bundle/v1",
             ]
         );
         for (i, a) in strings.iter().enumerate() {
