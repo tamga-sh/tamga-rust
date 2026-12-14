@@ -332,9 +332,7 @@ pub(crate) fn encode(
     let json = serde_json::to_vec(&payload).map_err(internal("request serialization"))?;
     let text = format!("{REQUEST_PREFIX}{}", URL_SAFE_NO_PAD.encode(json));
     if text.len() > MAX_REQUEST_BYTES {
-        return Err(OfflineError::InvalidRequest(
-            "request is longer than 1536 bytes",
-        ));
+        return Err(OfflineError::RequestTooLarge);
     }
     Ok(wrap(
         inputs.kind,
@@ -596,7 +594,7 @@ mod tests {
         too_big.fingerprint = &big_fp;
         assert!(matches!(
             encode(&too_big, None),
-            Err(OfflineError::InvalidRequest(_))
+            Err(OfflineError::RequestTooLarge)
         ));
         let bad = MachineInfo {
             name: Some("a\nb".into()),

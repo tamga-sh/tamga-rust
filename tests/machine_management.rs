@@ -155,6 +155,37 @@ async fn delete_machine_happy_path() {
 }
 
 #[tokio::test]
+async fn delete_machine_surfaces_transfer_limit_exceeded() {
+    // A licence-key deactivation is a seat transfer; the refusal must reach the
+    // caller as an API error carrying its code, never be swallowed.
+    let mock_server = MockServer::start().await;
+    let machine_id = uuid::Uuid::nil();
+
+    Mock::given(method("DELETE"))
+        .and(path(format!("/v1/accounts/acc-123/machines/{machine_id}")))
+        .respond_with(ResponseTemplate::new(422).set_body_json(serde_json::json!({
+            "errors": [{
+                "id": "01926b3e-0000-7000-8000-000000000000",
+                "status": "422",
+                "code": "TRANSFER_LIMIT_EXCEEDED",
+                "title": "Unprocessable Entity",
+                "detail": "the licence has reached its yearly seat transfer limit",
+            }]
+        })))
+        .mount(&mock_server)
+        .await;
+
+    let err = test_client(&mock_server)
+        .delete_machine(machine_id)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.json_api_error().unwrap().code,
+        "TRANSFER_LIMIT_EXCEEDED"
+    );
+}
+
+#[tokio::test]
 async fn activate_machine_rolls_back_an_over_limit_verdict() {
     let mock_server = MockServer::start().await;
     let license_id = uuid::Uuid::nil();

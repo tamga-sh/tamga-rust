@@ -73,6 +73,10 @@ fn error_codes_use_the_cross_sdk_names() {
             Some("PRODUCT_MISMATCH"),
         ),
         (OfflineError::InvalidRequest("x"), None),
+        (
+            OfflineError::RequestTooLarge,
+            Some("OFFLINE_REQUEST_TOO_LARGE"),
+        ),
         (OfflineError::Config("x"), None),
         (OfflineError::Internal("x"), None),
     ];

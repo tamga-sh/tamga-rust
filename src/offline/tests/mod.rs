@@ -92,6 +92,14 @@ impl Fx {
         build_offline_bundle(&self.key, &self.params(req, iat))
     }
 
+    /// A bundle for another machine of the same licence, so it voids no
+    /// receipt of the default machine (A40).
+    pub(super) fn bundle_for_machine(&self, req: &OfflineRequest, iat: i64, n: u128) -> String {
+        let mut params = self.params(req, iat);
+        params.machine.id = Uuid::from_u128(0x01936f2a_0000_7000_8000_000000000000 + n);
+        build_offline_bundle(&self.key, &params)
+    }
+
     pub(super) fn request(&self, kind: RequestKind) -> OfflineRequest {
         self.act
             .create_request(kind, MachineInfo::default())

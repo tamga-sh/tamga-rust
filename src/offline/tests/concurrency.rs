@@ -764,6 +764,7 @@ fn only_the_receipts_that_need_it_are_made_again() {
     let req = fx.request(RequestKind::Activate);
     let mut params = fx.params(&req, NOW + 1);
     params.jti = Uuid::from_u128(77);
+    params.machine.id = Uuid::from_u128(78);
     fx.act
         .import_bundle(&build_offline_bundle(&fx.key, &params))
         .unwrap();

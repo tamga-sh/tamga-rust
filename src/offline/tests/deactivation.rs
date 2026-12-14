@@ -68,3 +68,40 @@ fn recovery_after_a_receipt_is_a_fresh_activation() {
     assert_eq!(again.bundle.machine_id, first.bundle.machine_id);
     assert_eq!(fx.record().tombstones, vec![first.bundle.jti]);
 }
+
+#[test]
+fn importing_an_activation_for_the_machine_voids_its_pending_receipts() {
+    // A40: a receipt says "this device disabled itself"; an activation that
+    // adopts the same machine makes that statement false.
+    let fx = fixture();
+    let (first, _) = fx.activate();
+    let receipt = fx.act.create_deactivation_receipt().unwrap();
+    assert_eq!(fx.act.pending_receipts().unwrap(), vec![receipt.clone()]);
+    let req = fx.request(RequestKind::Activate);
+    let mut params = fx.params(&req, NOW);
+    params.machine.id = first.bundle.machine_id; // the server adopts the same machine
+    fx.act
+        .import_bundle(&build_offline_bundle(&fx.key, &params))
+        .unwrap();
+    assert!(fx.act.pending_receipts().unwrap().is_empty());
+    assert!(!fx.act.receipt_outstanding().unwrap());
+    assert!(fx.record().receipts.is_empty());
+    // The handed-back bundle stays revoked.
+    assert_eq!(fx.record().tombstones, vec![first.bundle.jti]);
+}
+
+#[test]
+fn importing_an_activation_keeps_the_receipts_of_other_machines() {
+    let fx = fixture();
+    let (first, _) = fx.activate();
+    let receipt = fx.act.create_deactivation_receipt().unwrap();
+    let req = fx.request(RequestKind::Activate);
+    let mut params = fx.params(&req, NOW);
+    let other = Uuid::from_u128(0x01936f2a_0000_7000_8000_0000000000ee);
+    assert_ne!(other, first.bundle.machine_id);
+    params.machine.id = other;
+    fx.act
+        .import_bundle(&build_offline_bundle(&fx.key, &params))
+        .unwrap();
+    assert_eq!(fx.act.pending_receipts().unwrap(), vec![receipt]);
+}

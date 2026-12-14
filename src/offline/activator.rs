@@ -349,6 +349,11 @@ impl OfflineActivator {
 
     /// Imports the bundle the page returned.
     ///
+    /// A successful import also removes every outstanding deactivation receipt
+    /// for the bundle's machine id (in the same locked write): the device is
+    /// no longer handed back, so such a receipt must not be submitted. Receipts
+    /// of other machine ids stay.
+    ///
     /// The order is strict and nothing of the bundle is decoded before its
     /// signature verified against the compiled-in keys. See the module docs of
     /// [`crate::offline`] for the error each step maps to.
@@ -391,6 +396,12 @@ impl OfflineActivator {
             machine_id: info.machine_id,
         });
         record.pending = None;
+        // A receipt says "this device disabled itself"; this bundle makes that
+        // false for its machine, so the receipt must not be submittable. The
+        // receipts of other machines stay. Same write, same lock.
+        record
+            .receipts
+            .retain(|receipt| receipt.machine_id != info.machine_id);
         // May go down: see above.
         record.high_water = trusted;
         self.save(record)?;

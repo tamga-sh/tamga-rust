@@ -370,7 +370,24 @@ fn a_relative_state_directory_is_made_absolute_at_construction() {
     assert!(backend.path().is_absolute(), "{:?}", backend.path());
     assert!(backend
         .path()
-        .ends_with("relative-state-dir/offline-state-v1.bin"));
+        .ends_with("relative-state-dir/offline-state-rust-v1.bin"));
+}
+
+#[test]
+fn the_default_state_file_name_is_rust_specific() {
+    // A43: two SDKs on one host for the same account and product must not
+    // share a file name, or one authenticates and then misparses the other's.
+    let in_dir = FileStateBackend::in_dir("some-dir");
+    assert_eq!(
+        in_dir.path().file_name().unwrap(),
+        "offline-state-rust-v1.bin"
+    );
+    let default =
+        FileStateBackend::with_default_dir(ACCOUNT, license().product_id).expect("a home");
+    assert_eq!(
+        default.path().file_name().unwrap(),
+        "offline-state-rust-v1.bin"
+    );
 }
 
 #[test]
@@ -412,8 +429,8 @@ fn calls_that_change_nothing_never_create_the_state_directory_or_its_lock() {
     // A write makes it, with the lock file beside the record.
     act.create_request(RequestKind::Activate, MachineInfo::default())
         .unwrap();
-    assert!(dir.join("offline-state-v1.bin").is_file());
-    assert!(dir.join("offline-state-v1.bin.lock").is_file());
+    assert!(dir.join("offline-state-rust-v1.bin").is_file());
+    assert!(dir.join("offline-state-rust-v1.bin.lock").is_file());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
