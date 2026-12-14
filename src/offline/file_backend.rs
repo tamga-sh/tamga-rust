@@ -37,7 +37,9 @@ const RENAME_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis
 /// than a minute. A read-modify-write holds an exclusive advisory lock on a
 /// sibling `.lock` file (`flock` / `LockFileEx`), so two processes of one
 /// application updating the same record serialise instead of overwriting each
-/// other. The directory is made absolute when the backend is built.
+/// other. The lock is advisory and belongs to the lock file's inode, so a
+/// process that swaps that file out defeats it (inherent to advisory locks).
+/// The directory is made absolute when the backend is built.
 #[derive(Debug, Clone)]
 pub struct FileStateBackend {
     dir: PathBuf,
@@ -131,35 +133,7 @@ impl StateBackend for FileStateBackend {
     /// directory, a FIFO or device, and an oversized file are `InvalidData`
     /// errors, which the activator reports as tampered state.
     fn load(&self) -> std::io::Result<Option<Vec<u8>>> {
-        use std::io::Read as _;
-        let file = match open_state_file(&self.path) {
-            Ok(file) => file,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) if is_symlink_refusal(&err) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("{}: the state path is a symbolic link", self.path.display()),
-                ))
-            }
-            Err(err) => return Err(err),
-        };
-        let opened = file.metadata()?;
-        if !opened.is_file() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                not_regular_message(&self.path, &opened),
-            ));
-        }
-        let mut bytes = Vec::new();
-        file.take(MAX_STATE_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > MAX_STATE_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "the state file is larger than 2 MiB",
-            ));
-        }
-        Ok(Some(bytes))
+        self.load_via(|| {})
     }
 
     /// Succeeds once the rename landed: the directory sync after it is best
@@ -212,6 +186,41 @@ impl StateBackend for FileStateBackend {
 }
 
 impl FileStateBackend {
+    /// [`StateBackend::load`], running `after_open` between the open and the
+    /// `fstat`: the seam a test uses to replace the file at exactly that point.
+    fn load_via(&self, after_open: impl FnOnce()) -> std::io::Result<Option<Vec<u8>>> {
+        use std::io::Read as _;
+        let file = match open_state_file(&self.path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) if is_symlink_refusal(&err) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("{}: the state path is a symbolic link", self.path.display()),
+                ))
+            }
+            Err(err) => return Err(err),
+        };
+        after_open();
+        let opened = file.metadata()?;
+        if !opened.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                not_regular_message(&self.path, &opened),
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_STATE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_STATE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the state file is larger than 2 MiB",
+            ));
+        }
+        Ok(Some(bytes))
+    }
+
     /// [`StateBackend::lock`] with its own bound on the wait.
     ///
     /// The lock file is a sibling of the record, created `0600` (the
@@ -222,6 +231,16 @@ impl FileStateBackend {
     /// cannot lock fails closed with an `Unsupported` one. Nothing here runs
     /// for a read.
     fn lock_within(&self, wait: std::time::Duration) -> std::io::Result<StateGuard<'_>> {
+        self.lock_with(wait, std::fs::File::try_lock)
+    }
+
+    /// [`FileStateBackend::lock_within`] with the locking call injected, so the
+    /// failures a real file system rarely gives can be tried.
+    fn lock_with(
+        &self,
+        wait: std::time::Duration,
+        try_lock: impl Fn(&std::fs::File) -> Result<(), std::fs::TryLockError>,
+    ) -> std::io::Result<StateGuard<'_>> {
         create_private_dir(&self.dir)?;
         let mut options = std::fs::OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
@@ -258,7 +277,7 @@ impl FileStateBackend {
         }
         let deadline = std::time::Instant::now() + wait;
         loop {
-            match file.try_lock() {
+            match try_lock(&file) {
                 Ok(()) => break,
                 Err(std::fs::TryLockError::WouldBlock) => {
                     if std::time::Instant::now() >= deadline {
@@ -632,20 +651,49 @@ mod tests {
         let first = FileStateBackend::in_dir(&dir);
         let second = FileStateBackend::in_dir(&dir);
         let held = first.lock().unwrap();
-        let entered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = entered.clone();
-        let waiter = std::thread::spawn(move || {
-            let _guard = second.lock().unwrap();
-            flag.store(true, std::sync::atomic::Ordering::SeqCst);
-        });
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        assert!(
-            !entered.load(std::sync::atomic::Ordering::SeqCst),
-            "the second writer got in while the first held the lock"
-        );
+        // No sleeping: a zero wait is one try, and the lock is held.
+        let err = second.lock_within(std::time::Duration::ZERO).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
         drop(held);
-        waiter.join().unwrap();
-        assert!(entered.load(std::sync::atomic::Ordering::SeqCst));
+        drop(second.lock_within(std::time::Duration::ZERO).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_system_that_cannot_lock_fails_closed_without_waiting() {
+        let dir = scratch_dir("nolock");
+        let backend = FileStateBackend::in_dir(&dir);
+        let started = std::time::Instant::now();
+        let err = backend
+            .lock_with(std::time::Duration::from_secs(60), |_| {
+                Err(std::fs::TryLockError::Error(std::io::Error::from(
+                    std::io::ErrorKind::Unsupported,
+                )))
+            })
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+        assert!(err.to_string().contains("cannot be locked"), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failing_lock_attempt_that_keeps_blocking_still_ends_at_the_deadline() {
+        let dir = scratch_dir("deadline");
+        let backend = FileStateBackend::in_dir(&dir);
+        let tries = std::cell::Cell::new(0u32);
+        let err = backend
+            .lock_with(std::time::Duration::from_millis(100), |_| {
+                tries.set(tries.get() + 1);
+                Err(std::fs::TryLockError::WouldBlock)
+            })
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            tries.get() >= 2 && tries.get() < 200,
+            "{} tries",
+            tries.get()
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -925,25 +973,20 @@ mod tests {
     }
 
     #[test]
-    fn a_file_replaced_by_a_concurrent_store_is_never_tampering() {
+    fn a_file_replaced_between_the_open_and_the_check_is_read_not_tampering() {
+        // The seam renames a new file over the path after the old one is open:
+        // the handle is what counts, so the old bytes are read, with no error.
         let dir = scratch_dir("raceload");
         let backend = FileStateBackend::in_dir(&dir);
-        backend.store(b"first").unwrap();
-        let writer = {
-            let backend = backend.clone();
-            std::thread::spawn(move || {
-                for round in 0..300u32 {
-                    backend.store(format!("record {round}").as_bytes()).unwrap();
-                }
-            })
-        };
-        // Every load lands before, between or after the renames: the opened
-        // handle is what counts, so none of them is "the path changed".
-        for _ in 0..600 {
-            let bytes = backend.load().expect("a replaced file is not tampering");
-            assert!(bytes.is_some_and(|b| b.starts_with(b"first") || b.starts_with(b"record")));
-        }
-        writer.join().unwrap();
+        backend.store(b"old record").unwrap();
+        let replacement = dir.join("replacement");
+        std::fs::write(&replacement, b"new record").unwrap();
+        let bytes = backend
+            .load_via(|| std::fs::rename(&replacement, backend.path()).unwrap())
+            .unwrap();
+        assert_eq!(bytes.unwrap(), b"old record");
+        // The next load sees the replacement.
+        assert_eq!(backend.load().unwrap().unwrap(), b"new record");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -42,20 +42,28 @@ pub trait StateBackend: Send + Sync {
     fn store(&self, bytes: &[u8]) -> std::io::Result<()>;
 
     /// Takes the backend's exclusive lock and returns a guard that releases it
-    /// when dropped.
+    /// when dropped. **Required**: there is no default, so a backend cannot
+    /// forget it.
     ///
     /// The activator holds it from the moment it re-loads the record to the
     /// moment it has stored the changed one, so two writers (two processes of
-    /// one application, say) never overwrite each other's update. The default
-    /// holds nothing, which is right for a backend that is only ever used by
-    /// one activator; a shared store (a file, a keychain item) should return a
-    /// real lock. Never lock the same backend again while holding the guard.
-    fn lock(&self) -> std::io::Result<StateGuard<'_>> {
-        Ok(StateGuard::none())
-    }
+    /// one application, two activators over one backend in this process) never
+    /// overwrite each other's update. A shared store (a file, a keychain item)
+    /// must return a real lock, with a bounded wait that ends in an error. A
+    /// backend that only one activator ever uses may return
+    /// [`StateGuard::none`], an explicit opt-out that gives **no exclusion at
+    /// all**. Never lock the same backend again while holding the guard.
+    ///
+    /// A file lock is advisory and tied to the lock file's inode: a process that
+    /// replaces that file (rather than the record) defeats it. That is
+    /// inherent to advisory locking.
+    fn lock(&self) -> std::io::Result<StateGuard<'_>>;
 }
 
 /// Holds a [`StateBackend`]'s lock until dropped.
+///
+/// It is not `Send`: it is taken and released on one thread, so do not hold one
+/// across an `.await`.
 #[must_use = "the lock is released as soon as the guard is dropped"]
 pub struct StateGuard<'a> {
     _held: Box<dyn Held + 'a>,
@@ -65,7 +73,9 @@ trait Held {}
 impl<T> Held for T {}
 
 impl<'a> StateGuard<'a> {
-    /// A guard that holds nothing.
+    /// A guard that holds nothing: the explicit opt-out for a backend that is
+    /// never used by two activators or processes at once. It gives no
+    /// exclusion whatsoever.
     pub fn none() -> Self {
         Self::new(())
     }

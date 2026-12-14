@@ -57,7 +57,7 @@ fn a_renewal_for_another_licence_or_machine_is_outdated() {
 }
 
 #[test]
-fn a_renewal_with_nothing_installed_is_outdated() {
+fn a_renewal_with_nothing_installed_is_state_missing() {
     let fx = fixture();
     let req = fx.request(RequestKind::Activate);
     let mut params = fx.params(&req, NOW);
@@ -71,5 +71,5 @@ fn a_renewal_with_nothing_installed_is_outdated() {
         .act
         .import_bundle(&build_offline_bundle(&fx.key, &params))
         .unwrap_err();
-    assert!(matches!(err, OfflineError::BundleOutdated));
+    assert!(matches!(err, OfflineError::StateMissing), "{err}");
 }

@@ -363,6 +363,10 @@ fn only_an_activation_request_resets_tampered_state() {
 fn a_backend_failure_is_never_treated_as_tampering() {
     struct Broken;
     impl StateBackend for Broken {
+        fn lock(&self) -> std::io::Result<StateGuard<'_>> {
+            Ok(StateGuard::none())
+        }
+
         fn load(&self) -> std::io::Result<Option<Vec<u8>>> {
             Err(std::io::Error::other("disk on fire"))
         }

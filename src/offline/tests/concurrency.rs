@@ -242,9 +242,17 @@ fn a_receipt_is_judged_and_made_against_the_trusted_time_not_the_system_clock() 
 struct Failing {
     inner: Arc<MemoryStateBackend>,
     fail: std::sync::atomic::AtomicBool,
+    /// Makes `lock` fail, as a read-only directory or a lock timeout does.
+    lock_fails: std::sync::atomic::AtomicBool,
 }
 
 impl StateBackend for Failing {
+    fn lock(&self) -> std::io::Result<StateGuard<'_>> {
+        if self.lock_fails.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("read-only file system"));
+        }
+        Ok(StateGuard::none())
+    }
     fn load(&self) -> std::io::Result<Option<Vec<u8>>> {
         self.inner.load()
     }
@@ -264,6 +272,7 @@ fn a_receipt_made_again_is_shown_even_when_it_cannot_be_saved_and_made_once_per_
     let failing = Arc::new(Failing {
         inner: memory.clone(),
         fail: std::sync::atomic::AtomicBool::new(false),
+        lock_fails: std::sync::atomic::AtomicBool::new(false),
     });
     let act = activator_over(&key, failing.clone(), &clock);
     install(&key, &act, NOW);
@@ -539,9 +548,159 @@ fn clearing_a_receipt_another_writer_cleared_or_a_record_that_vanished_is_a_no_o
 }
 
 #[test]
-fn a_listing_whose_record_vanished_before_it_could_make_a_receipt_again_is_empty() {
+fn a_listing_still_shows_the_receipts_it_saw_when_the_record_vanishes_before_the_lock() {
     let (act, _, clock) = raced(|memory| memory.set(None));
     // Age the receipt past seven days so the listing has to lock.
     clock.store(NOW + 8 * 24 * 3600, Ordering::SeqCst);
-    assert!(act.pending_receipts().unwrap().is_empty());
+    // The receipt this process saw is shown, made again in memory: a listing
+    // never hides one because the record changed under it.
+    let shown = act.pending_receipts().unwrap();
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].created, NOW + 8 * 24 * 3600);
+}
+
+// --- A36b / RSEC-L1 / RSEC-L2 ------------------------------------------------
+
+fn failing_lock_activator() -> (
+    OfflineActivator,
+    Arc<Failing>,
+    Arc<MemoryStateBackend>,
+    Arc<AtomicI64>,
+    TestKey,
+) {
+    let key = TestKey::generate();
+    let clock = Arc::new(AtomicI64::new(NOW));
+    let memory = Arc::new(MemoryStateBackend::new());
+    let failing = Arc::new(Failing {
+        inner: memory.clone(),
+        fail: std::sync::atomic::AtomicBool::new(false),
+        lock_fails: std::sync::atomic::AtomicBool::new(false),
+    });
+    let act = activator_over(&key, failing.clone(), &clock);
+    (act, failing, memory, clock, key)
+}
+
+#[test]
+fn receipts_are_listed_made_again_in_memory_when_the_lock_cannot_be_taken() {
+    let (act, failing, memory, clock, key) = failing_lock_activator();
+    install(&key, &act, NOW);
+    let first = act.create_deactivation_receipt().unwrap();
+    clock.store(NOW + 8 * 24 * 3600, Ordering::SeqCst);
+    failing.lock_fails.store(true, Ordering::SeqCst);
+    let stored_before = memory.snapshot();
+
+    let shown = act.pending_receipts().unwrap();
+    assert_eq!(shown.len(), 1);
+    assert_ne!(shown[0].request.nonce, first.request.nonce, "made again");
+    assert_eq!(memory.snapshot(), stored_before, "nothing was written");
+    // The same receipt again, and the same through re-showing the last one.
+    assert_eq!(act.pending_receipts().unwrap(), shown);
+    assert_eq!(act.create_deactivation_receipt().unwrap(), shown[0]);
+    assert_eq!(memory.snapshot(), stored_before);
+}
+
+#[test]
+fn a_fresh_receipt_is_shown_without_ever_asking_for_the_lock() {
+    let (act, failing, _, _, key) = failing_lock_activator();
+    install(&key, &act, NOW);
+    let made = act.create_deactivation_receipt().unwrap();
+    failing.lock_fails.store(true, Ordering::SeqCst);
+    assert_eq!(act.pending_receipts().unwrap(), vec![made.clone()]);
+    assert_eq!(act.create_deactivation_receipt().unwrap(), made);
+}
+
+#[test]
+fn refusals_and_the_request_already_out_never_need_the_lock() {
+    let (act, failing, _, _, key) = failing_lock_activator();
+    // Nothing installed: renewing nothing is STATE_MISSING, whatever the lock.
+    failing.lock_fails.store(true, Ordering::SeqCst);
+    let err = act
+        .create_request(RequestKind::Renew, MachineInfo::default())
+        .unwrap_err();
+    assert_eq!(code(&err), "STATE_MISSING");
+    failing.lock_fails.store(false, Ordering::SeqCst);
+
+    let first = act
+        .create_request(RequestKind::Activate, MachineInfo::default())
+        .unwrap();
+    failing.lock_fails.store(true, Ordering::SeqCst);
+    // The request out is handed out again with the lock unavailable.
+    let again = act
+        .create_request(RequestKind::Activate, MachineInfo::default())
+        .unwrap();
+    assert_eq!(again.nonce, first.nonce);
+    // A new kind of request does need it, and says so.
+    failing.lock_fails.store(false, Ordering::SeqCst);
+    let req = act.pending_request().unwrap().unwrap();
+    let params = OfflineBundleParams::answering(
+        &req.text,
+        LicensePayload::issued_at(NOW),
+        MachinePayload::issued_at(NOW),
+        NOW,
+    );
+    act.import_bundle(&build_offline_bundle(&key, &params))
+        .unwrap();
+    failing.lock_fails.store(true, Ordering::SeqCst);
+    let err = act
+        .create_request(RequestKind::Activate, MachineInfo::default())
+        .unwrap_err();
+    assert_eq!(code(&err), "OFFLINE_ALREADY_INSTALLED");
+}
+
+#[test]
+fn a_reader_is_not_held_up_by_a_writer_waiting_for_the_backend_lock() {
+    // The writer waits on the backend's lock before it takes the process mutex,
+    // so a status read answers at once while it waits (RSEC-L2).
+    struct Slow {
+        inner: MemoryStateBackend,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+        waiting: std::sync::mpsc::SyncSender<()>,
+    }
+    impl StateBackend for Slow {
+        fn load(&self) -> std::io::Result<Option<Vec<u8>>> {
+            self.inner.load()
+        }
+        fn store(&self, bytes: &[u8]) -> std::io::Result<()> {
+            self.inner.store(bytes)
+        }
+        fn lock(&self) -> std::io::Result<StateGuard<'_>> {
+            let _ = self.waiting.send(());
+            let _ = self.release.lock().unwrap().recv();
+            Ok(StateGuard::none())
+        }
+    }
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (waiting_tx, waiting_rx) = std::sync::mpsc::sync_channel(1);
+    let key = TestKey::generate();
+    let clock = Arc::new(AtomicI64::new(NOW));
+    let act = Arc::new(activator_over(
+        &key,
+        Arc::new(Slow {
+            inner: MemoryStateBackend::new(),
+            release: Mutex::new(release_rx),
+            waiting: waiting_tx,
+        }),
+        &clock,
+    ));
+    let writer = {
+        let act = act.clone();
+        std::thread::spawn(move || {
+            act.create_request(RequestKind::Activate, MachineInfo::default())
+                .unwrap()
+        })
+    };
+    waiting_rx.recv().unwrap();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    {
+        let act = act.clone();
+        std::thread::spawn(move || {
+            let _ = done_tx.send(act.status());
+        });
+    }
+    let status = done_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the read waited for the writer");
+    assert_eq!(status.unwrap(), OfflineStatus::None);
+    release_tx.send(()).unwrap();
+    writer.join().unwrap();
 }

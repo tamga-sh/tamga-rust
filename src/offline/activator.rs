@@ -233,9 +233,46 @@ impl OfflineActivator {
                 "use create_deactivation_receipt for a deactivation",
             ));
         }
-        let _guard = self.writer()?;
         let now = self.cfg.clock.now_unix();
-        let mut record = match self.load() {
+        // Decide on an unlocked look first: a refusal, or the request already
+        // out, needs no lock, and no directory or lock file is made for it.
+        {
+            let _guard = self.guard();
+            if let (_, RequestPlan::Existing(request)) = self.plan_request(kind, now)? {
+                return Ok(request);
+            }
+        }
+        let _guard = self.writer()?;
+        let (mut record, plan) = self.plan_request(kind, now)?;
+        let (license_id, machine_id) = match plan {
+            RequestPlan::Existing(request) => return Ok(request),
+            RequestPlan::Fresh {
+                license_id,
+                machine_id,
+            } => (license_id, machine_id),
+        };
+        let request = self.build(kind, license_id, machine_id, &machine, now)?;
+        record.pending = Some(Pending {
+            kind,
+            nonce: request.nonce.clone(),
+            digest: request.digest.clone(),
+            created: now,
+            text: request.text.clone(),
+            license_id,
+            machine_id,
+        });
+        self.save(record)?;
+        Ok(request)
+    }
+
+    /// Loads the record and decides what `create_request(kind)` does with it:
+    /// refuse, hand out the request already out, or make a new one.
+    fn plan_request(
+        &self,
+        kind: RequestKind,
+        now: i64,
+    ) -> Result<(StateRecord, RequestPlan), OfflineError> {
+        let record = match self.load() {
             Ok(record) => record.unwrap_or_else(StateRecord::empty),
             Err(OfflineError::StateTampered) if kind == RequestKind::Activate => {
                 StateRecord::empty()
@@ -262,21 +299,17 @@ impl OfflineActivator {
                 && pending.license_id == license_id
                 && pending.machine_id == machine_id
             {
-                return Ok(self.rebuild(pending.kind, &pending.text, &pending.nonce));
+                let request = self.rebuild(pending.kind, &pending.text, &pending.nonce);
+                return Ok((record, RequestPlan::Existing(request)));
             }
         }
-        let request = self.build(kind, license_id, machine_id, &machine, now)?;
-        record.pending = Some(Pending {
-            kind,
-            nonce: request.nonce.clone(),
-            digest: request.digest.clone(),
-            created: now,
-            text: request.text.clone(),
-            license_id,
-            machine_id,
-        });
-        self.save(record)?;
-        Ok(request)
+        Ok((
+            record,
+            RequestPlan::Fresh {
+                license_id,
+                machine_id,
+            },
+        ))
     }
 
     /// The activation or renewal request still waiting for its bundle, if any,
@@ -477,26 +510,29 @@ impl OfflineActivator {
     /// leaves the installed bundle alone until one is cleared with
     /// [`OfflineActivator::clear_deactivation_receipt`].
     pub fn create_deactivation_receipt(&self) -> Result<DeactivationReceipt, OfflineError> {
-        if self.load()?.is_none() {
-            return Err(OfflineError::StateMissing);
+        let system_now = self.cfg.clock.now_unix();
+        // Nothing installed: showing the receipt again is a listing, which
+        // never needs the lock to be able to answer (A36b).
+        let unlocked = {
+            let _guard = self.guard();
+            self.load()?.ok_or(OfflineError::StateMissing)?
+        };
+        if unlocked.installed.is_none() {
+            return self
+                .shown_receipts(unlocked, system_now)
+                .into_iter()
+                .next_back()
+                .ok_or(OfflineError::StateMissing);
         }
         let _guard = self.writer()?;
-        let now = self.cfg.clock.now_unix();
+        let now = system_now;
         let mut record = self.load()?.ok_or(OfflineError::StateMissing)?;
         let Some(installed) = record.installed.take() else {
-            if record.receipts.is_empty() {
-                return Err(OfflineError::StateMissing);
-            }
-            let trusted = now.max(record.high_water);
-            if self.remint_stale_receipts(&mut record, trusted)? {
-                // The receipt is shown either way: a failed persist is not
-                // fatal (A36).
-                let _ = self.save(record.clone());
-            }
-            return record
-                .receipts
-                .last()
-                .map(|r| self.receipt_of(r))
+            // Handed back by another writer while this one waited.
+            return self
+                .shown_receipts(record, system_now)
+                .into_iter()
+                .next_back()
                 .ok_or(OfflineError::StateMissing);
         };
         if record.receipts.len() >= MAX_OUTSTANDING_RECEIPTS {
@@ -541,40 +577,55 @@ impl OfflineActivator {
     /// may be on its way.
     pub fn pending_receipts(&self) -> Result<Vec<DeactivationReceipt>, OfflineError> {
         let system_now = self.cfg.clock.now_unix();
-        {
+        let record = {
             let _guard = self.guard();
-            let Some(record) = self.load()? else {
-                return Ok(Vec::new());
-            };
-            let trusted = system_now.max(record.high_water);
-            if !record
-                .receipts
-                .iter()
-                .any(|r| receipt_needs_remint(r, trusted))
-            {
-                return Ok(record.receipts.iter().map(|r| self.receipt_of(r)).collect());
+            match self.load()? {
+                Some(record) => record,
+                None => return Ok(Vec::new()),
+            }
+        };
+        Ok(self.shown_receipts(record, system_now))
+    }
+
+    /// The receipts of `record` as they are shown, made again where they are
+    /// stale or from the future. Persisting the made-again ones is best effort
+    /// and needs the lock; when the lock cannot be taken, or the save fails,
+    /// the list is still returned, made again in memory and with nothing
+    /// written, because a receipt frees a seat and must never be hidden by a
+    /// storage problem (A36, A36b).
+    fn shown_receipts(&self, record: StateRecord, system_now: i64) -> Vec<DeactivationReceipt> {
+        let trusted = system_now.max(record.high_water);
+        if !record
+            .receipts
+            .iter()
+            .any(|r| receipt_needs_remint(r, trusted))
+        {
+            return record.receipts.iter().map(|r| self.receipt_of(r)).collect();
+        }
+        let mut shown = record;
+        match self.writer() {
+            Ok(_guard) => {
+                // On the record as it is now, not as it was a moment ago.
+                if let Ok(Some(fresh)) = self.load() {
+                    shown = fresh;
+                }
+                let trusted = system_now.max(shown.high_water);
+                if self.remint_stale_receipts(&mut shown, trusted) {
+                    let _ = self.save(shown.clone());
+                }
+            }
+            Err(_) => {
+                self.remint_stale_receipts(&mut shown, trusted);
             }
         }
-        // Something has to be made again: do it on a freshly loaded record.
-        let _guard = self.writer()?;
-        let mut record = self.load()?.unwrap_or_else(StateRecord::empty);
-        let trusted = system_now.max(record.high_water);
-        if self.remint_stale_receipts(&mut record, trusted)? {
-            // The listing never hides a receipt because it could not be saved
-            // again (A36); the made-again one is remembered for this process.
-            let _ = self.save(record.clone());
-        }
-        Ok(record.receipts.iter().map(|r| self.receipt_of(r)).collect())
+        shown.receipts.iter().map(|r| self.receipt_of(r)).collect()
     }
 
     /// Makes every receipt older than seven days, or dated more than five
     /// minutes ahead of the trusted time, again (fresh nonce and time, same
-    /// bundle, licence and machine). Returns whether any changed.
-    fn remint_stale_receipts(
-        &self,
-        record: &mut StateRecord,
-        trusted: i64,
-    ) -> Result<bool, OfflineError> {
+    /// bundle, licence and machine). Returns whether any changed. A receipt
+    /// that cannot be made again stays as it is: it is still shown.
+    fn remint_stale_receipts(&self, record: &mut StateRecord, trusted: i64) -> bool {
         let mut changed = false;
         let mut cache = self
             .reminted
@@ -593,13 +644,15 @@ impl OfflineActivator {
                     kept.clone()
                 }
                 _ => {
-                    let request = self.build(
+                    let Ok(request) = self.build(
                         RequestKind::Deactivate,
                         Some(receipt.license_id),
                         Some(receipt.machine_id),
                         &MachineInfo::default(),
                         trusted,
-                    )?;
+                    ) else {
+                        continue;
+                    };
                     Receipt {
                         nonce: request.nonce,
                         digest: request.digest,
@@ -613,7 +666,7 @@ impl OfflineActivator {
             *receipt = again;
             changed = true;
         }
-        Ok(changed)
+        changed
     }
 
     /// Whether any deactivation receipt is still waiting to be carried to the
@@ -692,11 +745,14 @@ impl OfflineActivator {
     /// re-load of a record to the moment its changed copy is stored, so two
     /// writers never overwrite each other's update (A27).
     fn writer(&self) -> Result<WriteGuard<'_>, OfflineError> {
-        let process = self.guard();
+        // The backend's lock first, so a thread waiting for another writer
+        // waits there, once, under that lock's own deadline; the process
+        // mutex then only ever waits for a reader's short look.
         let backend = self.backend.lock()?;
+        let process = self.guard();
         Ok(WriteGuard {
-            _backend: backend,
             _process: process,
+            _backend: backend,
         })
     }
 
@@ -797,7 +853,8 @@ impl OfflineActivator {
             let installed = record
                 .installed
                 .as_ref()
-                .ok_or(OfflineError::BundleOutdated)?;
+                // A renewal of nothing: the same answer as asking for one.
+                .ok_or(OfflineError::StateMissing)?;
             if installed.license_id != info.license_id
                 || installed.machine_id != info.machine_id
                 || info.iat <= installed.iat
@@ -862,16 +919,28 @@ impl OfflineActivator {
 
 /// The pending request, unless it is older than [`PENDING_TTL_SECS`] or was
 /// made more than [`PENDING_FUTURE_SLACK_SECS`] ahead of the trusted time.
+/// What `create_request` does with the record it found.
+enum RequestPlan {
+    /// The request already out is handed out again.
+    Existing(OfflineRequest),
+    /// A new request is made for these ids.
+    Fresh {
+        license_id: Option<Uuid>,
+        machine_id: Option<Uuid>,
+    },
+}
+
 /// A receipt older than seven days, or dated more than five minutes ahead.
 fn receipt_needs_remint(receipt: &Receipt, now: i64) -> bool {
     now.saturating_sub(receipt.created) > RECEIPT_REMINT_AFTER_SECS
         || receipt.created > now.saturating_add(PENDING_FUTURE_SLACK_SECS)
 }
 
-/// Both locks of a write; the backend's is released first.
+/// Both locks of a write. Fields drop in order, so the process mutex (taken
+/// last) is released first and the backend's lock last.
 struct WriteGuard<'a> {
-    _backend: super::state::StateGuard<'a>,
     _process: std::sync::MutexGuard<'a, ()>,
+    _backend: super::state::StateGuard<'a>,
 }
 
 fn live_pending(record: &StateRecord, system_now: i64) -> Option<&Pending> {

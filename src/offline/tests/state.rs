@@ -89,6 +89,10 @@ struct FailingBackend {
 }
 
 impl StateBackend for FailingBackend {
+    fn lock(&self) -> std::io::Result<StateGuard<'_>> {
+        Ok(StateGuard::none())
+    }
+
     fn load(&self) -> std::io::Result<Option<Vec<u8>>> {
         self.inner.load()
     }
@@ -219,6 +223,10 @@ fn an_oversized_state_file_is_tampered_and_an_activation_recovers_from_it() {
 fn invalid_data_from_a_backend_is_tampered_state_and_other_errors_are_not() {
     struct Unreadable(std::io::ErrorKind);
     impl StateBackend for Unreadable {
+        fn lock(&self) -> std::io::Result<StateGuard<'_>> {
+            Ok(StateGuard::none())
+        }
+
         fn load(&self) -> std::io::Result<Option<Vec<u8>>> {
             Err(std::io::Error::new(self.0, "unreadable"))
         }
@@ -384,6 +392,14 @@ fn calls_that_change_nothing_never_create_the_state_directory_or_its_lock() {
     act.discard_pending().unwrap();
     act.clear_deactivation_receipt(Uuid::from_u128(1)).unwrap();
     assert_eq!(code(&act.verify_installed().unwrap_err()), "STATE_MISSING");
+    // A refused request makes nothing either (RSEC-L1).
+    assert_eq!(
+        code(
+            &act.create_request(RequestKind::Renew, MachineInfo::default())
+                .unwrap_err()
+        ),
+        "STATE_MISSING"
+    );
     assert_eq!(
         code(&act.import_bundle("garbage").unwrap_err()),
         "OFFLINE_BUNDLE_INVALID"

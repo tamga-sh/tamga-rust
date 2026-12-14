@@ -891,8 +891,10 @@ Also:
   sibling `.lock` file), so two processes of one application serialise instead
   of overwriting each other (a lock another process holds is waited for up to
   10 s, then it is a backend error; a file system that cannot lock fails closed,
-  and a read never takes the lock or creates the directory). A custom backend shared between processes must
-  implement `lock` too. `verify_installed` only raises the high-water mark on a
+  and a read never takes the lock or creates the directory). `StateBackend::lock` is a required method: a backend shared between
+  processes (or between activators) must return a real lock, and one used by a
+  single activator says so with `StateGuard::none()`, which gives **no**
+  exclusion. The guard is not `Send`: never hold one across an `.await`. `verify_installed` only raises the high-water mark on a
   freshly re-loaded record (and reports success only if that record still holds
   the same, not handed-back bundle), and every read refuses an installed bundle whose id
   is in the handed-back list (`OFFLINE_BUNDLE_REVOKED`).
