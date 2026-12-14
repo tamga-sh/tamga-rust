@@ -19,7 +19,7 @@ use crate::error::CheckoutError;
 ///     match err {
 ///         E::BundleInvalid | E::NoPendingRequest | E::NonceMismatch | E::BundleOutdated
 ///         | E::BundleRevoked | E::ClockRollback { .. } | E::StateTampered
-///         | E::StateMissing | E::ReceiptLimit | E::Checkout(_) | E::InvalidRequest(_) | E::Config(_)
+///         | E::StateMissing | E::ReceiptLimit | E::AlreadyInstalled | E::Checkout(_) | E::InvalidRequest(_) | E::Config(_)
 ///         | E::Internal(_) | E::Backend(_) => 1,
 ///     }
 /// }
@@ -85,6 +85,10 @@ pub enum OfflineError {
     /// (`OFFLINE_RECEIPT_LIMIT`).
     #[error("too many outstanding deactivation receipts (OFFLINE_RECEIPT_LIMIT)")]
     ReceiptLimit,
+    /// A bundle is already installed, so another activation would strand its
+    /// seat. Renew it, or deactivate it first (`OFFLINE_ALREADY_INSTALLED`).
+    #[error("a bundle is already installed; renew it or deactivate it first (OFFLINE_ALREADY_INSTALLED)")]
+    AlreadyInstalled,
     /// Something that cannot fail in practice did: encoding the state record,
     /// the operating system's random number generator, the AEAD. Never a
     /// statement about the stored state or the backend.
@@ -111,6 +115,7 @@ impl OfflineError {
             OfflineError::StateTampered => Some("STATE_TAMPERED"),
             OfflineError::StateMissing => Some("STATE_MISSING"),
             OfflineError::ReceiptLimit => Some("OFFLINE_RECEIPT_LIMIT"),
+            OfflineError::AlreadyInstalled => Some("OFFLINE_ALREADY_INSTALLED"),
             OfflineError::Checkout(err) => err.code(),
             _ => None,
         }

@@ -809,7 +809,8 @@ hands the seat back: it disables the licence on the device first, then returns
 the request to carry to the page. Receipts are kept in a list (at most 16, then
 `OFFLINE_RECEIPT_LIMIT`), shown again with `pending_receipts()` and removed with
 `clear_deactivation_receipt(jti)` once the page accepted them; an activation in
-between never overwrites one. The methods are synchronous and hold a lock across
+between never overwrites one. While a bundle is installed, a new activation
+is refused (`OFFLINE_ALREADY_INSTALLED`): renew it, or deactivate it first. The methods are synchronous and hold a lock across
 file I/O: from async code use `spawn_blocking`. `examples/offline_activation.rs`
 runs the whole exchange; it reads the licence key from the environment or
 standard input, and so should you, never from a command-line argument.

@@ -35,7 +35,7 @@ fn asking_again_returns_the_same_pending_request() {
 }
 
 #[test]
-fn a_request_of_the_other_kind_replaces_the_pending_one() {
+fn an_activation_request_over_an_installed_bundle_leaves_the_pending_renewal_alone() {
     let fx = fixture();
     fx.activate();
     let renew = fx.request(RequestKind::Renew);
@@ -44,13 +44,15 @@ fn a_request_of_the_other_kind_replaces_the_pending_one() {
         RequestKind::Renew
     );
     assert_eq!(fx.act.pending_request().unwrap().unwrap(), renew);
-    // An activate request replaces the renewal.
-    let activate = fx.request(RequestKind::Activate);
-    assert_ne!(activate.nonce, renew.nonce);
-    assert_eq!(
-        fx.act.pending_request().unwrap().unwrap().nonce,
-        activate.nonce
-    );
+    // A19: an activation would strand the installed seat, and it must not
+    // disturb the pending renewal on its way out.
+    let err = fx
+        .act
+        .create_request(RequestKind::Activate, MachineInfo::default())
+        .unwrap_err();
+    assert!(matches!(err, OfflineError::AlreadyInstalled), "{err}");
+    assert_eq!(code(&err), "OFFLINE_ALREADY_INSTALLED");
+    assert_eq!(fx.act.pending_request().unwrap().unwrap(), renew);
 }
 
 #[test]
@@ -239,8 +241,11 @@ fn a_receipt_drops_a_pending_renewal_but_not_a_pending_activation() {
     fx.act.create_deactivation_receipt().unwrap();
     assert!(fx.act.pending_request().unwrap().is_none());
 
+    // The seat is handed back first; the activation that follows is pending
+    // and survives asking for the receipt again.
     let fx = fixture();
     fx.activate();
+    fx.act.create_deactivation_receipt().unwrap();
     let activate = fx.request(RequestKind::Activate);
     fx.act.create_deactivation_receipt().unwrap();
     assert_eq!(fx.act.pending_request().unwrap().unwrap(), activate);
@@ -369,4 +374,56 @@ fn a_backend_failure_is_never_treated_as_tampering() {
         .create_request(RequestKind::Activate, MachineInfo::default())
         .unwrap_err();
     assert!(matches!(err, OfflineError::Backend(_)), "{err}");
+}
+
+// --- A19: never strand an installed seat -----------------------------------
+
+#[test]
+fn an_activation_request_is_refused_while_a_bundle_is_installed() {
+    let fx = fixture();
+    fx.activate();
+    let before = fx.backend.snapshot();
+    let err = fx
+        .act
+        .create_request(RequestKind::Activate, MachineInfo::default())
+        .unwrap_err();
+    assert_eq!(code(&err), "OFFLINE_ALREADY_INSTALLED");
+    assert_eq!(fx.backend.snapshot(), before, "nothing was written");
+    fx.act.verify_installed().unwrap();
+    // After handing the seat back it works again.
+    fx.act.create_deactivation_receipt().unwrap();
+    fx.request(RequestKind::Activate);
+}
+
+#[test]
+fn importing_an_activation_bundle_over_an_installed_one_is_refused() {
+    let fx = fixture();
+    let (first, _) = fx.activate();
+    // A pending activation next to an installed bundle can only come from a
+    // state written by something else (the SDK itself refuses to create it):
+    // seal one by hand.
+    let req = {
+        let other = fixture();
+        other.request(RequestKind::Activate)
+    };
+    let mut record = fx.record();
+    record.pending = Some(crate::offline::state::Pending {
+        kind: RequestKind::Activate,
+        nonce: req.nonce.clone(),
+        digest: req.digest.clone(),
+        created: NOW,
+        text: req.text.clone(),
+        license_id: None,
+        machine_id: None,
+    });
+    fx.backend
+        .store(&fx.sealer().seal(&record).unwrap())
+        .unwrap();
+    let err = fx.act.import_bundle(&fx.bundle_for(&req, NOW)).unwrap_err();
+    assert_eq!(code(&err), "OFFLINE_ALREADY_INSTALLED");
+    assert_eq!(fx.record().installed.unwrap().jti, first.bundle.jti);
+    assert_eq!(
+        fx.act.verify_installed().unwrap().bundle.jti,
+        first.bundle.jti
+    );
 }

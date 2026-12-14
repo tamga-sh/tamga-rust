@@ -193,6 +193,9 @@ impl OfflineActivator {
     /// the customer is carrying to the page. A request of the other kind
     /// replaces the pending one; [`OfflineActivator::discard_pending`] drops it.
     ///
+    /// `Activate` is refused with [`OfflineError::AlreadyInstalled`] while a
+    /// bundle is installed (renew it, or deactivate it first).
+    ///
     /// `Deactivate` is refused here: use
     /// [`OfflineActivator::create_deactivation_receipt`]. `Renew` needs an
     /// installed bundle ([`OfflineError::StateMissing`] otherwise).
@@ -224,6 +227,11 @@ impl OfflineActivator {
             }
             Err(err) => return Err(err),
         };
+        // An activation over an installed bundle would strand its seat: the
+        // old machine record would stay on the server with nothing to free it.
+        if kind == RequestKind::Activate && record.installed.is_some() {
+            return Err(OfflineError::AlreadyInstalled);
+        }
         let (license_id, machine_id) = match kind {
             RequestKind::Renew => {
                 let installed = record
@@ -307,6 +315,9 @@ impl OfflineActivator {
             || info.iat < pending.created.saturating_sub(PENDING_CLOCK_SLACK_SECS)
         {
             return Err(OfflineError::NonceMismatch);
+        }
+        if info.kind == RequestKind::Activate && record.installed.is_some() {
+            return Err(OfflineError::AlreadyInstalled);
         }
         self.check_continuity(&record, &opened)?;
         // No rollback check against the stored mark here: a fresh bundle signed
