@@ -5,8 +5,8 @@ Copied byte for byte with `cp` from the Tamga API repository; never edit by hand
 | Field | Value |
 |---|---|
 | Source repository | `tamga-api-internal` |
-| Branch | `feat/offline-activation-contract` |
-| Commit | `c7fb0aeab97ae33968c0bc517ad54e3746cea048` (PR-A1 head; the merged PR-A1 commit replaces it) |
+| Branch | `main` (PR-A1, tamga-api-internal#97) |
+| Commit | `75d878416fa127e7bcaafadb7d57d39adb5365db` (the merged PR-A1 commit; `offline-request-v1.json` and `offline-bundle-v1.json` verified byte-identical to it) |
 
 | File here | Source in the API repository | SHA-256 |
 |---|---|---|
@@ -25,7 +25,7 @@ Copied byte for byte with `cp` from the Tamga API repository; never edit by hand
 of the aws-lc the server and this crate use).
 
 `server-minted/` is the output of `cargo run --example gen_offline_bundle_fixtures -- <dir>`
-in the API repository (run at `c2fa947`; the generator's behaviour is unchanged at the commit above, only two functions became `pub`): bundles made by the server's own encoders, with real
+in the API repository (run at `c2fa947`; the generator's behaviour is unchanged at the commit above): bundles made by the server's own encoders, with real
 encrypted `.lic` and `.mach` files, a known licence key and fingerprint, and a
 manifest naming the request each answers and the outcome an SDK must see. ML-DSA
 signing is randomised, so regenerating changes every signature and `jti`: these
