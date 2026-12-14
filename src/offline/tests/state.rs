@@ -1,0 +1,162 @@
+//! Tests of the offline module.
+
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use uuid::Uuid;
+
+use super::*;
+use crate::checkout::key_set::SigningKeySet;
+use crate::offline::state::StateBackend;
+use crate::testing::{build_offline_bundle, MachinePayload, OfflineBundleParams, TestKey};
+
+#[test]
+fn a_modified_state_record_is_tampered_everywhere() {
+    let fx = fixture();
+    fx.activate();
+    let mut bytes = fx.backend.snapshot().unwrap();
+    bytes[20] ^= 1;
+    fx.backend.set(Some(bytes));
+    for result in [
+        fx.act.verify_installed().map(|_| ()),
+        fx.act.status().map(|_| ()),
+        fx.act.trusted_now().map(|_| ()),
+        fx.act.create_deactivation_receipt().map(|_| ()),
+        fx.act
+            .create_request(RequestKind::Activate, MachineInfo::default())
+            .map(|_| ()),
+    ] {
+        let err = result.unwrap_err();
+        assert_eq!(code(&err), "STATE_TAMPERED");
+    }
+}
+
+#[test]
+fn no_state_is_missing_not_tampered() {
+    let fx = fixture();
+    assert_eq!(fx.act.status().unwrap(), OfflineStatus::None);
+    assert_eq!(
+        code(&fx.act.verify_installed().unwrap_err()),
+        "STATE_MISSING"
+    );
+    assert_eq!(
+        code(&fx.act.create_deactivation_receipt().unwrap_err()),
+        "STATE_MISSING"
+    );
+    // Only a pending request, nothing installed.
+    fx.request(RequestKind::Activate);
+    assert_eq!(
+        code(&fx.act.verify_installed().unwrap_err()),
+        "STATE_MISSING"
+    );
+    assert_eq!(
+        code(&fx.act.create_deactivation_receipt().unwrap_err()),
+        "STATE_MISSING"
+    );
+}
+
+#[test]
+fn state_sealed_for_another_licence_key_is_tampered() {
+    let fx = fixture();
+    fx.activate();
+    let other =
+        OfflineActivator::new(config(&fx.key, fx.backend.clone(), fx.clock.clone())).unwrap();
+    other.verify_installed().unwrap();
+    let key2 = TestKey::generate();
+    let cfg = OfflineConfig::new(
+        ACCOUNT,
+        license().product_id,
+        "ANOTHER-LICENSE-KEY",
+        FINGERPRINT,
+        SigningKeySet::from_public_keys([key2.public_b64()]).unwrap(),
+    )
+    .state_backend(fx.backend.clone())
+    .clock(Arc::new(|| NOW));
+    let err = OfflineActivator::new(cfg)
+        .unwrap()
+        .verify_installed()
+        .unwrap_err();
+    assert!(matches!(err, OfflineError::StateTampered));
+}
+
+struct FailingBackend {
+    inner: MemoryStateBackend,
+    fail_stores: AtomicUsize,
+}
+
+impl StateBackend for FailingBackend {
+    fn load(&self) -> std::io::Result<Option<Vec<u8>>> {
+        self.inner.load()
+    }
+    fn store(&self, bytes: &[u8]) -> std::io::Result<()> {
+        if self.fail_stores.load(Ordering::SeqCst) > 0 {
+            return Err(std::io::Error::other("disk full"));
+        }
+        self.inner.store(bytes)
+    }
+}
+
+#[test]
+fn a_failed_write_is_reported_and_the_old_state_stays() {
+    let key = TestKey::generate();
+    let backend = Arc::new(FailingBackend {
+        inner: MemoryStateBackend::new(),
+        fail_stores: AtomicUsize::new(0),
+    });
+    let clock = Arc::new(AtomicI64::new(NOW));
+    let act = OfflineActivator::new(config(&key, backend.clone(), clock.clone())).unwrap();
+    let req = act
+        .create_request(RequestKind::Activate, MachineInfo::default())
+        .unwrap();
+    let bundle = build_offline_bundle(
+        &key,
+        &OfflineBundleParams::answering(&req.text, license(), MachinePayload::issued_at(NOW), NOW),
+    );
+    backend.fail_stores.store(1, Ordering::SeqCst);
+    let err = act.import_bundle(&bundle).unwrap_err();
+    assert!(matches!(err, OfflineError::Backend(_)), "{err}");
+    assert_eq!(
+        act.status().unwrap(),
+        OfflineStatus::Pending(RequestKind::Activate)
+    );
+    backend.fail_stores.store(0, Ordering::SeqCst);
+    act.import_bundle(&bundle).unwrap();
+    // A failed receipt write leaves the licence installed.
+    backend.fail_stores.store(1, Ordering::SeqCst);
+    assert!(act.create_deactivation_receipt().is_err());
+    assert!(matches!(
+        act.status().unwrap(),
+        OfflineStatus::Installed { .. }
+    ));
+    act.verify_installed().unwrap();
+}
+
+#[test]
+fn state_survives_a_restart_through_the_file_backend() {
+    let dir = std::env::temp_dir().join(format!("tamga-offline-restart-{}", Uuid::now_v7()));
+    let key = TestKey::generate();
+    let make = || {
+        OfflineActivator::new(config(
+            &key,
+            Arc::new(FileStateBackend::in_dir(&dir)),
+            Arc::new(AtomicI64::new(NOW)),
+        ))
+        .unwrap()
+    };
+    let first = make();
+    let req = first
+        .create_request(RequestKind::Activate, MachineInfo::default())
+        .unwrap();
+    let bundle = build_offline_bundle(
+        &key,
+        &OfflineBundleParams::answering(&req.text, license(), MachinePayload::issued_at(NOW), NOW),
+    );
+    // A second process start finds the pending request.
+    make().import_bundle(&bundle).unwrap();
+    make().verify_installed().unwrap();
+    assert!(matches!(
+        make().status().unwrap(),
+        OfflineStatus::Installed { .. }
+    ));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
