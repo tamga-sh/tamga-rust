@@ -212,31 +212,37 @@ fn check_text(value: &str, max: usize, what: &'static str) -> Result<(), Offline
     Ok(())
 }
 
+/// Code points of general category Cf (format), as of Unicode 15.0, the same
+/// categories the server's `icu` check rejects. The standard library has
+/// `char::is_control` (Cc) but no Cf table, hence this list: when the server's
+/// Unicode version moves, regenerate it from `UnicodeData.txt` (rows whose
+/// category field is `Cf`); the reference test below pins the known members.
+const FORMAT: &[(u32, u32)] = &[
+    (0x00AD, 0x00AD),
+    (0x0600, 0x0605),
+    (0x061C, 0x061C),
+    (0x06DD, 0x06DD),
+    (0x070F, 0x070F),
+    (0x0890, 0x0891),
+    (0x08E2, 0x08E2),
+    (0x180E, 0x180E),
+    (0x200B, 0x200F),
+    (0x202A, 0x202E),
+    (0x2060, 0x2064),
+    (0x2066, 0x206F),
+    (0xFEFF, 0xFEFF),
+    (0xFFF9, 0xFFFB),
+    (0x110BD, 0x110BD),
+    (0x110CD, 0x110CD),
+    (0x13430, 0x1343F),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0001, 0xE0001),
+    (0xE0020, 0xE007F),
+];
+
+/// Control (Cc), format (Cf), line and paragraph separator (Zl, Zp) characters.
 fn is_forbidden_char(c: char) -> bool {
-    /// General category Cf, Unicode 15.
-    const FORMAT: &[(u32, u32)] = &[
-        (0x00AD, 0x00AD),
-        (0x0600, 0x0605),
-        (0x061C, 0x061C),
-        (0x06DD, 0x06DD),
-        (0x070F, 0x070F),
-        (0x0890, 0x0891),
-        (0x08E2, 0x08E2),
-        (0x180E, 0x180E),
-        (0x200B, 0x200F),
-        (0x202A, 0x202E),
-        (0x2060, 0x2064),
-        (0x2066, 0x206F),
-        (0xFEFF, 0xFEFF),
-        (0xFFF9, 0xFFFB),
-        (0x110BD, 0x110BD),
-        (0x110CD, 0x110CD),
-        (0x13430, 0x1343F),
-        (0x1BCA0, 0x1BCA3),
-        (0x1D173, 0x1D17A),
-        (0xE0001, 0xE0001),
-        (0xE0020, 0xE007F),
-    ];
     let cp = u32::from(c);
     c.is_control()
         || matches!(cp, 0x2028 | 0x2029)
@@ -246,9 +252,6 @@ fn is_forbidden_char(c: char) -> bool {
 /// The SDK identifier: ordinary text shaped `<name>/<version>`.
 fn check_sdk(sdk: &str) -> Result<(), OfflineError> {
     const WHAT: &str = "sdk identifier";
-    if sdk.len() > MAX_SDK_BYTES {
-        return Err(OfflineError::InvalidRequest(WHAT));
-    }
     check_text(sdk, MAX_SDK_BYTES, WHAT)?;
     match sdk.split_once('/') {
         Some((name, version)) if !name.is_empty() && !version.is_empty() => Ok(()),
@@ -364,6 +367,110 @@ pub(crate) fn wrap(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_forbidden_characters_match_the_reference_categories() {
+        // One or more known members per category, by code point.
+        let forbidden: &[(u32, &str)] = &[
+            (0x0000, "Cc NUL"),
+            (0x000A, "Cc LF"),
+            (0x001F, "Cc"),
+            (0x007F, "Cc DEL"),
+            (0x0085, "Cc NEL"),
+            (0x009F, "Cc"),
+            (0x00AD, "Cf soft hyphen"),
+            (0x0600, "Cf Arabic number sign"),
+            (0x061C, "Cf Arabic letter mark"),
+            (0x180E, "Cf Mongolian vowel separator"),
+            (0x200B, "Cf zero width space"),
+            (0x200E, "Cf left-to-right mark"),
+            (0x200F, "Cf right-to-left mark"),
+            (0x202A, "Cf LRE"),
+            (0x202E, "Cf right-to-left override"),
+            (0x2060, "Cf word joiner"),
+            (0x2066, "Cf LRI"),
+            (0x2069, "Cf PDI"),
+            (0xFEFF, "Cf BOM"),
+            (0xFFF9, "Cf interlinear annotation"),
+            (0x1D173, "Cf musical symbol"),
+            (0xE0001, "Cf language tag"),
+            (0xE007F, "Cf cancel tag"),
+            (0x2028, "Zl line separator"),
+            (0x2029, "Zp paragraph separator"),
+        ];
+        for (cp, what) in forbidden {
+            let c = char::from_u32(*cp).unwrap();
+            assert!(
+                is_forbidden_char(c),
+                "U+{cp:04X} ({what}) must be forbidden"
+            );
+        }
+        // Ordinary text, including other-script letters, spaces and punctuation.
+        for c in [
+            'a',
+            'Z',
+            '0',
+            ' ',
+            '-',
+            '/',
+            '.',
+            '\u{00A0}',
+            '\u{00AC}',
+            '\u{00AE}',
+            '\u{00E9}',
+            '\u{0416}',
+            '\u{4E2D}',
+            '\u{1F600}',
+            '\u{2000}',
+            '\u{200A}',
+            '\u{2027}',
+            '\u{202F}',
+            '\u{2065}',
+            '\u{2070}',
+            '\u{FEFE}',
+            '\u{FF00}',
+        ] {
+            assert!(
+                !is_forbidden_char(c),
+                "U+{:04X} must be allowed",
+                u32::from(c)
+            );
+        }
+    }
+
+    #[test]
+    fn every_edge_of_the_format_table_is_pinned() {
+        let mut previous_hi: Option<u32> = None;
+        for &(lo, hi) in FORMAT {
+            assert!(lo <= hi);
+            assert!(
+                previous_hi.is_none_or(|p| p < lo),
+                "table is sorted and disjoint"
+            );
+            for cp in [lo, hi] {
+                assert!(is_forbidden_char(char::from_u32(cp).unwrap()), "U+{cp:04X}");
+            }
+            if let Some(below) = lo.checked_sub(1).and_then(char::from_u32) {
+                let adjacent = previous_hi == Some(lo - 1);
+                assert_eq!(
+                    is_forbidden_char(below),
+                    adjacent || below.is_control() || matches!(u32::from(below), 0x2028 | 0x2029),
+                    "below U+{lo:04X}"
+                );
+            }
+            if let Some(above) = char::from_u32(hi + 1) {
+                let touches_next = FORMAT.iter().any(|&(l, _)| l == hi + 1);
+                assert_eq!(
+                    is_forbidden_char(above),
+                    touches_next
+                        || above.is_control()
+                        || matches!(u32::from(above), 0x2028 | 0x2029),
+                    "above U+{hi:04X}"
+                );
+            }
+            previous_hi = Some(hi);
+        }
+    }
 
     const ACCOUNT: Uuid = Uuid::from_u128(0x01936f2a_0000_7000_8000_000000000004);
     const PRODUCT: Uuid = Uuid::from_u128(0x01936f2a_0000_7000_8000_000000000005);
