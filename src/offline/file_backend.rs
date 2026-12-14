@@ -1048,16 +1048,20 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_socket_at_the_state_path_is_tampering() {
-        let dir = scratch_dir("socket");
-        std::fs::create_dir_all(&dir).unwrap();
+    fn an_open_failure_on_an_entry_that_is_no_regular_file_is_tampering() {
+        let dir = scratch_dir("noregular");
         let backend = FileStateBackend::in_dir(&dir);
-        // Opening a socket file fails with ENXIO; lstat says it is no regular
-        // file, so this one is tampering.
-        let _socket = std::os::unix::net::UnixListener::bind(backend.path()).unwrap();
-        let err = backend.load().unwrap_err();
+        // A directory stands in for the socket or device whose open fails with
+        // ENXIO: lstat says it is no regular file, so the entry is tampering.
+        std::fs::create_dir_all(backend.path()).unwrap();
+        let err = backend
+            .load_with(
+                |_| Err(std::io::Error::from_raw_os_error(libc::ENXIO)),
+                || {},
+            )
+            .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-        assert!(err.to_string().contains("not a regular file"), "{err}");
+        assert!(err.to_string().contains("is a directory"), "{err}");
     }
 
     #[cfg(unix)]
