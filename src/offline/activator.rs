@@ -402,7 +402,7 @@ impl OfflineActivator {
 
     /// The activation or renewal request still waiting for its bundle, if any,
     /// exactly as it was handed out. A deactivation receipt is not a pending
-    /// request: see [`OfflineActivator::pending_receipt`].
+    /// request: see [`OfflineActivator::pending_receipts`].
     pub fn pending_request(&self) -> Result<Option<OfflineRequest>, OfflineError> {
         let _guard = self.guard();
         let now = self.cfg.clock.now_unix();

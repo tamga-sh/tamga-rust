@@ -98,7 +98,7 @@ fn non_empty_env(name: &str) -> Option<String> {
 
 impl StateBackend for FileStateBackend {
     /// Reads the file without following a symbolic link. A symbolic link, a
-    /// file that is not a regular file and one larger than [`MAX_STATE_BYTES`]
+    /// file that is not a regular file and one larger than 2 MiB
     /// are `InvalidData` errors, which the activator reports as tampered state.
     fn load(&self) -> std::io::Result<Option<Vec<u8>>> {
         use std::io::Read as _;

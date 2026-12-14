@@ -21,28 +21,45 @@
 //!
 //! Strict; nothing of the bundle is decoded, decrypted or logged before step 2.
 //!
-//! 1. Envelope parsed, `alg` exactly `base64+ml-dsa-87`.
-//! 2. Signature over `enc` under `tamga/offline-bundle/v1` against the compiled-in
-//!    keys; any failure is [`OfflineError::BundleInvalid`].
+//! 1. Envelope parsed (at most 1 MiB, unknown members tolerated), `alg` exactly
+//!    `base64+ml-dsa-87`.
+//! 2. Signature over `enc` under `tamga/offline-bundle/v1` against the
+//!    compiled-in keys whose status is `active` (an installed bundle is later
+//!    checked against every key in the set); any failure up to here is the one
+//!    opaque [`OfflineError::BundleInvalid`].
 //! 3. Payload decoded; `kind` is `activate` or `renew`; account, product and
-//!    fingerprint match the configuration.
+//!    fingerprint (constant-time) match the configuration.
 //! 4. The bundle's `jti` is not tombstoned ([`OfflineError::BundleRevoked`]); a
-//!    request is pending ([`OfflineError::NoPendingRequest`]) and its kind, nonce
-//!    and digest equal the bundle's, compared in constant time
+//!    request is pending and younger than 30 days
+//!    ([`OfflineError::NoPendingRequest`]) and its kind, nonce and digest equal
+//!    the bundle's, compared in constant time, with the bundle issued no more
+//!    than five minutes before the request was made
 //!    ([`OfflineError::NonceMismatch`]).
 //! 5. A renewal continues the installed bundle (same licence and machine, newer
 //!    `iat`, [`OfflineError::BundleOutdated`]).
-//! 6. Trusted time, with the rollback check; `iat` at most 60 seconds ahead.
-//! 7. The pair verifier at the trusted time, `require_encrypted`, the expected
-//!    product, this machine's fingerprint.
+//! 6. The bundle's `iat` is at most 60 seconds ahead of the **system** clock
+//!    (the device is behind: fix the clock). The stored high-water mark is not
+//!    consulted: the remaining checks run at `max(system clock, iat)` and the
+//!    mark is then set to that, so importing a fresh bundle is the way out of a
+//!    stuck [`OfflineError::ClockRollback`].
+//! 7. The pair verifier at that time, `require_encrypted`, the expected
+//!    product, this machine's fingerprint; the envelope's licence id, machine id
+//!    and `exp` agree with the files.
 //! 8. State written atomically; the verified payload returned.
+//!
+//! [`OfflineActivator::verify_installed`] repeats the checks that apply to an
+//! installed bundle at the trusted time `max(system clock, high-water mark)`,
+//! with the rollback check and the same `iat` bound.
 //!
 //! # Residual risks
 //!
-//! The state is sealed, so editing it is detected, but a **restored older copy**
-//! of the whole state file passes: it carries an older high-water mark. Keep the
-//! state where a user cannot copy it back (an OS keychain through a custom
-//! [`StateBackend`]) when that matters, and bound exposure with the policy's
+//! The sealed state stops third parties and casual edits. It does **not** stop
+//! the licence holder: they hold the licence key and the fingerprint, so they
+//! can derive the sealing key and forge the record (replay an old bundle, undo
+//! a local deactivation, lower the high-water mark) until the bundle's own
+//! expiry. The real bounds are the policy's server-side `offline_ttl` and the
+//! transfer limit. A keychain- or TPM-backed [`StateBackend`] raises the bar for
+//! everyone but the holder. Vendors who need a hard bound must set
 //! `offline_ttl`.
 
 mod activator;
