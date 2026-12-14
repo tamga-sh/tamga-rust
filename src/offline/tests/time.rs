@@ -57,22 +57,24 @@ fn winding_the_clock_back_is_clock_rollback() {
 }
 
 #[test]
-fn rolling_the_clock_back_does_not_resurrect_an_expired_bundle() {
+fn a_late_start_that_fails_does_not_move_the_mark_but_the_last_good_mark_still_blocks_rollback() {
     let fx = fixture();
     fx.activate();
+    // A good start late in the bundle's life records the time it saw.
+    let late = NOW + 86_000;
+    fx.set_now(late);
+    fx.act.verify_installed().unwrap();
+    assert_eq!(fx.record().high_water, late);
+    // Past `exp` the check fails, and a failed check records nothing.
     fx.set_now(NOW + 86_400 + 600);
     let err = fx.act.verify_installed().unwrap_err();
     assert!(matches!(
         err,
         OfflineError::Checkout(CheckoutError::Expired { .. })
     ));
-    // The expired verify never raised the high-water mark, so only the import's
-    // bound holds; winding back by hours is rollback only past the tolerance of
-    // a mark that was recorded. Record the late time, then go back:
-    fx.set_now(NOW + 86_400 + 600);
-    let mut record = fx.record();
-    record.high_water = NOW + 86_400 + 600;
-    fx.backend.set(Some(fx.sealer().seal(&record).unwrap()));
+    assert_eq!(fx.record().high_water, late);
+    // Winding the clock back to the bundle's early life is caught by the mark
+    // the last good start left, so the expired bundle is not resurrected.
     fx.set_now(NOW + 10);
     assert!(matches!(
         fx.act.verify_installed().unwrap_err(),
