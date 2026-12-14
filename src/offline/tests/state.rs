@@ -164,3 +164,53 @@ fn state_survives_a_restart_through_the_file_backend() {
     ));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn start_up_fails_closed_when_the_high_water_mark_cannot_be_saved() {
+    let key = TestKey::generate();
+    let backend = Arc::new(FailingBackend {
+        inner: MemoryStateBackend::new(),
+        fail_stores: AtomicUsize::new(0),
+    });
+    let clock = Arc::new(AtomicI64::new(NOW));
+    let act = OfflineActivator::new(config(&key, backend.clone(), clock.clone())).unwrap();
+    let req = act
+        .create_request(RequestKind::Activate, MachineInfo::default())
+        .unwrap();
+    let bundle = build_offline_bundle(
+        &key,
+        &OfflineBundleParams::answering(&req.text, license(), MachinePayload::issued_at(NOW), NOW),
+    );
+    act.import_bundle(&bundle).unwrap();
+    // A start that has to move the mark but cannot persist it is refused, so a
+    // read-only state directory cannot switch rollback protection off.
+    clock.store(NOW + 120, Ordering::SeqCst);
+    backend.fail_stores.store(1, Ordering::SeqCst);
+    let err = act.verify_installed().unwrap_err();
+    assert!(matches!(err, OfflineError::Backend(_)), "{err}");
+    backend.fail_stores.store(0, Ordering::SeqCst);
+    act.verify_installed().unwrap();
+}
+
+#[test]
+fn an_oversized_state_file_is_tampered_and_an_activation_recovers_from_it() {
+    let dir = std::env::temp_dir().join(format!("tamga-offline-big-{}", Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = TestKey::generate();
+    let backend = FileStateBackend::in_dir(&dir);
+    std::fs::write(backend.path(), vec![1u8; 3 * 1024 * 1024]).unwrap();
+    let act = OfflineActivator::new(config(
+        &key,
+        Arc::new(backend),
+        Arc::new(AtomicI64::new(NOW)),
+    ))
+    .unwrap();
+    assert_eq!(code(&act.status().unwrap_err()), "STATE_TAMPERED");
+    act.create_request(RequestKind::Activate, MachineInfo::default())
+        .unwrap();
+    assert!(matches!(
+        act.status().unwrap(),
+        OfflineStatus::Pending(RequestKind::Activate)
+    ));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
