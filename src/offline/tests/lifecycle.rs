@@ -114,9 +114,10 @@ fn an_activation_request_never_overwrites_a_receipt() {
         fx.act.status().unwrap(),
         OfflineStatus::Pending(RequestKind::Activate)
     );
-    // Importing the activation bundle leaves the receipt outstanding.
+    // Importing an activation bundle for another machine leaves the receipt
+    // outstanding (one for the same machine voids it: A40).
     fx.act
-        .import_bundle(&fx.bundle_for(&activate, NOW))
+        .import_bundle(&fx.bundle_for_machine(&activate, NOW, 1))
         .unwrap();
     assert_eq!(fx.act.pending_receipts().unwrap(), vec![receipt]);
     assert!(matches!(
@@ -181,7 +182,7 @@ fn deactivate_reactivate_deactivate_gives_two_receipts() {
     // Activate again while the first receipt is still undelivered.
     let req = fx.request(RequestKind::Activate);
     fx.set_now(NOW + 10);
-    let second_bundle = build_offline_bundle(&fx.key, &fx.params(&req, NOW + 10));
+    let second_bundle = fx.bundle_for_machine(&req, NOW + 10, 1);
     let second_verified = fx.act.import_bundle(&second_bundle).unwrap();
     assert_ne!(second_verified.bundle.jti, first_verified.bundle.jti);
     let second = fx.act.create_deactivation_receipt().unwrap();
@@ -209,7 +210,9 @@ fn the_seventeenth_outstanding_receipt_is_refused_and_leaves_the_bundle_alone() 
     for i in 0..MAX_OUTSTANDING_RECEIPTS {
         fx.set_now(NOW + 100 * i as i64);
         let req = fx.request(RequestKind::Activate);
-        let bundle = build_offline_bundle(&fx.key, &fx.params(&req, NOW + 100 * i as i64));
+        // Each seat is a different machine: a same-machine activation would
+        // void the earlier receipt (A40).
+        let bundle = fx.bundle_for_machine(&req, NOW + 100 * i as i64, i as u128 + 1);
         fx.act.import_bundle(&bundle).unwrap();
         fx.act.create_deactivation_receipt().unwrap();
     }
@@ -219,7 +222,7 @@ fn the_seventeenth_outstanding_receipt_is_refused_and_leaves_the_bundle_alone() 
     );
     fx.set_now(NOW + 100_000);
     let req = fx.request(RequestKind::Activate);
-    let bundle = build_offline_bundle(&fx.key, &fx.params(&req, NOW + 100_000));
+    let bundle = fx.bundle_for_machine(&req, NOW + 100_000, 1000);
     fx.act.import_bundle(&bundle).unwrap();
     let err = fx.act.create_deactivation_receipt().unwrap_err();
     assert!(matches!(err, OfflineError::ReceiptLimit), "{err}");
