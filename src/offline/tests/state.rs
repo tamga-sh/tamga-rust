@@ -364,3 +364,39 @@ fn a_relative_state_directory_is_made_absolute_at_construction() {
         .path()
         .ends_with("relative-state-dir/offline-state-v1.bin"));
 }
+
+#[test]
+fn calls_that_change_nothing_never_create_the_state_directory_or_its_lock() {
+    // A35: only a write makes the directory.
+    let dir = std::env::temp_dir().join(format!("tamga-offline-noread-{}", Uuid::now_v7()));
+    let key = TestKey::generate();
+    let act = OfflineActivator::new(config(
+        &key,
+        Arc::new(FileStateBackend::in_dir(&dir)),
+        Arc::new(AtomicI64::new(NOW)),
+    ))
+    .unwrap();
+    assert_eq!(act.status().unwrap(), OfflineStatus::None);
+    assert!(act.pending_request().unwrap().is_none());
+    assert!(act.pending_receipts().unwrap().is_empty());
+    assert!(!act.receipt_outstanding().unwrap());
+    assert_eq!(act.trusted_now().unwrap(), NOW);
+    act.discard_pending().unwrap();
+    act.clear_deactivation_receipt(Uuid::from_u128(1)).unwrap();
+    assert_eq!(code(&act.verify_installed().unwrap_err()), "STATE_MISSING");
+    assert_eq!(
+        code(&act.import_bundle("garbage").unwrap_err()),
+        "OFFLINE_BUNDLE_INVALID"
+    );
+    assert_eq!(
+        code(&act.create_deactivation_receipt().unwrap_err()),
+        "STATE_MISSING"
+    );
+    assert!(!dir.exists(), "a call that writes nothing made {dir:?}");
+    // A write makes it, with the lock file beside the record.
+    act.create_request(RequestKind::Activate, MachineInfo::default())
+        .unwrap();
+    assert!(dir.join("offline-state-v1.bin").is_file());
+    assert!(dir.join("offline-state-v1.bin.lock").is_file());
+    std::fs::remove_dir_all(&dir).unwrap();
+}

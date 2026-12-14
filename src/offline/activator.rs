@@ -129,6 +129,10 @@ pub struct OfflineActivator {
     backend: Arc<dyn StateBackend>,
     sealer: Sealer,
     lock: Mutex<()>,
+    /// Receipts made again, by bundle id: what a failed persist would
+    /// otherwise lose, so a receipt is made again once per window and not on
+    /// every call (A36).
+    reminted: Mutex<std::collections::HashMap<Uuid, Receipt>>,
 }
 
 impl std::fmt::Debug for OfflineActivator {
@@ -191,6 +195,7 @@ impl OfflineActivator {
             backend,
             sealer,
             lock: Mutex::new(()),
+            reminted: Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -289,6 +294,14 @@ impl OfflineActivator {
     /// on it. A bundle that answers it is refused afterwards
     /// ([`OfflineError::NoPendingRequest`]). Does nothing without one.
     pub fn discard_pending(&self) -> Result<(), OfflineError> {
+        // Look first: with nothing to forget no lock is taken and no
+        // directory is made.
+        {
+            let _guard = self.guard();
+            if self.load()?.is_none_or(|record| record.pending.is_none()) {
+                return Ok(());
+            }
+        }
         let _guard = self.writer()?;
         let Some(mut record) = self.load()? else {
             return Ok(());
@@ -307,6 +320,11 @@ impl OfflineActivator {
     pub fn import_bundle(&self, bundle_text: &str) -> Result<VerifiedOffline, OfflineError> {
         let opened = bundle::open(bundle_text, &self.cfg.trusted_keys, KeyUse::Import)?;
         self.check_identity(&opened)?;
+        // With no state at all nothing can be answered, and nothing is written
+        // (so no directory or lock file is made for a refusal).
+        if self.load()?.is_none() {
+            return Err(OfflineError::NoPendingRequest);
+        }
         let _guard = self.writer()?;
         let system_now = self.cfg.clock.now_unix();
         let mut record = self.load()?.unwrap_or_else(StateRecord::empty);
@@ -412,11 +430,20 @@ impl OfflineActivator {
             // have changed it since. Re-load under the lock and only raise
             // the mark on that one (A27).
             let _guard = self.writer()?;
-            if let Some(mut fresh) = self.load()? {
-                if system_now >= fresh.high_water.saturating_add(PERSIST_INTERVAL_SECS) {
-                    fresh.high_water = fresh.high_water.max(system_now);
-                    self.save(fresh)?;
-                }
+            let mut fresh = self.load()?.ok_or(OfflineError::StateMissing)?;
+            // What is about to be reported must still be true on the fresh
+            // record: the same bundle installed, and not handed back since
+            // (A34).
+            let jti = verified.bundle.jti;
+            if fresh.tombstones.contains(&jti) {
+                return Err(OfflineError::BundleRevoked);
+            }
+            if fresh.installed.as_ref().map(|i| i.jti) != Some(jti) {
+                return Err(OfflineError::StateMissing);
+            }
+            if system_now >= fresh.high_water.saturating_add(PERSIST_INTERVAL_SECS) {
+                fresh.high_water = fresh.high_water.max(system_now);
+                self.save(fresh)?;
             }
         }
         Ok(verified)
@@ -438,6 +465,9 @@ impl OfflineActivator {
     /// leaves the installed bundle alone until one is cleared with
     /// [`OfflineActivator::clear_deactivation_receipt`].
     pub fn create_deactivation_receipt(&self) -> Result<DeactivationReceipt, OfflineError> {
+        if self.load()?.is_none() {
+            return Err(OfflineError::StateMissing);
+        }
         let _guard = self.writer()?;
         let now = self.cfg.clock.now_unix();
         let mut record = self.load()?.ok_or(OfflineError::StateMissing)?;
@@ -445,8 +475,11 @@ impl OfflineActivator {
             if record.receipts.is_empty() {
                 return Err(OfflineError::StateMissing);
             }
-            if self.remint_stale_receipts(&mut record, now)? {
-                self.save(record.clone())?;
+            let trusted = now.max(record.high_water);
+            if self.remint_stale_receipts(&mut record, trusted)? {
+                // The receipt is shown either way: a failed persist is not
+                // fatal (A36).
+                let _ = self.save(record.clone());
             }
             return record
                 .receipts
@@ -495,13 +528,18 @@ impl OfflineActivator {
     /// activation and renewal requests are not re-made, a bundle for their nonce
     /// may be on its way.
     pub fn pending_receipts(&self) -> Result<Vec<DeactivationReceipt>, OfflineError> {
-        let now = self.cfg.clock.now_unix();
+        let system_now = self.cfg.clock.now_unix();
         {
             let _guard = self.guard();
             let Some(record) = self.load()? else {
                 return Ok(Vec::new());
             };
-            if !record.receipts.iter().any(|r| receipt_needs_remint(r, now)) {
+            let trusted = system_now.max(record.high_water);
+            if !record
+                .receipts
+                .iter()
+                .any(|r| receipt_needs_remint(r, trusted))
+            {
                 return Ok(record.receipts.iter().map(|r| self.receipt_of(r)).collect());
             }
         }
@@ -510,36 +548,59 @@ impl OfflineActivator {
         let Some(mut record) = self.load()? else {
             return Ok(Vec::new());
         };
-        if self.remint_stale_receipts(&mut record, now)? {
-            self.save(record.clone())?;
+        let trusted = system_now.max(record.high_water);
+        if self.remint_stale_receipts(&mut record, trusted)? {
+            // The listing never hides a receipt because it could not be saved
+            // again (A36); the made-again one is remembered for this process.
+            let _ = self.save(record.clone());
         }
         Ok(record.receipts.iter().map(|r| self.receipt_of(r)).collect())
     }
 
     /// Makes every receipt older than seven days, or dated more than five
-    /// minutes ahead of now, again (fresh nonce and time,
-    /// same bundle, licence and machine). Returns whether any changed.
+    /// minutes ahead of the trusted time, again (fresh nonce and time, same
+    /// bundle, licence and machine). Returns whether any changed.
     fn remint_stale_receipts(
         &self,
         record: &mut StateRecord,
-        now: i64,
+        trusted: i64,
     ) -> Result<bool, OfflineError> {
         let mut changed = false;
+        let mut cache = self
+            .reminted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for receipt in &mut record.receipts {
-            if !receipt_needs_remint(receipt, now) {
+            if !receipt_needs_remint(receipt, trusted) {
                 continue;
             }
-            let request = self.build(
-                RequestKind::Deactivate,
-                Some(receipt.license_id),
-                Some(receipt.machine_id),
-                &MachineInfo::default(),
-                now,
-            )?;
-            receipt.nonce = request.nonce;
-            receipt.digest = request.digest;
-            receipt.text = request.text;
-            receipt.created = now;
+            let again = match cache.get(&receipt.jti) {
+                Some(kept)
+                    if !receipt_needs_remint(kept, trusted)
+                        && kept.license_id == receipt.license_id
+                        && kept.machine_id == receipt.machine_id =>
+                {
+                    kept.clone()
+                }
+                _ => {
+                    let request = self.build(
+                        RequestKind::Deactivate,
+                        Some(receipt.license_id),
+                        Some(receipt.machine_id),
+                        &MachineInfo::default(),
+                        trusted,
+                    )?;
+                    Receipt {
+                        nonce: request.nonce,
+                        digest: request.digest,
+                        text: request.text,
+                        created: trusted,
+                        ..receipt.clone()
+                    }
+                }
+            };
+            cache.insert(receipt.jti, again.clone());
+            *receipt = again;
             changed = true;
         }
         Ok(changed)
@@ -559,6 +620,15 @@ impl OfflineActivator {
     /// nothing for an id that has no outstanding receipt. The bundle stays
     /// revoked either way.
     pub fn clear_deactivation_receipt(&self, jti: Uuid) -> Result<(), OfflineError> {
+        {
+            let _guard = self.guard();
+            if self
+                .load()?
+                .is_none_or(|record| record.receipts.iter().all(|r| r.jti != jti))
+            {
+                return Ok(());
+            }
+        }
         let _guard = self.writer()?;
         let Some(mut record) = self.load()? else {
             return Ok(());
@@ -695,11 +765,10 @@ impl OfflineActivator {
 
     /// Account, product and fingerprint of the bundle against the configuration.
     fn check_identity(&self, opened: &OpenedBundle) -> Result<(), OfflineError> {
-        if opened.account_id != self.cfg.account_id {
+        // Another account's or product's bundle is a bundle this build was not
+        // made for: the one opaque answer, as the signature step gives (A37).
+        if opened.account_id != self.cfg.account_id || opened.product_id != self.cfg.product_id {
             return Err(OfflineError::BundleInvalid);
-        }
-        if opened.product_id != self.cfg.product_id {
-            return Err(CheckoutError::ProductMismatch.into());
         }
         if !secrets_equal(&opened.fingerprint, self.cfg.fingerprint.value()) {
             return Err(CheckoutError::FingerprintMismatch.into());

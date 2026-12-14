@@ -12,7 +12,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::error::OfflineError;
+use super::error::{internal, OfflineError, RNG_FAILED};
 use super::request::RequestKind;
 use crate::crypto::{aes_gcm, hkdf};
 
@@ -191,7 +191,7 @@ impl Sealer {
             &product.to_string(),
             fingerprint,
         )
-        .map_err(|_| OfflineError::Internal("key derivation"))?;
+        .map_err(internal("key derivation"))?;
         Ok(Sealer { key })
     }
 
@@ -199,14 +199,12 @@ impl Sealer {
     pub(crate) fn seal(&self, record: &StateRecord) -> Result<Vec<u8>, OfflineError> {
         let plaintext = zeroize::Zeroizing::new(
             serde_json::to_vec(record)
-                .map_err(|_| OfflineError::Internal("the state record could not be encoded"))?,
+                .map_err(internal("the state record could not be encoded"))?,
         );
         let mut nonce = [0u8; NONCE_LEN];
-        getrandom::fill(&mut nonce).map_err(|_| {
-            OfflineError::Internal("the operating system random number generator failed")
-        })?;
+        getrandom::fill(&mut nonce).map_err(internal(RNG_FAILED))?;
         let sealed = aes_gcm::encrypt_with_aad(&self.key, &nonce, AAD, &plaintext)
-            .map_err(|_| OfflineError::Internal("the state record could not be sealed"))?;
+            .map_err(internal("the state record could not be sealed"))?;
         let mut out = nonce.to_vec();
         out.extend_from_slice(&sealed);
         Ok(out)

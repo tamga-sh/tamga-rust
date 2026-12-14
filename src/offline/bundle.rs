@@ -181,6 +181,9 @@ pub(crate) fn open(
     let sig = B64
         .decode(&envelope.sig)
         .map_err(|_| OfflineError::BundleInvalid)?;
+    // The standard engine decodes strictly (A33): no whitespace, canonical
+    // padding, zero trailing bits, so no other spelling of `sig` or `enc`
+    // reaches the stored copy, which is re-armoured from these exact values.
     // Nothing of `enc` is decoded unless a trusted key vouched for its bytes.
     let found = match key_use {
         KeyUse::Import => {

@@ -11,6 +11,11 @@ const FILE_NAME: &str = "offline-state-v1.bin";
 const TEMP_PREFIX: &str = ".offline-state-v1.bin.";
 const TEMP_SUFFIX: &str = ".tmp";
 const LOCK_SUFFIX: &str = ".lock";
+/// How long a writer waits for another process's lock.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(25);
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 /// A real record is a few kilobytes (it holds one bundle); this is generous.
 pub(crate) const MAX_STATE_BYTES: usize = 2 * 1024 * 1024;
 const STALE_TEMP_AGE: std::time::Duration = std::time::Duration::from_secs(60);
@@ -35,6 +40,7 @@ const RENAME_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis
 /// other. The directory is made absolute when the backend is built.
 #[derive(Debug, Clone)]
 pub struct FileStateBackend {
+    dir: PathBuf,
     path: PathBuf,
 }
 
@@ -48,6 +54,7 @@ impl FileStateBackend {
         let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
         FileStateBackend {
             path: dir.join(FILE_NAME),
+            dir,
         }
     }
 
@@ -158,10 +165,7 @@ impl StateBackend for FileStateBackend {
     /// Succeeds once the rename landed: the directory sync after it is best
     /// effort and never turns a landed write into an error.
     fn store(&self, bytes: &[u8]) -> std::io::Result<()> {
-        let dir = self
-            .path
-            .parent()
-            .ok_or_else(|| std::io::Error::other("state path has no parent directory"))?;
+        let dir = self.dir.as_path();
         // Never replace, and never delete, a directory or another entry that is
         // not a regular file: the way out is the owner's to take. A symbolic
         // link is replaced itself by the rename, never followed.
@@ -180,7 +184,7 @@ impl StateBackend for FileStateBackend {
         create_private_dir(dir)?;
         sweep_stale_temp_files(dir);
         let mut suffix = [0u8; 8];
-        getrandom::fill(&mut suffix).map_err(|_| std::io::Error::other("random failure"))?;
+        getrandom::fill(&mut suffix).map_err(std::io::Error::other)?;
         let tmp = dir.join(format!(
             "{TEMP_PREFIX}{}{TEMP_SUFFIX}",
             super::request::hex(&suffix)
@@ -203,22 +207,86 @@ impl StateBackend for FileStateBackend {
     }
 
     fn lock(&self) -> std::io::Result<StateGuard<'_>> {
-        let dir = self
-            .path
-            .parent()
-            .ok_or_else(|| std::io::Error::other("state path has no parent directory"))?;
-        create_private_dir(dir)?;
+        self.lock_within(LOCK_WAIT)
+    }
+}
+
+impl FileStateBackend {
+    /// [`StateBackend::lock`] with its own bound on the wait.
+    ///
+    /// The lock file is a sibling of the record, created `0600` (the
+    /// directory is created first when a first write has to make it), opened
+    /// without following a link and without blocking on a FIFO, and must be a
+    /// regular file. A lock another process holds is waited for up to `wait`,
+    /// then it is a [`std::io::ErrorKind::TimedOut`] error; a file system that
+    /// cannot lock fails closed with an `Unsupported` one. Nothing here runs
+    /// for a read.
+    fn lock_within(&self, wait: std::time::Duration) -> std::io::Result<StateGuard<'_>> {
+        create_private_dir(&self.dir)?;
         let mut options = std::fs::OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         }
         let mut name = self.path.clone().into_os_string();
         name.push(LOCK_SUFFIX);
-        let file = options.open(PathBuf::from(name))?;
-        file.lock()?;
+        let lock_path = PathBuf::from(name);
+        let file = options.open(&lock_path).map_err(|err| {
+            if is_symlink_refusal(&err) {
+                std::io::Error::other(format!(
+                    "{}: the lock path is a symbolic link; remove it by hand",
+                    lock_path.display()
+                ))
+            } else {
+                err
+            }
+        })?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::other(format!(
+                "{}: the lock path is not a regular file; remove it by hand",
+                lock_path.display()
+            )));
+        }
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!(
+                                "{}: another process holds the state lock",
+                                lock_path.display()
+                            ),
+                        ));
+                    }
+                    std::thread::sleep(LOCK_POLL);
+                }
+                Err(std::fs::TryLockError::Error(err))
+                    if err.kind() == std::io::ErrorKind::Unsupported =>
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        format!(
+                            "{}: this file system cannot lock files, so the state cannot be \
+                             updated safely",
+                            lock_path.display()
+                        ),
+                    ));
+                }
+                Err(std::fs::TryLockError::Error(err)) => return Err(err),
+            }
+        }
         // Dropping the file closes it, which releases the lock.
         Ok(StateGuard::new(file))
     }
@@ -254,7 +322,6 @@ fn open_state_file(path: &Path) -> std::io::Result<std::fs::File> {
         // Open a reparse point (a link) itself instead of what it points at, and
         // let a directory open too, so that it is reported as "not a regular
         // file" by the `fstat` after it rather than as an access error.
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
         options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
     }
@@ -577,6 +644,63 @@ mod tests {
         drop(held);
         waiter.join().unwrap();
         assert!(entered.load(std::sync::atomic::Ordering::SeqCst));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_lock_that_stays_held_times_out_with_a_backend_error() {
+        let dir = scratch_dir("locktimeout");
+        let first = FileStateBackend::in_dir(&dir);
+        let held = first.lock().unwrap();
+        let err = FileStateBackend::in_dir(&dir)
+            .lock_within(std::time::Duration::from_millis(100))
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(err.to_string().contains("holds the state lock"), "{err}");
+        drop(held);
+        drop(FileStateBackend::in_dir(&dir).lock().unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_lock_file_is_private_and_regular() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = scratch_dir("lockmode");
+        let backend = FileStateBackend::in_dir(&dir);
+        let _held = backend.lock().unwrap();
+        let mut name = backend.path().to_path_buf().into_os_string();
+        name.push(LOCK_SUFFIX);
+        let meta = std::fs::metadata(PathBuf::from(name)).unwrap();
+        assert!(meta.is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_or_fifo_at_the_lock_path_is_refused_without_blocking() {
+        let dir = scratch_dir("lockpath");
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = FileStateBackend::in_dir(&dir);
+        let mut name = backend.path().to_path_buf().into_os_string();
+        name.push(LOCK_SUFFIX);
+        let lock_path = PathBuf::from(name);
+        let target = dir.join("target");
+        std::fs::write(&target, b"precious").unwrap();
+        std::os::unix::fs::symlink(&target, &lock_path).unwrap();
+        let err = backend.lock().unwrap_err();
+        assert!(err.to_string().contains("symbolic link"), "{err}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"precious");
+        std::fs::remove_file(&lock_path).unwrap();
+
+        let made = std::process::Command::new("mkfifo")
+            .arg(&lock_path)
+            .status();
+        if matches!(made, Ok(status) if status.success()) {
+            let err = backend.lock().unwrap_err();
+            assert!(err.to_string().contains("not a regular file"), "{err}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

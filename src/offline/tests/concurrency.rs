@@ -97,8 +97,10 @@ fn verify_installed_never_writes_back_a_stale_record() {
         }))),
     });
     let checking = activator_over(&key, interleaving, &clock);
-    // It verified what it loaded: that is a fair answer for that moment.
-    checking.verify_installed().unwrap();
+    // The bundle was handed back while the check was between its verification
+    // and its write-back: it must not report success for it (A34).
+    let err = checking.verify_installed().unwrap_err();
+    assert_eq!(code(&err), "OFFLINE_BUNDLE_REVOKED", "{err}");
 
     let sealer = Sealer::new(&license().key, ACCOUNT, license().product_id, FINGERPRINT).unwrap();
     let record = sealer.open(&memory.snapshot().unwrap()).unwrap();
@@ -190,33 +192,100 @@ fn every_writer_takes_the_backend_lock_around_its_update() {
     assert!(taken() >= before + 2);
 }
 
-// --- A28 ---------------------------------------------------------------------
+// --- A28 / A36 ---------------------------------------------------------------
+
+/// Seeds `receipt.created` directly: the mark stays where it was.
+fn receipt_created_at(fx: &super::Fx, created: i64) -> DeactivationReceipt {
+    fx.activate();
+    let made = fx.act.create_deactivation_receipt().unwrap();
+    let mut record = fx.record();
+    record.receipts[0].created = created;
+    fx.backend.set(Some(fx.sealer().seal(&record).unwrap()));
+    made
+}
 
 #[test]
 fn a_future_dated_receipt_is_reminted_when_shown() {
     let fx = fixture();
-    fx.set_now(NOW + 10_000);
-    fx.activate();
-    let ahead = fx.act.create_deactivation_receipt().unwrap();
-    assert_eq!(ahead.created, NOW + 10_000);
-    // The clock is corrected: a receipt from the future is not shown as it is.
-    fx.set_now(NOW);
+    let before = receipt_created_at(&fx, NOW + 10_000);
     let shown = fx.act.pending_receipts().unwrap();
     assert_eq!(shown.len(), 1);
-    assert_eq!(shown[0].jti, ahead.jti);
+    assert_eq!(shown[0].jti, before.jti);
     assert_eq!(shown[0].created, NOW);
-    assert_ne!(shown[0].request.nonce, ahead.request.nonce);
+    assert_ne!(shown[0].request.nonce, before.request.nonce);
     assert_eq!(request_json(&shown[0].request)["iat"], NOW);
+    // And it was stored: the next listing shows the same one.
+    assert_eq!(fx.act.pending_receipts().unwrap(), shown);
 }
 
 #[test]
 fn a_receipt_up_to_five_minutes_ahead_is_left_alone() {
     let fx = fixture();
-    fx.set_now(NOW + 300);
+    let before = receipt_created_at(&fx, NOW + 300);
+    let shown = fx.act.pending_receipts().unwrap();
+    assert_eq!(shown[0].request.nonce, before.request.nonce);
+}
+
+#[test]
+fn a_receipt_is_judged_and_made_against_the_trusted_time_not_the_system_clock() {
+    // The mark is ahead of a clock that was set back: the receipt stamped
+    // between them is neither future nor stale for the trusted time.
+    let fx = fixture();
+    fx.set_now(NOW + 10_000);
     fx.activate();
-    let ahead = fx.act.create_deactivation_receipt().unwrap();
+    let made = fx.act.create_deactivation_receipt().unwrap();
     fx.set_now(NOW);
-    assert_eq!(fx.act.pending_receipts().unwrap(), vec![ahead]);
+    assert_eq!(fx.act.pending_receipts().unwrap(), vec![made]);
+}
+
+/// Wraps a backend whose stores can be made to fail.
+struct Failing {
+    inner: Arc<MemoryStateBackend>,
+    fail: std::sync::atomic::AtomicBool,
+}
+
+impl StateBackend for Failing {
+    fn load(&self) -> std::io::Result<Option<Vec<u8>>> {
+        self.inner.load()
+    }
+    fn store(&self, bytes: &[u8]) -> std::io::Result<()> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("disk full"));
+        }
+        self.inner.store(bytes)
+    }
+}
+
+#[test]
+fn a_receipt_made_again_is_shown_even_when_it_cannot_be_saved_and_made_once_per_window() {
+    let key = TestKey::generate();
+    let clock = Arc::new(AtomicI64::new(NOW));
+    let memory = Arc::new(MemoryStateBackend::new());
+    let failing = Arc::new(Failing {
+        inner: memory.clone(),
+        fail: std::sync::atomic::AtomicBool::new(false),
+    });
+    let act = activator_over(&key, failing.clone(), &clock);
+    install(&key, &act, NOW);
+    let first = act.create_deactivation_receipt().unwrap();
+    clock.store(NOW + 8 * 24 * 3600, Ordering::SeqCst);
+    failing.fail.store(true, Ordering::SeqCst);
+
+    let shown = act.pending_receipts().unwrap();
+    assert_eq!(shown.len(), 1);
+    assert_ne!(shown[0].request.nonce, first.request.nonce, "made again");
+    assert_eq!(shown[0].created, NOW + 8 * 24 * 3600);
+    // Nothing could be saved, yet the next call shows the same one.
+    assert_eq!(act.pending_receipts().unwrap(), shown);
+    assert_eq!(act.create_deactivation_receipt().unwrap(), shown[0]);
+
+    // Once the disk is back it is stored, still the same receipt.
+    failing.fail.store(false, Ordering::SeqCst);
+    assert_eq!(act.pending_receipts().unwrap(), shown);
+    assert_eq!(act.pending_receipts().unwrap(), shown);
+    let sealer = Sealer::new(&license().key, ACCOUNT, license().product_id, FINGERPRINT).unwrap();
+    let stored = sealer.open(&memory.snapshot().unwrap()).unwrap();
+    assert_eq!(stored.receipts[0].nonce, shown[0].request.nonce);
 }
 
 // --- A29 ---------------------------------------------------------------------
@@ -263,4 +332,101 @@ fn the_installed_bundle_is_stored_canonically() {
     fx.act.verify_installed().unwrap();
     // Importing the canonical form stores the same text.
     assert_eq!(fx.record().installed.unwrap().bundle, stored);
+}
+
+// --- A33 ---------------------------------------------------------------------
+
+type Edit = fn(&mut serde_json::Value);
+
+/// The envelope of `bundle`, rebuilt with `edit` applied to its members.
+fn rebuilt(bundle: &str, edit: impl FnOnce(&mut serde_json::Value)) -> String {
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine as _;
+    let body: String = bundle.lines().filter(|l| !l.starts_with("-----")).collect();
+    let mut envelope: serde_json::Value =
+        serde_json::from_slice(&B64.decode(body).unwrap()).unwrap();
+    edit(&mut envelope);
+    format!(
+        "{}\n{}\n{}",
+        super::super::bundle::PEM_HEADER,
+        B64.encode(serde_json::to_vec(&envelope).unwrap()),
+        super::super::bundle::PEM_FOOTER
+    )
+}
+
+#[test]
+fn a_signature_or_payload_in_another_spelling_is_refused() {
+    let fx = fixture();
+    let req = fx.request(RequestKind::Activate);
+    let bundle = fx.bundle_for(&req, NOW);
+    let spellings: [(&str, Edit); 4] = [
+        ("newline in sig", |e| {
+            let sig = e["sig"].as_str().unwrap().to_owned();
+            e["sig"] = format!("{}\n{}", &sig[..40], &sig[40..]).into();
+        }),
+        ("trailing whitespace in sig", |e| {
+            let sig = e["sig"].as_str().unwrap().to_owned();
+            e["sig"] = format!("{sig}\n").into();
+        }),
+        ("padding bits in sig", |e| {
+            // The last data character carries unused bits; setting one keeps
+            // the decoded bytes the same under a lenient decoder.
+            let mut sig = e["sig"].as_str().unwrap().to_owned();
+            let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let at = sig.trim_end_matches('=').len() - 1;
+            let last = sig.as_bytes()[at] as char;
+            let bumped = alphabet
+                .chars()
+                .nth(alphabet.find(last).unwrap() ^ 1)
+                .unwrap();
+            sig.replace_range(at..=at, &bumped.to_string());
+            e["sig"] = sig.into();
+        }),
+        ("newline in enc", |e| {
+            let enc = e["enc"].as_str().unwrap().to_owned();
+            e["enc"] = format!("{}\n{}", &enc[..40], &enc[40..]).into();
+        }),
+    ];
+    for (name, edit) in spellings {
+        let err = fx.act.import_bundle(&rebuilt(&bundle, edit)).unwrap_err();
+        assert_eq!(code(&err), "OFFLINE_BUNDLE_INVALID", "{name}");
+    }
+    // The untouched bundle still imports, so the refusals were the spelling.
+    fx.act.import_bundle(&rebuilt(&bundle, |_| {})).unwrap();
+}
+
+// --- A34 ---------------------------------------------------------------------
+
+#[test]
+fn a_record_that_vanishes_or_changes_under_the_check_is_never_reported_as_fine() {
+    for wipe in [true, false] {
+        let key = TestKey::generate();
+        let clock = Arc::new(AtomicI64::new(NOW));
+        let memory = Arc::new(MemoryStateBackend::new());
+        let other = activator_over(&key, memory.clone(), &clock);
+        install(&key, &other, NOW);
+        clock.store(NOW + 120, Ordering::SeqCst);
+        let sealer =
+            Sealer::new(&license().key, ACCOUNT, license().product_id, FINGERPRINT).unwrap();
+        let interleaving = Arc::new(Interleaving {
+            inner: memory.clone(),
+            hook: Mutex::new(Some(Box::new({
+                let memory = memory.clone();
+                move || {
+                    if wipe {
+                        memory.set(None);
+                    } else {
+                        let mut record = sealer.open(&memory.snapshot().unwrap()).unwrap();
+                        record.installed = None;
+                        memory.set(Some(sealer.seal(&record).unwrap()));
+                    }
+                }
+            }))),
+        });
+        let err = activator_over(&key, interleaving, &clock)
+            .verify_installed()
+            .unwrap_err();
+        assert_eq!(code(&err), "STATE_MISSING", "wipe={wipe}");
+        assert_eq!(memory.snapshot().is_none(), wipe, "no record from nothing");
+    }
 }

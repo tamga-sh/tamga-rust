@@ -293,7 +293,7 @@ fn members_the_sdk_does_not_know_are_tolerated() {
 }
 
 #[test]
-fn a_bundle_for_another_product_or_machine_is_refused_by_its_own_name() {
+fn a_bundle_for_another_product_is_invalid_and_for_another_machine_is_named() {
     let fx = fixture();
     let req = fx.request(RequestKind::Activate);
     let mut params = fx.params(&req, NOW);
@@ -302,7 +302,8 @@ fn a_bundle_for_another_product_or_machine_is_refused_by_its_own_name() {
         .act
         .import_bundle(&build_offline_bundle(&fx.key, &params))
         .unwrap_err();
-    assert_eq!(code(&err), "PRODUCT_MISMATCH");
+    // A37: a bundle made for another product is not this build's bundle.
+    assert_eq!(code(&err), "OFFLINE_BUNDLE_INVALID");
 
     let mut params = fx.params(&req, NOW);
     params.machine.fingerprint = "another-machine".into();
@@ -396,4 +397,42 @@ fn the_licence_state_and_extra_options_are_enforced() {
     let req = fx.request(RequestKind::Activate);
     let err = fx.act.import_bundle(&fx.bundle_for(&req, NOW)).unwrap_err();
     assert_eq!(code(&err), "POLICY_MISMATCH");
+}
+
+#[test]
+fn a_signed_payload_of_an_unknown_kind_or_another_product_is_the_bundle_invalid_code() {
+    // A37: both are post-signature refusals with the one code.
+    let fx = fixture();
+    let req = fx.request(RequestKind::Activate);
+    let params = fx.params(&req, NOW);
+    let base: Value =
+        serde_json::from_str(&crate::testing::offline_payload_json(&fx.key, &params)).unwrap();
+    type Edit = Box<dyn Fn(&mut Value)>;
+    let edits: [(&str, Edit); 3] = [
+        (
+            "unknown kind",
+            Box::new(|v| v["data"]["attributes"]["kind"] = "transfer".into()),
+        ),
+        (
+            "another product",
+            Box::new(|v| {
+                v["data"]["attributes"]["product_id"] = Uuid::from_u128(5).to_string().into()
+            }),
+        ),
+        (
+            "another account",
+            Box::new(|v| {
+                v["data"]["attributes"]["account_id"] = Uuid::from_u128(9).to_string().into()
+            }),
+        ),
+    ];
+    for (name, edit) in edits {
+        let mut payload = base.clone();
+        edit(&mut payload);
+        let err = fx
+            .act
+            .import_bundle(&offline_bundle_from_json(&fx.key, &payload.to_string()))
+            .unwrap_err();
+        assert_eq!(code(&err), "OFFLINE_BUNDLE_INVALID", "{name}");
+    }
 }

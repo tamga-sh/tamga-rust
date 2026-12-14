@@ -889,9 +889,12 @@ Also:
 - Every state update is a read-modify-write under an exclusive advisory lock
   (`StateBackend::lock`; the file backend takes `flock` / `LockFileEx` on a
   sibling `.lock` file), so two processes of one application serialise instead
-  of overwriting each other. A custom backend shared between processes must
+  of overwriting each other (a lock another process holds is waited for up to
+  10 s, then it is a backend error; a file system that cannot lock fails closed,
+  and a read never takes the lock or creates the directory). A custom backend shared between processes must
   implement `lock` too. `verify_installed` only raises the high-water mark on a
-  freshly re-loaded record, and every read refuses an installed bundle whose id
+  freshly re-loaded record (and reports success only if that record still holds
+  the same, not handed-back bundle), and every read refuses an installed bundle whose id
   is in the handed-back list (`OFFLINE_BUNDLE_REVOKED`).
 - The installed bundle is stored in canonical armour (the signed `enc` and
   `sig` only), never the imported text, so unsigned padding cannot grow the

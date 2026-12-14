@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
-use super::error::OfflineError;
+use super::error::{internal, OfflineError, RNG_FAILED};
 
 /// Every request text starts with this.
 pub const REQUEST_PREFIX: &str = "tor1.";
@@ -275,9 +275,7 @@ pub(crate) fn is_canonical_nonce(nonce: &str) -> bool {
 
 pub(crate) fn new_nonce() -> Result<String, OfflineError> {
     let mut bytes = [0u8; NONCE_BYTES];
-    getrandom::fill(&mut bytes).map_err(|_| {
-        OfflineError::Internal("the operating system random number generator failed")
-    })?;
+    getrandom::fill(&mut bytes).map_err(internal(RNG_FAILED))?;
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
@@ -331,8 +329,7 @@ pub(crate) fn encode(
         iat: inputs.iat,
         sdk: inputs.sdk,
     };
-    let json = serde_json::to_vec(&payload)
-        .map_err(|_| OfflineError::InvalidRequest("request serialization"))?;
+    let json = serde_json::to_vec(&payload).map_err(internal("request serialization"))?;
     let text = format!("{REQUEST_PREFIX}{}", URL_SAFE_NO_PAD.encode(json));
     if text.len() > MAX_REQUEST_BYTES {
         return Err(OfflineError::InvalidRequest(

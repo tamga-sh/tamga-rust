@@ -124,3 +124,11 @@ impl OfflineError {
         }
     }
 }
+
+/// `map_err` adapter for the failures that cannot be the caller's doing (the
+/// random number generator, an encoder): one [`OfflineError::Internal`].
+pub(crate) fn internal<E>(what: &'static str) -> impl FnOnce(E) -> OfflineError {
+    move |_| OfflineError::Internal(what)
+}
+
+pub(crate) const RNG_FAILED: &str = "the operating system random number generator failed";
