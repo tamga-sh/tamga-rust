@@ -439,3 +439,76 @@ fn a_scratch_directory_is_removed_after_a_panic_even_with_permissions_taken_away
     let path = seen.lock().unwrap().clone().unwrap();
     assert!(!path.exists(), "left behind: {}", path.display());
 }
+
+#[cfg(unix)]
+#[test]
+fn a_flaky_open_of_a_regular_state_file_never_lets_the_recovery_overwrite_it() {
+    // A30b: ENXIO / ENODEV / EOPNOTSUPP / EIO from a regular file is a backend
+    // error. "Tampered" would let create_request(activate) replace the
+    // installed bundle and its receipts.
+    struct Flaky {
+        file: FileStateBackend,
+        errno: std::sync::atomic::AtomicI32,
+    }
+    impl StateBackend for Flaky {
+        fn load(&self) -> std::io::Result<Option<Vec<u8>>> {
+            match self.errno.load(Ordering::SeqCst) {
+                0 => self.file.load(),
+                errno => self
+                    .file
+                    .load_with(|_| Err(std::io::Error::from_raw_os_error(errno)), || {}),
+            }
+        }
+        fn store(&self, bytes: &[u8]) -> std::io::Result<()> {
+            self.file.store(bytes)
+        }
+        fn lock(&self) -> std::io::Result<StateGuard<'_>> {
+            self.file.lock()
+        }
+    }
+    let dir = Scratch::new("flaky");
+    let key = TestKey::generate();
+    let backend = Arc::new(Flaky {
+        file: FileStateBackend::in_dir(&dir),
+        errno: std::sync::atomic::AtomicI32::new(0),
+    });
+    let act = OfflineActivator::new(config(&key, backend.clone(), Arc::new(AtomicI64::new(NOW))))
+        .unwrap();
+    let req = act
+        .create_request(RequestKind::Activate, MachineInfo::default())
+        .unwrap();
+    let params = OfflineBundleParams::answering(
+        &req.text,
+        LicensePayload::issued_at(NOW),
+        MachinePayload::issued_at(NOW),
+        NOW,
+    );
+    act.import_bundle(&build_offline_bundle(&key, &params))
+        .unwrap();
+    act.create_deactivation_receipt().unwrap();
+    let before = std::fs::read(backend.file.path()).unwrap();
+
+    for errno in [libc::ENXIO, libc::ENODEV, libc::EOPNOTSUPP, libc::EIO] {
+        backend.errno.store(errno, Ordering::SeqCst);
+        for err in [
+            act.status().unwrap_err(),
+            act.verify_installed().unwrap_err(),
+            act.create_request(RequestKind::Activate, MachineInfo::default())
+                .unwrap_err(),
+            act.create_deactivation_receipt().unwrap_err(),
+        ] {
+            assert!(
+                matches!(err, OfflineError::Backend(_)),
+                "errno {errno}: {err}"
+            );
+        }
+        assert_eq!(
+            std::fs::read(backend.file.path()).unwrap(),
+            before,
+            "the record was overwritten (errno {errno})"
+        );
+    }
+    // The mount recovers: everything is still there.
+    backend.errno.store(0, Ordering::SeqCst);
+    assert_eq!(act.pending_receipts().unwrap().len(), 1);
+}

@@ -189,17 +189,35 @@ impl FileStateBackend {
     /// [`StateBackend::load`], running `after_open` between the open and the
     /// `fstat`: the seam a test uses to replace the file at exactly that point.
     fn load_via(&self, after_open: impl FnOnce()) -> std::io::Result<Option<Vec<u8>>> {
+        self.load_with(open_state_file, after_open)
+    }
+
+    /// [`FileStateBackend::load_via`] with the open injected, so the errors a
+    /// flaky mount gives for a regular file can be tried.
+    ///
+    /// An open error classifies the entry as tampered (`InvalidData`) only
+    /// when `lstat` confirms it is not a regular file (a link, a socket, a
+    /// device, a FIFO); an error for a regular file (`ENXIO`, `ENODEV`,
+    /// `EOPNOTSUPP`, `EIO`, a permission) stays the plain I/O error, because
+    /// "tampered" invites the recovery that overwrites the record.
+    pub(in crate::offline) fn load_with(
+        &self,
+        open: impl FnOnce(&Path) -> std::io::Result<std::fs::File>,
+        after_open: impl FnOnce(),
+    ) -> std::io::Result<Option<Vec<u8>>> {
         use std::io::Read as _;
-        let file = match open_state_file(&self.path) {
+        let file = match open(&self.path) {
             Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) if is_symlink_refusal(&err) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("{}: the state path is a symbolic link", self.path.display()),
-                ))
+            Err(err) => {
+                return Err(match std::fs::symlink_metadata(&self.path) {
+                    Ok(meta) if !meta.is_file() => std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        not_regular_message(&self.path, &meta),
+                    ),
+                    _ => err,
+                })
             }
-            Err(err) => return Err(err),
         };
         after_open();
         let opened = file.metadata()?;
@@ -314,7 +332,9 @@ fn lock_failed(path: &Path, err: &std::io::Error) -> std::io::Error {
 }
 
 fn not_regular_what(meta: &std::fs::Metadata) -> &'static str {
-    if meta.is_dir() {
+    if meta.file_type().is_symlink() {
+        "the state path is a symbolic link"
+    } else if meta.is_dir() {
         "the state path is a directory"
     } else {
         "the state path is not a regular file"
@@ -1001,6 +1021,43 @@ mod tests {
         // The next load sees the replacement.
         assert_eq!(backend.load().unwrap().unwrap(), b"new record");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_open_failure_on_a_regular_file_is_an_io_error_never_tampering() {
+        let dir = scratch_dir("flaky");
+        let backend = FileStateBackend::in_dir(&dir);
+        backend.store(b"record").unwrap();
+        for errno in [
+            libc::ENXIO,
+            libc::ENODEV,
+            libc::EOPNOTSUPP,
+            libc::EIO,
+            libc::ELOOP,
+            libc::EMLINK,
+        ] {
+            let err = backend
+                .load_with(|_| Err(std::io::Error::from_raw_os_error(errno)), || {})
+                .unwrap_err();
+            assert_ne!(err.kind(), std::io::ErrorKind::InvalidData, "errno {errno}");
+            assert_eq!(err.raw_os_error(), Some(errno));
+        }
+        assert_eq!(backend.load().unwrap().unwrap(), b"record");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_at_the_state_path_is_tampering() {
+        let dir = scratch_dir("socket");
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = FileStateBackend::in_dir(&dir);
+        // Opening a socket file fails with ENXIO; lstat says it is no regular
+        // file, so this one is tampering.
+        let _socket = std::os::unix::net::UnixListener::bind(backend.path()).unwrap();
+        let err = backend.load().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("not a regular file"), "{err}");
     }
 
     #[cfg(unix)]
