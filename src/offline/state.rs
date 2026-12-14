@@ -302,6 +302,16 @@ mod tests {
     }
 
     #[test]
+    fn a_state_guard_has_a_debug_form_and_holds_what_it_is_given() {
+        assert!(format!("{:?}", StateGuard::none()).starts_with("StateGuard"));
+        let lock = std::sync::Mutex::new(());
+        let guard = StateGuard::new(lock.lock().unwrap());
+        assert!(lock.try_lock().is_err(), "held while the guard lives");
+        drop(guard);
+        assert!(lock.try_lock().is_ok());
+    }
+
+    #[test]
     fn a_record_round_trips() {
         let sealed = sealer().seal(&record()).unwrap();
         assert_eq!(sealer().open(&sealed).unwrap(), record());

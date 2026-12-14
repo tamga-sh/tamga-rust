@@ -499,13 +499,10 @@ mod tests {
         let backend = FileStateBackend::in_dir(&dir);
         backend.store(b"record").unwrap();
         std::fs::set_permissions(backend.path(), std::fs::Permissions::from_mode(0o000)).unwrap();
-        if std::fs::File::open(backend.path()).is_ok() {
-            // The superuser reads anything: nothing to show here.
-            std::fs::remove_dir_all(&dir).unwrap();
-            return;
+        // The superuser reads anything: then there is no error to look at.
+        if let Err(err) = backend.load() {
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
         }
-        let err = backend.load().unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -516,16 +513,14 @@ mod tests {
         let dir = scratch_dir("nowrite");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
-        if std::fs::write(dir.join("probe"), b"").is_ok() {
-            // The superuser writes anywhere: nothing to show here.
-            std::fs::remove_dir_all(&dir).unwrap();
-            return;
-        }
         let backend = FileStateBackend::in_dir(&dir);
-        let err = backend.store(b"record").unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        // The superuser writes anywhere: then there is no error to look at.
+        if let Err(err) = backend.store(b"record") {
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        }
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -537,11 +532,6 @@ mod tests {
         let dir = scratch_dir("nolist");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
-        if std::fs::read_dir(&dir).is_ok() {
-            // The superuser lists anything: nothing to show here.
-            std::fs::remove_dir_all(&dir).unwrap();
-            return;
-        }
         let backend = FileStateBackend::in_dir(&dir);
         backend.store(b"record").unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();

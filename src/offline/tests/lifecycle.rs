@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::checkout::key_set::SigningKeySet;
+use crate::error::CheckoutError;
 use crate::testing::{build_offline_bundle, TestKey};
 
 // --- A2: pending request ---------------------------------------------------
@@ -593,4 +594,76 @@ fn nothing_installed_and_no_state_answer_the_same_three_ways() {
         let err = fx.act.verify_installed().unwrap_err();
         assert_eq!(code(&err), "STATE_MISSING", "{state}");
     }
+}
+
+#[test]
+#[should_panic(expected = "no bundle answers a deactivate request")]
+fn the_test_builder_refuses_to_answer_a_deactivation() {
+    let fx = fixture();
+    fx.activate();
+    let receipt = fx.act.create_deactivation_receipt().unwrap();
+    let _ = OfflineBundleParams::answering(
+        &receipt.request.text,
+        LicensePayload::issued_at(NOW),
+        MachinePayload::issued_at(NOW),
+        NOW,
+    );
+}
+
+#[test]
+fn a_bundle_without_an_exp_has_no_exp_member() {
+    let fx = fixture();
+    let req = fx.request(RequestKind::Activate);
+    let mut params = fx.params(&req, NOW);
+    params.bundle_exp = Some(None);
+    let text = build_offline_bundle(&fx.key, &params);
+    // A bundle that omits `exp` while its machine file has one disagrees.
+    assert_eq!(
+        code(&fx.act.import_bundle(&text).unwrap_err()),
+        "OFFLINE_BUNDLE_INVALID"
+    );
+}
+
+#[test]
+fn a_changed_licence_id_makes_a_new_request_instead_of_the_old_one() {
+    let key = TestKey::generate();
+    let clock = Arc::new(AtomicI64::new(NOW));
+    let backend = Arc::new(MemoryStateBackend::new());
+    let first = OfflineActivator::new(config(&key, backend.clone(), clock.clone())).unwrap();
+    let a = first
+        .create_request(RequestKind::Activate, MachineInfo::default())
+        .unwrap();
+    let second =
+        OfflineActivator::new(config(&key, backend, clock).license_id(Uuid::from_u128(0xfeed)))
+            .unwrap();
+    let b = second
+        .create_request(RequestKind::Activate, MachineInfo::default())
+        .unwrap();
+    assert_ne!(a.nonce, b.nonce, "the licence id is part of the request");
+}
+
+#[test]
+fn a_bundle_for_another_licence_than_the_configured_one_is_refused() {
+    let key = TestKey::generate();
+    let clock = Arc::new(AtomicI64::new(NOW));
+    let backend = Arc::new(MemoryStateBackend::new());
+    let act =
+        OfflineActivator::new(config(&key, backend, clock).license_id(Uuid::from_u128(0xfeed)))
+            .unwrap();
+    let req = act
+        .create_request(RequestKind::Activate, MachineInfo::default())
+        .unwrap();
+    let params = OfflineBundleParams::answering(
+        &req.text,
+        LicensePayload::issued_at(NOW),
+        MachinePayload::issued_at(NOW),
+        NOW,
+    );
+    let err = act
+        .import_bundle(&build_offline_bundle(&key, &params))
+        .unwrap_err();
+    assert!(
+        matches!(err, OfflineError::Checkout(CheckoutError::LicenseMismatch)),
+        "{err}"
+    );
 }
