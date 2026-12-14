@@ -831,10 +831,14 @@ bundle before the installed one expires, and `create_deactivation_receipt()`
 hands the seat back: it disables the licence on the device first, then returns
 the request to carry to the page. Receipts are kept in a list (at most 16, then
 `OFFLINE_RECEIPT_LIMIT`), shown again with `pending_receipts()` and removed with
-`clear_deactivation_receipt(jti)` once the page accepted them (one shown again
+`clear_deactivation_receipt(jti)` once the page accepted them, or once the server
+has answered them for good (see the recovery table below); one shown again
 after seven days is made again with a fresh nonce and time, because the server
-refuses requests older than 30 days; `created` says when); an activation in
-between never overwrites one. While a bundle is installed, a new activation
+refuses requests older than 30 days; `created` says when. A new activation
+request never overwrites a receipt. Importing an `activate` or `renew` bundle
+removes every outstanding receipt for that bundle's machine id, in the same
+locked write: the device is no longer handed back, so such a receipt must not
+be submitted. Receipts of other machine ids stay. While a bundle is installed, a new activation
 is refused (`OFFLINE_ALREADY_INSTALLED`): renew it, or deactivate it first. The methods are synchronous and hold a lock across
 file I/O: from async code use `spawn_blocking`. `verify_installed()` is not cached:
 each call authenticates the state, verifies the envelope and both files' ML-DSA-87
@@ -842,6 +846,26 @@ signatures and decrypts both files, which takes a few milliseconds (hardware-dep
 keep the result instead of calling it per operation. `examples/offline_activation.rs`
 runs the whole exchange; it reads the licence key from the environment or
 standard input, and so should you, never from a command-line argument.
+
+**Errors and recovery.** `OfflineError::code()` gives the cross-SDK name. The
+first three rows are what the server or the page answers; the others are raised
+here.
+
+| Name | What it means | What to do |
+|---|---|---|
+| `OFFLINE_REQUEST_EXPIRED` | The server refused a request older than 30 days. | `discard_pending()`, then `create_request` again. |
+| `OFFLINE_REPLAY_EXPIRED` | The request was already answered, but the bundle issued for it has expired (also: an import fails because the bundle has already expired). | `discard_pending()`, then create a new request. A replay of the old one can never succeed. |
+| `TRANSFER_LIMIT_EXCEEDED` | `max_transfers_per_year` is reached. Besides an offline `deactivate`, an online `Client::delete_machine` made with a licence key can answer it (`422`, `TamgaError::Api` with that code). Never swallow it: the seat was not given back. | Ask the vendor to free the seat, or raise the limit. Vendor credentials are never refused. |
+| `FILE_NOT_YET_VALID` | The device clock is more than 60 s behind real time, so a freshly issued bundle looks like it comes from the future. | Correct the device clock and import the bundle again. A replay of the request returns the same bundle. |
+| `OFFLINE_REQUEST_TOO_LARGE` | SDK-only name: the built request is longer than 1536 bytes. It is not the server's `OFFLINE_REQUEST_INVALID`. | Shorten the machine name, hostname or platform; nothing was stored. |
+| `OFFLINE_RECEIPT_LIMIT` | 16 deactivation receipts are outstanding. | Clear the dead ones, see below. |
+
+A receipt the server answers with `404` (the seat is already gone) or with any
+other non-retryable `4xx` can never succeed. Clear it with
+`clear_deactivation_receipt(jti)`, the same call as after an accepted one; it
+works whatever the server said. An uncleared receipt counts toward the 16-receipt
+cap (`OFFLINE_RECEIPT_LIMIT`), and the bundle it handed back stays revoked either
+way.
 
 **How a bundle is checked.** The signature (ML-DSA-87, context
 `tamga/offline-bundle/v1`) is verified against the keys compiled into your build
@@ -866,6 +890,9 @@ than `rollback_tolerance_secs` (60 to 3600, default 300) behind it is
 forward is allowed. The default state directory is `$XDG_DATA_HOME/tamga/...` on
 Linux, `~/Library/Application Support/tamga/...` on macOS and
 `%LOCALAPPDATA%\tamga\...` on Windows; on iOS and Android pass your own backend.
+The file in that directory is named `offline-state-rust-v1.bin` (with a sibling
+`.lock`), so another Tamga SDK on the same host for the same account and product
+keeps its own file instead of misreading this one as `STATE_TAMPERED`.
 To keep the state in an OS keychain, implement `StateBackend` (two methods,
 `load` and `store`; `store` must be atomic) and pass it with `state_backend`.
 

@@ -1300,6 +1300,15 @@ impl Client {
     }
 
     /// `DELETE /machines/{machine_id}` — `204 No Content` on success.
+    ///
+    /// Deactivation with a **licence key** is a seat transfer and can answer
+    /// `422 TRANSFER_LIMIT_EXCEEDED` when the policy's `max_transfers_per_year`
+    /// is reached (`0` refuses every licence-key deactivation). It comes back as
+    /// [`TamgaError::Api`](crate::TamgaError::Api) with that `code`; it is never
+    /// swallowed, and the machine is still there. Vendor credentials are never
+    /// counted or refused. A machine this client has only just created and never
+    /// used (the rollback in [`Self::activate_machine`]) is not charged as a
+    /// transfer.
     pub async fn delete_machine(&self, machine_id: uuid::Uuid) -> Result<(), crate::TamgaError> {
         let response = self
             .request(
