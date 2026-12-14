@@ -6,7 +6,26 @@ use crate::error::CheckoutError;
 ///
 /// The names in [`OfflineError::code`] are the cross-SDK ones (plan §3.4). They
 /// never travel on the wire.
+///
+/// Non-exhaustive: new failure modes can be added in a minor release, so a
+/// `match` needs a wildcard arm.
+///
+/// Every variant listed and still refused, because another crate cannot
+/// know the list is complete:
+///
+/// ```compile_fail,E0004
+/// use tamga::offline::OfflineError as E;
+/// fn name(err: E) -> u8 {
+///     match err {
+///         E::BundleInvalid | E::NoPendingRequest | E::NonceMismatch | E::BundleOutdated
+///         | E::BundleRevoked | E::ClockRollback { .. } | E::StateTampered
+///         | E::StateMissing | E::Checkout(_) | E::InvalidRequest(_) | E::Config(_)
+///         | E::Backend(_) => 1,
+///     }
+/// }
+/// ```
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum OfflineError {
     /// The bundle is not a genuine bundle for this build: format, `alg`,
     /// signature, signing key and payload shape all land here, one error on

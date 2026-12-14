@@ -69,8 +69,20 @@ struct Meta {
     kid: String,
 }
 
-/// What a verified bundle says about itself.
+/// What a verified bundle says about itself. Non-exhaustive: it is only
+/// produced by the verifier.
+///
+/// ```compile_fail,E0639
+/// fn forge(id: uuid::Uuid) -> tamga::offline::BundleInfo {
+///     tamga::offline::BundleInfo {
+///         kind: tamga::offline::RequestKind::Activate,
+///         jti: id, iat: 0, exp: None, kid: String::new(), license_id: id, machine_id: id,
+///         request_nonce: String::new(), request_digest: String::new(),
+///     }
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct BundleInfo {
     /// `activate` or `renew`.
     pub kind: RequestKind,

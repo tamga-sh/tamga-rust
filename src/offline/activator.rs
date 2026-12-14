@@ -163,8 +163,20 @@ impl OfflineConfig {
     }
 }
 
-/// A bundle that verified.
+/// A bundle that verified. Non-exhaustive: it only ever comes from the
+/// activator, and gains fields without a breaking change.
+///
+/// ```compile_fail,E0639
+/// fn forge(
+///     license: tamga::checkout::license_file::VerifiedLicenseFile,
+///     machine: tamga::checkout::machine_file::VerifiedMachineFile,
+///     bundle: tamga::offline::BundleInfo,
+/// ) -> tamga::offline::VerifiedOffline {
+///     tamga::offline::VerifiedOffline { license, machine, bundle, trusted_now: 0 }
+/// }
+/// ```
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct VerifiedOffline {
     /// The verified licence file.
     pub license: VerifiedLicenseFile,
@@ -177,7 +189,22 @@ pub struct VerifiedOffline {
 }
 
 /// Where an activator stands.
+///
+/// Non-exhaustive: a `match` needs a wildcard arm.
+///
+/// ```compile_fail,E0004
+/// use tamga::offline::OfflineStatus as S;
+/// fn f(s: S) -> u8 {
+///     match s {
+///         S::None => 0,
+///         S::Pending(_) => 1,
+///         S::Installed { .. } => 2,
+///         S::Tombstoned => 3,
+///     }
+/// }
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum OfflineStatus {
     /// Nothing requested, nothing installed.
     None,

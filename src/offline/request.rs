@@ -130,7 +130,19 @@ pub(crate) struct RequestInputs<'a> {
 }
 
 /// A request ready to be carried to the offline activation page.
+/// Non-exhaustive: it is only produced by the activator.
+///
+/// ```compile_fail,E0639
+/// fn forge() -> tamga::offline::OfflineRequest {
+///     tamga::offline::OfflineRequest {
+///         kind: tamga::offline::RequestKind::Activate, text: String::new(),
+///         file_name: String::new(), file_bytes: vec![], url: None,
+///         nonce: String::new(), digest: String::new(),
+///     }
+/// }
+/// ```
 #[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct OfflineRequest {
     /// What it asks for.
     pub kind: RequestKind,
