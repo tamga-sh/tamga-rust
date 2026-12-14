@@ -124,5 +124,6 @@ mod lifecycle;
 mod no_panic;
 mod renewal;
 mod request;
+mod secrets;
 mod state;
 mod time;
