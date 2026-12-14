@@ -262,3 +262,62 @@ fn a_symlinked_state_file_is_tampered_state() {
     assert_eq!(code(&act.status().unwrap_err()), "STATE_TAMPERED");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn recovery_over_a_directory_fails_loudly_and_deletes_nothing() {
+    let dir = std::env::temp_dir().join(format!("tamga-offline-dirrec-{}", Uuid::now_v7()));
+    let backend = FileStateBackend::in_dir(&dir);
+    std::fs::create_dir_all(backend.path()).unwrap();
+    std::fs::write(backend.path().join("precious"), b"keep").unwrap();
+    let state_path = backend.path().to_path_buf();
+    let key = TestKey::generate();
+    let act = OfflineActivator::new(config(
+        &key,
+        Arc::new(backend),
+        Arc::new(AtomicI64::new(NOW)),
+    ))
+    .unwrap();
+    assert_eq!(code(&act.status().unwrap_err()), "STATE_TAMPERED");
+    // The A1 recovery attempt cannot replace it.
+    let err = act
+        .create_request(RequestKind::Activate, MachineInfo::default())
+        .unwrap_err();
+    let OfflineError::Backend(io) = &err else {
+        panic!("expected a backend error, got {err}");
+    };
+    let text = io.to_string();
+    assert!(text.contains(&state_path.display().to_string()), "{text}");
+    assert!(text.contains("remove it by hand"), "{text}");
+    assert_eq!(std::fs::read(state_path.join("precious")).unwrap(), b"keep");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn recovery_over_a_symlink_leaves_the_link_and_its_target_alone() {
+    let dir = std::env::temp_dir().join(format!("tamga-offline-linkrec-{}", Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let backend = FileStateBackend::in_dir(&dir);
+    let target = dir.join("target");
+    std::fs::write(&target, b"precious").unwrap();
+    std::os::unix::fs::symlink(&target, backend.path()).unwrap();
+    let link = backend.path().to_path_buf();
+    let key = TestKey::generate();
+    let act = OfflineActivator::new(config(
+        &key,
+        Arc::new(backend),
+        Arc::new(AtomicI64::new(NOW)),
+    ))
+    .unwrap();
+    assert_eq!(code(&act.status().unwrap_err()), "STATE_TAMPERED");
+    let err = act
+        .create_request(RequestKind::Activate, MachineInfo::default())
+        .unwrap_err();
+    assert!(matches!(err, OfflineError::Backend(_)), "{err}");
+    assert!(std::fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(std::fs::read(&target).unwrap(), b"precious");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

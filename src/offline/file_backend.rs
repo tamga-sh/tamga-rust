@@ -19,8 +19,12 @@ const RENAME_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis
 /// Keeps the record in a file: written atomically (temp file in the same
 /// directory, `fsync`, rename) with mode `0600` on Unix.
 ///
-/// The directory is created with mode `0700` (Unix) and the file is opened
-/// without following a symbolic link and read through a 2 MiB cap. A temp file
+/// A directory this backend has to create gets mode `0700` (Unix); one that
+/// already exists keeps its owner's mode, so the caller who passes a directory
+/// owns its permissions. The state path is never followed through a symbolic
+/// link, and a directory or other non-regular entry there is neither read nor
+/// replaced nor deleted (`STATE_TAMPERED` on load, an error naming the path on
+/// store). The file is read through a 2 MiB cap. A temp file
 /// left behind by a crash is never read, and the next write removes those older
 /// than a minute. The file is not locked: two processes of one application writing the
 /// same record can overwrite each other (the later write wins), so run one
@@ -97,33 +101,38 @@ fn non_empty_env(name: &str) -> Option<String> {
 }
 
 impl StateBackend for FileStateBackend {
-    /// Reads the file without following a symbolic link. A symbolic link, a
-    /// file that is not a regular file and one larger than 2 MiB
-    /// are `InvalidData` errors, which the activator reports as tampered state.
+    /// Reads the file, refusing to follow a symbolic link. The path is
+    /// inspected first (`lstat`: a symbolic link, a directory, a FIFO or any
+    /// other non-regular entry is refused before it is opened, so a FIFO
+    /// cannot block the read), then opened, and on Unix the opened handle must
+    /// be the very file the inspection saw (same device and inode), which
+    /// closes the window in which the path could be swapped for a link.
+    /// Those cases and a file larger than 2 MiB are `InvalidData` errors, which
+    /// the activator reports as tampered state.
     fn load(&self) -> std::io::Result<Option<Vec<u8>>> {
         use std::io::Read as _;
-        match std::fs::symlink_metadata(&self.path) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "the state path is a symbolic link; refusing to follow it",
-                ))
-            }
-            Ok(meta) if !meta.is_file() => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "the state path is not a regular file",
-                ))
-            }
-            Ok(_) => {}
+        let inspected = match std::fs::symlink_metadata(&self.path) {
+            Ok(meta) => meta,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err),
+        };
+        if !inspected.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                not_regular_message(&self.path, &inspected),
+            ));
         }
         let file = match std::fs::File::open(&self.path) {
             Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err),
         };
+        if !same_file(&inspected, &file.metadata()?) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the state path changed while it was being opened",
+            ));
+        }
         let mut bytes = Vec::new();
         file.take(MAX_STATE_BYTES as u64 + 1)
             .read_to_end(&mut bytes)?;
@@ -143,6 +152,20 @@ impl StateBackend for FileStateBackend {
             .path
             .parent()
             .ok_or_else(|| std::io::Error::other("state path has no parent directory"))?;
+        // Never replace, and never delete, something that is not a regular file:
+        // the way out is the owner's to take.
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(meta) if !meta.is_file() => {
+                return Err(std::io::Error::other(format!(
+                    "{}: {}; the SDK never deletes it, remove it by hand and retry",
+                    self.path.display(),
+                    not_regular_what(&meta)
+                )))
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
         create_private_dir(dir)?;
         sweep_stale_temp_files(dir);
         let mut suffix = [0u8; 8];
@@ -169,7 +192,38 @@ impl StateBackend for FileStateBackend {
     }
 }
 
-/// Creates `dir` and any missing parents, with mode `0700` on Unix.
+fn not_regular_what(meta: &std::fs::Metadata) -> &'static str {
+    if meta.file_type().is_symlink() {
+        "the state path is a symbolic link"
+    } else if meta.is_dir() {
+        "the state path is a directory"
+    } else {
+        "the state path is not a regular file"
+    }
+}
+
+fn not_regular_message(path: &Path, meta: &std::fs::Metadata) -> String {
+    format!("{}: {}", path.display(), not_regular_what(meta))
+}
+
+/// Whether the handle opened is the file `lstat` saw. Off Unix there is no
+/// inode to compare, and the earlier inspection stands alone.
+fn same_file(inspected: &std::fs::Metadata, opened: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        opened.is_file() && inspected.dev() == opened.dev() && inspected.ino() == opened.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = inspected;
+        opened.is_file()
+    }
+}
+
+/// Creates `dir` and any missing parents, with mode `0700` on Unix for the ones
+/// it creates. An existing directory keeps whatever mode its owner gave it:
+/// the caller who passes a directory to [`FileStateBackend::in_dir`] owns it.
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
@@ -454,6 +508,98 @@ mod tests {
     fn a_rename_that_cannot_succeed_is_not_treated_as_transient_off_windows() {
         let err = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
         assert_eq!(is_transient_rename_error(&err), cfg!(windows));
+    }
+
+    #[test]
+    fn a_directory_at_the_state_path_is_refused_and_never_deleted() {
+        let dir = scratch_dir("dirat");
+        let backend = FileStateBackend::in_dir(&dir);
+        std::fs::create_dir_all(backend.path()).unwrap();
+        std::fs::write(backend.path().join("precious"), b"keep").unwrap();
+        let err = backend.load().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("directory"), "{err}");
+        let err = backend.store(b"new").unwrap_err();
+        assert_ne!(err.kind(), std::io::ErrorKind::InvalidData);
+        let text = err.to_string();
+        assert!(
+            text.contains(&backend.path().display().to_string()),
+            "{text}"
+        );
+        assert!(text.contains("remove it by hand"), "{text}");
+        assert_eq!(
+            std::fs::read(backend.path().join("precious")).unwrap(),
+            b"keep"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_is_neither_followed_nor_replaced() {
+        let dir = scratch_dir("linkstore");
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = FileStateBackend::in_dir(&dir);
+        let target = dir.join("target");
+        std::fs::write(&target, b"precious").unwrap();
+        std::os::unix::fs::symlink(&target, backend.path()).unwrap();
+        let err = backend.store(b"new").unwrap_err();
+        assert!(err.to_string().contains("symbolic link"), "{err}");
+        assert!(std::fs::symlink_metadata(backend.path())
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read(&target).unwrap(), b"precious");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_is_refused_without_blocking() {
+        let dir = scratch_dir("fifo");
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = FileStateBackend::in_dir(&dir);
+        let made = std::process::Command::new("mkfifo")
+            .arg(backend.path())
+            .status();
+        if !matches!(made, Ok(status) if status.success()) {
+            std::fs::remove_dir_all(&dir).unwrap();
+            return; // no mkfifo on this machine
+        }
+        // A blocking open of a FIFO with no writer would hang this test.
+        let err = backend.load().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(backend.store(b"x").is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_directory_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = scratch_dir("ownmode");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+        FileStateBackend::in_dir(&dir).store(b"x").unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o750, "the caller owns an existing directory");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_opened_handle_must_be_the_inspected_file() {
+        let dir = scratch_dir("samefile");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        std::fs::write(&a, b"1").unwrap();
+        std::fs::write(&b, b"2").unwrap();
+        let seen = std::fs::symlink_metadata(&a).unwrap();
+        let same = std::fs::File::open(&a).unwrap().metadata().unwrap();
+        let other = std::fs::File::open(&b).unwrap().metadata().unwrap();
+        assert!(same_file(&seen, &same));
+        assert!(!same_file(&seen, &other));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn scratch_dir(tag: &str) -> PathBuf {
