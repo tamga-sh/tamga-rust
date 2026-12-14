@@ -282,11 +282,35 @@ impl StateBackend for MemoryStateBackend {
     }
 
     fn lock(&self) -> std::io::Result<StateGuard<'_>> {
-        Ok(StateGuard::new(
-            self.writer
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        ))
+        self.lock_within(MEMORY_LOCK_WAIT)
+    }
+}
+
+/// How long [`MemoryStateBackend`] waits for its lock, as a file backend does.
+const MEMORY_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+impl MemoryStateBackend {
+    /// The lock, waited for at most `wait`: a writer that locks twice or never
+    /// lets go is an error here, not a hang.
+    fn lock_within(&self, wait: std::time::Duration) -> std::io::Result<StateGuard<'_>> {
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            match self.writer.try_lock() {
+                Ok(guard) => return Ok(StateGuard::new(guard)),
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                    return Ok(StateGuard::new(poisoned.into_inner()))
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "the in-memory state lock is held",
+                        ));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        }
     }
 }
 
@@ -307,6 +331,30 @@ mod tests {
         r.writes = 3;
         r.tombstone(Uuid::from_u128(9));
         r
+    }
+
+    #[test]
+    fn the_memory_lock_is_bounded_and_not_reentrant() {
+        let backend = MemoryStateBackend::new();
+        let held = backend.lock().unwrap();
+        let err = backend
+            .lock_within(std::time::Duration::from_millis(20))
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        drop(held);
+        drop(backend.lock_within(std::time::Duration::ZERO).unwrap());
+    }
+
+    #[test]
+    fn a_poisoned_memory_lock_still_locks() {
+        let backend = std::sync::Arc::new(MemoryStateBackend::new());
+        let poisoner = backend.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.writer.lock().unwrap();
+            panic!("poison the lock");
+        })
+        .join();
+        drop(backend.lock().unwrap());
     }
 
     #[test]

@@ -236,6 +236,9 @@ impl OfflineActivator {
         let now = self.cfg.clock.now_unix();
         // Decide on an unlocked look first: a refusal, or the request already
         // out, needs no lock, and no directory or lock file is made for it.
+        // The answer is as fresh as that read: a request handed out just as
+        // another writer consumed it is refused at import
+        // (`OFFLINE_NO_PENDING_REQUEST`), never accepted twice.
         {
             let _guard = self.guard();
             if let (_, RequestPlan::Existing(request)) = self.plan_request(kind, now)? {
@@ -457,7 +460,11 @@ impl OfflineActivator {
             match fresh.installed.as_ref().map(|i| i.jti) {
                 Some(installed) if installed == jti => {}
                 // A renewal landed meanwhile: verify what is installed now,
-                // once, and report that (A34b).
+                // once, and report that (A34b). What is verified is `fresh`
+                // itself, read under the lock, so it cannot change again before
+                // it is saved: there is no second retry (A34c). A backend that
+                // opted out of locking with `StateGuard::none()` has no such
+                // guarantee, and a lost update there is the opt-out's price.
                 Some(_) => verified = self.verify_record(&fresh, system_now)?,
                 None => return Err(OfflineError::StateMissing),
             }
@@ -528,9 +535,11 @@ impl OfflineActivator {
         let now = system_now;
         let mut record = self.load()?.ok_or(OfflineError::StateMissing)?;
         let Some(installed) = record.installed.take() else {
-            // Handed back by another writer while this one waited.
+            // Handed back by another writer while this one waited. The lock is
+            // held here, so the receipts are made again under it, not behind a
+            // second `writer()`.
             return self
-                .shown_receipts(record, system_now)
+                .shown_receipts_locked(record, system_now)
                 .into_iter()
                 .next_back()
                 .ok_or(OfflineError::StateMissing);
@@ -602,23 +611,41 @@ impl OfflineActivator {
         {
             return record.receipts.iter().map(|r| self.receipt_of(r)).collect();
         }
-        let mut shown = record;
         match self.writer() {
-            Ok(_guard) => {
-                // On the record as it is now, not as it was a moment ago.
-                if let Ok(Some(fresh)) = self.load() {
-                    shown = fresh;
-                }
-                let trusted = system_now.max(shown.high_water);
-                if self.remint_stale_receipts(&mut shown, trusted) {
-                    let _ = self.save(shown.clone());
-                }
-            }
+            Ok(_guard) => self.shown_receipts_locked(record, system_now),
             Err(_) => {
+                let mut shown = record;
                 self.remint_stale_receipts(&mut shown, trusted);
+                shown.receipts.iter().map(|r| self.receipt_of(r)).collect()
             }
         }
-        shown.receipts.iter().map(|r| self.receipt_of(r)).collect()
+    }
+
+    /// [`Self::shown_receipts`] for a caller that already holds the write
+    /// lock: it never locks again (the lock is not re-entrant). The record is
+    /// re-loaded, and what was made again is saved only when that re-load found
+    /// a record; if it found none, or failed, the snapshot is made again in
+    /// memory and nothing is written, so a reset state is never resurrected.
+    fn shown_receipts_locked(
+        &self,
+        snapshot: StateRecord,
+        system_now: i64,
+    ) -> Vec<DeactivationReceipt> {
+        match self.load() {
+            Ok(Some(mut fresh)) => {
+                let trusted = system_now.max(fresh.high_water);
+                if self.remint_stale_receipts(&mut fresh, trusted) {
+                    let _ = self.save(fresh.clone());
+                }
+                fresh.receipts.iter().map(|r| self.receipt_of(r)).collect()
+            }
+            _ => {
+                let mut shown = snapshot;
+                let trusted = system_now.max(shown.high_water);
+                self.remint_stale_receipts(&mut shown, trusted);
+                shown.receipts.iter().map(|r| self.receipt_of(r)).collect()
+            }
+        }
     }
 
     /// Makes every receipt older than seven days, or dated more than five
@@ -919,8 +946,6 @@ impl OfflineActivator {
     }
 }
 
-/// The pending request, unless it is older than [`PENDING_TTL_SECS`] or was
-/// made more than [`PENDING_FUTURE_SLACK_SECS`] ahead of the trusted time.
 /// What `create_request` does with the record it found.
 enum RequestPlan {
     /// The request already out is handed out again.
@@ -945,6 +970,8 @@ struct WriteGuard<'a> {
     _backend: super::state::StateGuard<'a>,
 }
 
+/// The pending request, unless it is older than [`PENDING_TTL_SECS`] or was
+/// made more than [`PENDING_FUTURE_SLACK_SECS`] ahead of the trusted time.
 fn live_pending(record: &StateRecord, system_now: i64) -> Option<&Pending> {
     let trusted = system_now.max(record.high_water);
     record.pending.as_ref().filter(|p| {

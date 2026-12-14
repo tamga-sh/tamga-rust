@@ -43,7 +43,7 @@ impl<F: Fn() -> i64 + Send + Sync> Clock for F {
     }
 }
 
-/// Configuration of an [`OfflineActivator`].
+/// Configuration of an [`OfflineActivator`](super::OfflineActivator).
 ///
 /// `trusted_keys` must be the public keys compiled into your build, never keys
 /// fetched at runtime (the trust-anchor rule of [`SigningKeySet`]).
@@ -75,7 +75,7 @@ impl std::fmt::Debug for OfflineConfig {
 
 impl OfflineConfig {
     /// A configuration with the defaults: the platform's default
-    /// [`FileStateBackend`] directory, the system clock, a 300 second rollback
+    /// [`FileStateBackend`](super::FileStateBackend) directory, the system clock, a 300 second rollback
     /// tolerance and no page URL.
     ///
     /// `fingerprint` is this machine's fingerprint, the same value an online
@@ -111,7 +111,7 @@ impl OfflineConfig {
         self
     }
 
-    /// Where the sealed state lives. Default: [`FileStateBackend`] in the
+    /// Where the sealed state lives. Default: [`FileStateBackend`](super::FileStateBackend) in the
     /// platform's default directory (an error on iOS/Android, where the
     /// application must supply one).
     #[must_use]
@@ -147,7 +147,7 @@ impl OfflineConfig {
     /// entitlements, `require_expiry`, ...). `require_encrypted` is always
     /// forced (an offline bundle is always encrypted) and the expected product
     /// is this configuration's: options that name a different product are
-    /// refused by [`OfflineActivator::new`] rather than silently overridden.
+    /// refused by [`OfflineActivator::new`](super::OfflineActivator::new) rather than silently overridden.
     #[must_use]
     pub fn verify_options(mut self, options: LicenseVerifyOptions) -> Self {
         self.verify_options = options;
