@@ -1,0 +1,88 @@
+//! The error type of the offline activation module.
+
+use crate::error::CheckoutError;
+
+/// Why an offline activation step failed.
+///
+/// The names in [`OfflineError::code`] are the cross-SDK ones (plan §3.4). They
+/// never travel on the wire.
+#[derive(Debug, thiserror::Error)]
+pub enum OfflineError {
+    /// The bundle is not a genuine bundle for this build: format, `alg`,
+    /// signature, signing key and payload shape all land here, one error on
+    /// purpose, so a forgery cannot learn which check it failed
+    /// (`OFFLINE_BUNDLE_INVALID`).
+    #[error("offline bundle is invalid (OFFLINE_BUNDLE_INVALID)")]
+    BundleInvalid,
+    /// No request is waiting for an answer: nothing was requested, the answer
+    /// was already imported, or the request was replaced
+    /// (`OFFLINE_NO_PENDING_REQUEST`).
+    #[error("no offline request is pending (OFFLINE_NO_PENDING_REQUEST)")]
+    NoPendingRequest,
+    /// The bundle answers another request than the pending one
+    /// (`OFFLINE_NONCE_MISMATCH`).
+    #[error("bundle does not answer the pending request (OFFLINE_NONCE_MISMATCH)")]
+    NonceMismatch,
+    /// A renewal that is not newer than the installed bundle, or that is for
+    /// another licence or machine (`OFFLINE_BUNDLE_OUTDATED`).
+    #[error("bundle is not newer than the installed one (OFFLINE_BUNDLE_OUTDATED)")]
+    BundleOutdated,
+    /// The bundle was handed back through a deactivation receipt
+    /// (`OFFLINE_BUNDLE_REVOKED`).
+    #[error("bundle was deactivated on this device (OFFLINE_BUNDLE_REVOKED)")]
+    BundleRevoked,
+    /// The system clock is behind the highest time this device has seen by more
+    /// than the configured tolerance (`CLOCK_ROLLBACK`). The application
+    /// decides what to do; nothing is verified meanwhile.
+    #[error(
+        "system clock ({system_now}) is behind the trusted high-water mark ({high_water}) (CLOCK_ROLLBACK)"
+    )]
+    ClockRollback {
+        /// The system clock reading, Unix seconds.
+        system_now: i64,
+        /// The highest time this device has seen, Unix seconds.
+        high_water: i64,
+    },
+    /// The sealed state record failed authentication or is malformed
+    /// (`STATE_TAMPERED`). Recover with a new activation request: the server
+    /// adopts the same machine, so no seat is lost.
+    #[error("offline state record is corrupt or was modified (STATE_TAMPERED)")]
+    StateTampered,
+    /// There is nothing installed on this device (`STATE_MISSING`): no record,
+    /// or a record with no bundle in it, as after a deactivation receipt.
+    #[error("no offline activation is installed (STATE_MISSING)")]
+    StateMissing,
+    /// The pair verifier refused the bundle's files, or the files do not match
+    /// what was requested. Carries the existing checklist error of `docs/sdk.md`
+    /// §18 (expired, suspended, fingerprint mismatch, ...).
+    #[error(transparent)]
+    Checkout(#[from] CheckoutError),
+    /// The request would not be accepted by the server, or does not fit the
+    /// QR-code budget. Names the problem, never a value.
+    #[error("invalid offline request: {0}")]
+    InvalidRequest(&'static str),
+    /// The activator's configuration is unusable.
+    #[error("invalid offline configuration: {0}")]
+    Config(&'static str),
+    /// The state backend failed to read or write.
+    #[error("offline state backend failed: {0}")]
+    Backend(#[from] std::io::Error),
+}
+
+impl OfflineError {
+    /// The cross-SDK error name, for the variants that have one.
+    pub fn code(&self) -> Option<&'static str> {
+        match self {
+            OfflineError::BundleInvalid => Some("OFFLINE_BUNDLE_INVALID"),
+            OfflineError::NoPendingRequest => Some("OFFLINE_NO_PENDING_REQUEST"),
+            OfflineError::NonceMismatch => Some("OFFLINE_NONCE_MISMATCH"),
+            OfflineError::BundleOutdated => Some("OFFLINE_BUNDLE_OUTDATED"),
+            OfflineError::BundleRevoked => Some("OFFLINE_BUNDLE_REVOKED"),
+            OfflineError::ClockRollback { .. } => Some("CLOCK_ROLLBACK"),
+            OfflineError::StateTampered => Some("STATE_TAMPERED"),
+            OfflineError::StateMissing => Some("STATE_MISSING"),
+            OfflineError::Checkout(err) => err.code(),
+            _ => None,
+        }
+    }
+}

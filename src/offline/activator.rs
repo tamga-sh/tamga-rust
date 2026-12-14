@@ -1,0 +1,575 @@
+//! [`OfflineActivator`]: request building, bundle import, start-up
+//! verification, deactivation receipts and the trusted clock.
+
+use std::sync::{Arc, Mutex};
+
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use super::bundle::{self, BundleInfo, OpenedBundle};
+use super::error::OfflineError;
+use super::request::{self, MachineInfo, OfflineRequest, RequestInputs, RequestKind};
+use super::state::{FileStateBackend, Installed, Pending, Sealer, StateBackend, StateRecord};
+use crate::checkout::key_set::SigningKeySet;
+use crate::checkout::license_file::{unix_now, VerifiedLicenseFile};
+use crate::checkout::machine_file::VerifiedMachineFile;
+use crate::checkout::options::{secrets_equal, LicenseVerifyOptions};
+use crate::checkout::pair::verify_license_and_machine_at;
+use crate::error::CheckoutError;
+use crate::fingerprint::FingerprintInput;
+
+/// The SDK identifier sent in every request.
+const SDK_ID: &str = concat!("tamga-rust/", env!("CARGO_PKG_VERSION"));
+/// A bundle may be issued this far ahead of the trusted clock.
+const ISSUED_AT_SKEW_SECS: i64 = 60;
+/// The high-water mark is persisted at most this often by `verify_installed`.
+const PERSIST_INTERVAL_SECS: i64 = 60;
+/// Default tolerance for a system clock behind the high-water mark.
+pub const DEFAULT_ROLLBACK_TOLERANCE_SECS: i64 = 300;
+/// The largest tolerance a configuration may ask for.
+pub const MAX_ROLLBACK_TOLERANCE_SECS: i64 = 3600;
+
+/// A source of "now" in Unix seconds. Inject one in tests; any
+/// `Fn() -> i64 + Send + Sync` closure is a clock.
+pub trait Clock: Send + Sync {
+    /// The current time, Unix seconds.
+    fn now_unix(&self) -> i64;
+}
+
+/// The operating system clock.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_unix(&self) -> i64 {
+        unix_now()
+    }
+}
+
+impl<F: Fn() -> i64 + Send + Sync> Clock for F {
+    fn now_unix(&self) -> i64 {
+        self()
+    }
+}
+
+/// Configuration of an [`OfflineActivator`].
+///
+/// `trusted_keys` must be the public keys compiled into your build, never keys
+/// fetched at runtime (the trust-anchor rule of [`SigningKeySet`]).
+pub struct OfflineConfig {
+    account_id: Uuid,
+    product_id: Uuid,
+    license_key: Zeroizing<String>,
+    fingerprint: FingerprintInput,
+    trusted_keys: SigningKeySet,
+    license_id: Option<Uuid>,
+    state: Option<Arc<dyn StateBackend>>,
+    page_base_url: Option<String>,
+    rollback_tolerance_secs: i64,
+    clock: Arc<dyn Clock>,
+    verify_options: LicenseVerifyOptions,
+}
+
+impl std::fmt::Debug for OfflineConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OfflineConfig")
+            .field("account_id", &self.account_id)
+            .field("product_id", &self.product_id)
+            .field("license_key", &"<redacted>")
+            .field("page_base_url", &self.page_base_url)
+            .field("rollback_tolerance_secs", &self.rollback_tolerance_secs)
+            .finish_non_exhaustive()
+    }
+}
+
+impl OfflineConfig {
+    /// A configuration with the defaults: the platform's default
+    /// [`FileStateBackend`] directory, the system clock, a 300 second rollback
+    /// tolerance and no page URL.
+    ///
+    /// `fingerprint` is this machine's fingerprint, the same value an online
+    /// activation would send (a `&str`, or the result of
+    /// `fingerprint::hardware::detect`).
+    pub fn new(
+        account_id: Uuid,
+        product_id: Uuid,
+        license_key: impl Into<String>,
+        fingerprint: impl Into<FingerprintInput>,
+        trusted_keys: SigningKeySet,
+    ) -> Self {
+        OfflineConfig {
+            account_id,
+            product_id,
+            license_key: Zeroizing::new(license_key.into()),
+            fingerprint: fingerprint.into(),
+            trusted_keys,
+            license_id: None,
+            state: None,
+            page_base_url: None,
+            rollback_tolerance_secs: DEFAULT_ROLLBACK_TOLERANCE_SECS,
+            clock: Arc::new(SystemClock),
+            verify_options: LicenseVerifyOptions::default(),
+        }
+    }
+
+    /// The licence's id, sent in `activate` requests. Optional when the page is
+    /// used with the licence key; required for a vendor-assisted flow.
+    #[must_use]
+    pub fn license_id(mut self, license_id: Uuid) -> Self {
+        self.license_id = Some(license_id);
+        self
+    }
+
+    /// Where the sealed state lives. Default: [`FileStateBackend`] in the
+    /// platform's default directory (an error on iOS/Android, where the
+    /// application must supply one).
+    #[must_use]
+    pub fn state_backend(mut self, backend: Arc<dyn StateBackend>) -> Self {
+        self.state = Some(backend);
+        self
+    }
+
+    /// The console origin, for example `https://console.example.com`. Requests
+    /// then carry a ready-made page URL.
+    #[must_use]
+    pub fn page_base_url(mut self, url: impl Into<String>) -> Self {
+        self.page_base_url = Some(url.into());
+        self
+    }
+
+    /// How far the system clock may trail the highest time seen before
+    /// `CLOCK_ROLLBACK` (0 to 3600 seconds, default 300).
+    #[must_use]
+    pub fn rollback_tolerance_secs(mut self, secs: i64) -> Self {
+        self.rollback_tolerance_secs = secs;
+        self
+    }
+
+    /// A clock other than the system's, for tests.
+    #[must_use]
+    pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Extra requirements for the bundle's licence file (expected policies,
+    /// entitlements, `require_expiry`, ...). `expected_product_id` and
+    /// `require_encrypted` are always forced: the product is this
+    /// configuration's and an offline bundle is always encrypted.
+    #[must_use]
+    pub fn verify_options(mut self, options: LicenseVerifyOptions) -> Self {
+        self.verify_options = options;
+        self
+    }
+}
+
+/// A bundle that verified.
+#[derive(Debug, Clone)]
+pub struct VerifiedOffline {
+    /// The verified licence file.
+    pub license: VerifiedLicenseFile,
+    /// The verified machine file.
+    pub machine: VerifiedMachineFile,
+    /// The bundle's own claims.
+    pub bundle: BundleInfo,
+    /// The trusted time the files were checked at.
+    pub trusted_now: i64,
+}
+
+/// Where an activator stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OfflineStatus {
+    /// Nothing requested, nothing installed.
+    None,
+    /// A request of this kind waits for its bundle.
+    Pending(RequestKind),
+    /// A bundle is installed; `expiry` is its files' `exp`.
+    Installed {
+        /// Unix seconds; `None` for a file that never expires.
+        expiry: Option<i64>,
+    },
+    /// The bundle was handed back; the deactivation receipt is waiting to be
+    /// carried to the page.
+    Tombstoned,
+}
+
+/// Offline activation for one (account, product, machine).
+///
+/// Does no networking. Every method takes an in-process lock around its
+/// read-modify-write of the state; use one activator per (account, product) per
+/// device, the file backend does not lock across processes.
+pub struct OfflineActivator {
+    cfg: OfflineConfig,
+    backend: Arc<dyn StateBackend>,
+    sealer: Sealer,
+    lock: Mutex<()>,
+}
+
+impl std::fmt::Debug for OfflineActivator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OfflineActivator")
+            .field("config", &self.cfg)
+            .finish_non_exhaustive()
+    }
+}
+
+impl OfflineActivator {
+    /// Builds an activator, refusing an unusable configuration.
+    pub fn new(mut cfg: OfflineConfig) -> Result<Self, OfflineError> {
+        if !(0..=MAX_ROLLBACK_TOLERANCE_SECS).contains(&cfg.rollback_tolerance_secs) {
+            return Err(OfflineError::Config(
+                "rollback tolerance must be between 0 and 3600 seconds",
+            ));
+        }
+        if cfg.license_key.is_empty() {
+            return Err(OfflineError::Config("license key is empty"));
+        }
+        if let Some(url) = &cfg.page_base_url {
+            let lower = url.to_ascii_lowercase();
+            let origin_like = (lower.starts_with("https://") || lower.starts_with("http://"))
+                && !url.contains(['#', '?'])
+                && !url.chars().any(char::is_whitespace);
+            if !origin_like {
+                return Err(OfflineError::Config(
+                    "page base URL must be an http(s) URL without query or fragment",
+                ));
+            }
+        }
+        let backend = match cfg.state.take() {
+            Some(backend) => backend,
+            None => Arc::new(
+                FileStateBackend::with_default_dir(cfg.account_id, cfg.product_id).ok_or(
+                    OfflineError::Config(
+                        "no default state directory on this platform: pass a state backend",
+                    ),
+                )?,
+            ),
+        };
+        let sealer = Sealer::new(
+            &cfg.license_key,
+            cfg.account_id,
+            cfg.product_id,
+            cfg.fingerprint.value(),
+        );
+        Ok(OfflineActivator {
+            cfg,
+            backend,
+            sealer,
+            lock: Mutex::new(()),
+        })
+    }
+
+    /// Builds an activation, renewal request. A new request replaces any earlier
+    /// pending one. `Deactivate` is refused here: use
+    /// [`OfflineActivator::create_deactivation_receipt`].
+    ///
+    /// `Renew` needs an installed bundle ([`OfflineError::StateMissing`]
+    /// otherwise).
+    pub fn create_request(
+        &self,
+        kind: RequestKind,
+        machine: MachineInfo,
+    ) -> Result<OfflineRequest, OfflineError> {
+        if kind == RequestKind::Deactivate {
+            return Err(OfflineError::InvalidRequest(
+                "use create_deactivation_receipt for a deactivation",
+            ));
+        }
+        let _guard = self.guard();
+        let mut record = self.load()?.unwrap_or_else(StateRecord::empty);
+        let (license_id, machine_id) = match kind {
+            RequestKind::Renew => {
+                let installed = record
+                    .installed
+                    .as_ref()
+                    .ok_or(OfflineError::StateMissing)?;
+                (Some(installed.license_id), Some(installed.machine_id))
+            }
+            _ => (self.cfg.license_id, None),
+        };
+        let request = self.build(kind, license_id, machine_id, &machine)?;
+        record.pending = Some(pending_of(&request, self.cfg.clock.now_unix()));
+        self.save(record)?;
+        Ok(request)
+    }
+
+    /// Imports the bundle the page returned.
+    ///
+    /// The order is strict and nothing of the bundle is decoded before its
+    /// signature verified against the compiled-in keys. See the module docs of
+    /// [`crate::offline`] for the error each step maps to.
+    pub fn import_bundle(&self, bundle_text: &str) -> Result<VerifiedOffline, OfflineError> {
+        let opened = bundle::open(bundle_text, &self.cfg.trusted_keys)?;
+        self.check_identity(&opened)?;
+        let _guard = self.guard();
+        let mut record = self.load()?.unwrap_or_else(StateRecord::empty);
+        let info = &opened.info;
+        // Ahead of the pending check so that a bundle handed back through a
+        // deactivation receipt reports REVOKED, which the pending check would
+        // otherwise always pre-empt (the receipt is the pending request).
+        if record.tombstones.contains(&info.jti) {
+            return Err(OfflineError::BundleRevoked);
+        }
+        let pending = record
+            .pending
+            .as_ref()
+            .ok_or(OfflineError::NoPendingRequest)?;
+        if pending.kind != info.kind
+            || !secrets_equal(&pending.nonce, &info.request_nonce)
+            || !secrets_equal(&pending.digest, &info.request_digest)
+        {
+            return Err(OfflineError::NonceMismatch);
+        }
+        self.check_continuity(&record, &opened)?;
+        let trusted = self.trusted_from(&record)?;
+        if info.iat > trusted.saturating_add(ISSUED_AT_SKEW_SECS) {
+            return Err(CheckoutError::FileNotYetValid { iat: info.iat }.into());
+        }
+        let verified = self.verify_files(&opened, trusted)?;
+        record.installed = Some(Installed {
+            bundle: bundle_text.to_owned(),
+            jti: info.jti,
+            iat: info.iat,
+            exp: info.exp,
+            license_id: info.license_id,
+            machine_id: info.machine_id,
+        });
+        record.pending = None;
+        record.high_water = record.high_water.max(info.iat);
+        self.save(record)?;
+        Ok(verified)
+    }
+
+    /// Verifies the installed bundle. Call it at every start.
+    ///
+    /// Re-checks the signature, the identity and the pair at the trusted time,
+    /// and moves the high-water mark forward (persisted at most once a minute).
+    /// A persistence failure is returned: continuing without it would silently
+    /// weaken the rollback protection.
+    pub fn verify_installed(&self) -> Result<VerifiedOffline, OfflineError> {
+        let _guard = self.guard();
+        let mut record = self.load()?.ok_or(OfflineError::StateMissing)?;
+        let installed = record.installed.clone().ok_or(OfflineError::StateMissing)?;
+        let system_now = self.cfg.clock.now_unix();
+        let trusted = self.trusted_from(&record)?;
+        let opened = bundle::open(&installed.bundle, &self.cfg.trusted_keys)?;
+        self.check_identity(&opened)?;
+        let verified = self.verify_files(&opened, trusted)?;
+        if system_now >= record.high_water.saturating_add(PERSIST_INTERVAL_SECS) {
+            record.high_water = system_now;
+            self.save(record)?;
+        }
+        Ok(verified)
+    }
+
+    /// Hands the seat back: removes the installed bundle, remembers its id so it
+    /// cannot be re-imported, and returns the deactivation request to carry to
+    /// the page. The state is written before the request is returned, so a crash
+    /// in between leaves the licence disabled locally, the safe direction.
+    ///
+    /// Calling it again before a new request was made returns the same receipt.
+    pub fn create_deactivation_receipt(&self) -> Result<OfflineRequest, OfflineError> {
+        let _guard = self.guard();
+        let mut record = self.load()?.ok_or(OfflineError::StateMissing)?;
+        let Some(installed) = record.installed.take() else {
+            return match record.pending {
+                Some(p) if p.kind == RequestKind::Deactivate => Ok(self.rebuild(&p)),
+                _ => Err(OfflineError::StateMissing),
+            };
+        };
+        let request = self.build(
+            RequestKind::Deactivate,
+            Some(installed.license_id),
+            Some(installed.machine_id),
+            &MachineInfo::default(),
+        )?;
+        record.tombstone(installed.jti);
+        record.pending = Some(pending_of(&request, self.cfg.clock.now_unix()));
+        self.save(record)?;
+        Ok(request)
+    }
+
+    /// `max(system clock, high-water mark)`. Fails with
+    /// [`OfflineError::ClockRollback`] when the system clock trails the
+    /// high-water mark by more than the tolerance. With no stored state the
+    /// system clock is the trusted time.
+    pub fn trusted_now(&self) -> Result<i64, OfflineError> {
+        let _guard = self.guard();
+        match self.load()? {
+            Some(record) => self.trusted_from(&record),
+            None => Ok(self.cfg.clock.now_unix()),
+        }
+    }
+
+    /// Where the activator stands.
+    pub fn status(&self) -> Result<OfflineStatus, OfflineError> {
+        let _guard = self.guard();
+        let Some(record) = self.load()? else {
+            return Ok(OfflineStatus::None);
+        };
+        Ok(match (&record.installed, &record.pending) {
+            (Some(installed), _) => OfflineStatus::Installed {
+                expiry: installed.exp,
+            },
+            (None, Some(p)) if p.kind == RequestKind::Deactivate => OfflineStatus::Tombstoned,
+            (None, Some(p)) => OfflineStatus::Pending(p.kind),
+            (None, None) => OfflineStatus::None,
+        })
+    }
+
+    fn guard(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn load(&self) -> Result<Option<StateRecord>, OfflineError> {
+        match self.backend.load()? {
+            Some(bytes) => self.sealer.open(&bytes).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn save(&self, mut record: StateRecord) -> Result<(), OfflineError> {
+        record.writes = record.writes.saturating_add(1);
+        let sealed = self.sealer.seal(&record)?;
+        self.backend.store(&sealed)?;
+        Ok(())
+    }
+
+    fn build(
+        &self,
+        kind: RequestKind,
+        license_id: Option<Uuid>,
+        machine_id: Option<Uuid>,
+        machine: &MachineInfo,
+    ) -> Result<OfflineRequest, OfflineError> {
+        let nonce = request::new_nonce()?;
+        request::encode(
+            &RequestInputs {
+                kind,
+                account_id: self.cfg.account_id,
+                product_id: self.cfg.product_id,
+                license_id,
+                machine_id,
+                fingerprint: self.cfg.fingerprint.value(),
+                descriptor: self.cfg.fingerprint.descriptor(),
+                machine,
+                nonce: &nonce,
+                iat: self.cfg.clock.now_unix(),
+                sdk: SDK_ID,
+            },
+            self.cfg.page_base_url.as_deref(),
+        )
+    }
+
+    fn rebuild(&self, pending: &Pending) -> OfflineRequest {
+        request::wrap(
+            pending.kind,
+            pending.text.clone(),
+            &pending.nonce,
+            self.cfg.account_id,
+            self.cfg.fingerprint.value(),
+            self.cfg.page_base_url.as_deref(),
+        )
+    }
+
+    /// Account, product and fingerprint of the bundle against the configuration.
+    fn check_identity(&self, opened: &OpenedBundle) -> Result<(), OfflineError> {
+        if opened.account_id != self.cfg.account_id {
+            return Err(OfflineError::BundleInvalid);
+        }
+        if opened.product_id != self.cfg.product_id {
+            return Err(CheckoutError::ProductMismatch.into());
+        }
+        if opened.fingerprint != self.cfg.fingerprint.value() {
+            return Err(CheckoutError::FingerprintMismatch.into());
+        }
+        Ok(())
+    }
+
+    /// A renewal continues the installed bundle; an activation answers the
+    /// configured licence, if one is configured.
+    fn check_continuity(
+        &self,
+        record: &StateRecord,
+        opened: &OpenedBundle,
+    ) -> Result<(), OfflineError> {
+        let info = &opened.info;
+        if info.kind == RequestKind::Renew {
+            let installed = record
+                .installed
+                .as_ref()
+                .ok_or(OfflineError::BundleOutdated)?;
+            if installed.license_id != info.license_id
+                || installed.machine_id != info.machine_id
+                || info.iat <= installed.iat
+            {
+                return Err(OfflineError::BundleOutdated);
+            }
+        }
+        if let Some(license_id) = self.cfg.license_id {
+            if license_id != info.license_id {
+                return Err(CheckoutError::LicenseMismatch.into());
+            }
+        }
+        Ok(())
+    }
+
+    fn trusted_from(&self, record: &StateRecord) -> Result<i64, OfflineError> {
+        let system_now = self.cfg.clock.now_unix();
+        if system_now.saturating_add(self.cfg.rollback_tolerance_secs) < record.high_water {
+            return Err(OfflineError::ClockRollback {
+                system_now,
+                high_water: record.high_water,
+            });
+        }
+        Ok(system_now.max(record.high_water))
+    }
+
+    /// Step 7: the existing pair verifier at the trusted time, then the checks
+    /// that tie the signed envelope to the files it carries.
+    fn verify_files(
+        &self,
+        opened: &OpenedBundle,
+        trusted_now: i64,
+    ) -> Result<VerifiedOffline, OfflineError> {
+        let options = LicenseVerifyOptions {
+            expected_product_id: Some(self.cfg.product_id),
+            require_encrypted: true,
+            ..self.cfg.verify_options.clone()
+        };
+        let pair = verify_license_and_machine_at(
+            &opened.license_file,
+            &opened.machine_file,
+            &self.cfg.license_key,
+            self.cfg.fingerprint.value(),
+            &self.cfg.trusted_keys,
+            &options,
+            trusted_now,
+        )?;
+        let info = &opened.info;
+        if pair.license.license.id != info.license_id
+            || pair.machine.machine.id != info.machine_id
+            || pair.machine.claims.exp != info.exp
+        {
+            return Err(OfflineError::BundleInvalid);
+        }
+        Ok(VerifiedOffline {
+            license: pair.license,
+            machine: pair.machine,
+            bundle: info.clone(),
+            trusted_now,
+        })
+    }
+}
+
+fn pending_of(request: &OfflineRequest, created: i64) -> Pending {
+    Pending {
+        kind: request.kind,
+        nonce: request.nonce.clone(),
+        digest: request.digest.clone(),
+        created,
+        text: request.text.clone(),
+    }
+}

@@ -220,6 +220,7 @@ pub mod crypto;
 pub mod error;
 pub mod fingerprint;
 pub mod models;
+pub mod offline;
 pub mod proof_v3;
 pub mod response_signature;
 // Compiled for this crate's own unit tests and, publicly, under the `testing`
