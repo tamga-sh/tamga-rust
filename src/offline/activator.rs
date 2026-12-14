@@ -253,6 +253,12 @@ pub enum OfflineStatus {
 /// Does no networking. Every method takes an in-process lock around its
 /// read-modify-write of the state; use one activator per (account, product) per
 /// device, the file backend does not lock across processes.
+///
+/// **Blocking.** The methods are synchronous and hold that lock across the
+/// state backend's file I/O and, for [`OfflineActivator::import_bundle`] and
+/// [`OfflineActivator::verify_installed`], across the signature checks. From
+/// async code call them through `tokio::task::spawn_blocking` (or your
+/// runtime's equivalent) rather than directly on an executor thread.
 pub struct OfflineActivator {
     cfg: OfflineConfig,
     backend: Arc<dyn StateBackend>,
