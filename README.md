@@ -754,6 +754,90 @@ draft of this change was superseded before it shipped.
 Nothing signed by an older server verifies, whatever its `alg`. Check out
 fresh files, and generate fresh proofs, after the server upgrade.
 
+## Offline activation
+
+A device that never reaches the Internet gets its licence from one small request
+and one signed bundle, carried by the customer. The device shows a QR code or
+writes a `.req` file; the customer opens your console's offline activation page
+on any connected phone or computer, types the licence key and downloads a
+`.tamga` bundle; the bundle goes back to the device by USB. The same exchange
+renews an expiring bundle and hands the seat back. The module (`tamga::offline`)
+does no networking and does not draw QR codes: it returns the URL string.
+
+```rust
+use tamga::checkout::key_set::SigningKeySet;
+use tamga::offline::{MachineInfo, OfflineActivator, OfflineConfig, OfflineError, RequestKind};
+
+// The account's public key, compiled into the build: never fetched at runtime.
+let keys = SigningKeySet::from_public_keys([ACCOUNT_ML_DSA_PUBKEY_B64])?;
+let activator = OfflineActivator::new(
+    OfflineConfig::new(ACCOUNT_ID, PRODUCT_ID, license_key, fingerprint, keys)
+        .page_base_url("https://console.example.com"),
+)?;
+
+// At every start of the application:
+match activator.verify_installed() {
+    Ok(verified) => { /* run: verified.license / verified.machine are checked */ }
+    // Nothing installed (first run, or after a deactivation receipt).
+    Err(OfflineError::StateMissing) => {
+        let request = activator.create_request(RequestKind::Activate, MachineInfo::default())?;
+        // Show `request.url` as a QR code, or save `request.file_bytes` as `request.file_name`.
+    }
+    // The system clock is behind the highest time this device has seen.
+    Err(OfflineError::ClockRollback { .. }) => { /* your policy: refuse, or ask for a renewal */ }
+    Err(other) => return Err(other.into()),
+}
+
+// Later, with the bundle the page returned:
+let verified = activator.import_bundle(&std::fs::read_to_string("licence.tamga")?)?;
+```
+
+`create_request(RequestKind::Renew, ..)` asks for a fresh bundle before the
+installed one expires, and `create_deactivation_receipt()` hands the seat back:
+it disables the licence on the device first, then returns the request to carry
+to the page. The receipt can be shown again until a new request replaces it.
+`examples/offline_activation.rs` runs the whole exchange.
+
+**How a bundle is checked.** The signature (ML-DSA-87, context
+`tamga/offline-bundle/v1`) is verified against the keys compiled into your build
+before a byte of the bundle is decoded; a forgery and a bundle signed by an
+unknown key are the same single `OFFLINE_BUNDLE_INVALID`. The bundle then has to
+answer the request that is pending on this device (nonce and digest, compared in
+constant time) and carries an ordinary encrypted `.lic` and `.mach`, which go
+through the same pair verifier as online-checked-out files, for your product and
+this machine's fingerprint. Account and fingerprint must match the
+configuration. Errors carry the cross-SDK names through `OfflineError::code()`.
+
+**Trusted time.** Offline, the system clock is the attacker's. The activator
+keeps a sealed local state (AES-256-GCM under a key derived from the licence key
+and the fingerprint, written atomically, mode `0600`) with a high-water mark:
+the trusted time is `max(system clock, high-water mark)`, and a system clock more
+than `rollback_tolerance_secs` (default 300, at most 3600) behind it is
+`CLOCK_ROLLBACK`. Winding the clock back no longer extends a licence; moving it
+forward is allowed. The default state directory is `$XDG_DATA_HOME/tamga/...` on
+Linux, `~/Library/Application Support/tamga/...` on macOS and
+`%LOCALAPPDATA%\tamga\...` on Windows; on iOS and Android pass your own backend.
+To keep the state in an OS keychain, implement `StateBackend` (two methods,
+`load` and `store`; `store` must be atomic) and pass it with `state_backend`.
+
+**What it does not stop.** Plainly:
+
+- Someone who **restores an older copy of the state file** gets an older
+  high-water mark back. Sealing detects editing, not rollback of the whole file.
+  A keychain backend narrows this; a policy `offline_ttl` bounds it.
+- A device cannot prove it deleted its copy after a deactivation: the seat is
+  returned on the server, and the transfer limit (`max_transfers_per_year`) and
+  `offline_ttl` bound the abuse.
+- A weak fingerprint (`OS_INSTALL`) on a cloned image lets the clone decrypt the
+  same bundle; use hardware fingerprints and a bounded `offline_ttl`.
+- Two processes of one application writing the same state file can overwrite each
+  other; run one activator per (account, product) per device.
+- A failing state write fails the call (`verify_installed` included) rather than
+  continuing with weaker rollback protection.
+
+For your own tests, `tamga::testing::build_offline_bundle` (feature `testing`)
+builds a bundle that answers a request, signed with a throwaway key.
+
 ## Testing your integration
 
 Every Tamga signature is ML-DSA-87 under a FIPS 204 context string, so a test
