@@ -205,19 +205,18 @@ fn every_bundle_vector_gets_its_expected_outcome() {
                 let err = outcome.err().unwrap_or_else(|| panic!("{name}: accepted"));
                 assert!(matches!(err, OfflineError::BundleInvalid), "{name}: {err}");
                 assert_eq!(err.code(), Some("OFFLINE_BUNDLE_INVALID"), "{name}");
+                // One fixed message, no detail, for every refusal: a caller
+                // learns nothing about which check a forgery failed (A9).
+                assert_eq!(
+                    err.to_string(),
+                    "offline bundle is invalid (OFFLINE_BUNDLE_INVALID)",
+                    "{name}"
+                );
             }
         }
     }
     assert!(ok >= 5 && refused >= 22, "ok {ok}, refused {refused}");
 }
-
-/// Vectors that are known to be defective upstream and are therefore refused
-/// by a cross-check this SDK is right to make (A8). Each entry fails the test
-/// as soon as the vector is fixed, so the pin cannot outlive its defect.
-const KNOWN_VECTOR_DEFECTS: &[(&str, &str)] = &[(
-    "valid_renew_without_exp",
-    "its machine file carries an exp but meta.exp is absent (A8 requires them to agree)",
-)];
 
 /// Imports `name` of the bundle vectors through the public flow: pending state
 /// seeded from the payload, the clock one minute after the bundle's `iat`.
@@ -293,26 +292,13 @@ fn every_valid_bundle_vector_imports_through_the_pair_verifier() {
                 .expect("the activation installs");
         }
         let outcome = import_vector(&vectors, case, &backend, &clock);
-        match KNOWN_VECTOR_DEFECTS.iter().find(|(n, _)| *n == name) {
-            Some((_, why)) => {
-                let err = outcome.expect_err(&format!(
-                    "{name} imports now: the vector is fixed, drop its entry from KNOWN_VECTOR_DEFECTS"
-                ));
-                assert!(
-                    matches!(err, OfflineError::BundleInvalid),
-                    "{name} ({why}): {err}"
-                );
-            }
-            None => {
-                imported += 1;
-                let verified = outcome.unwrap_or_else(|e| panic!("{name}: {e}"));
-                assert_eq!(
-                    verified.bundle.jti.to_string(),
-                    text(&case["payload"]["meta"], "jti"),
-                    "{name}"
-                );
-            }
-        }
+        imported += 1;
+        let verified = outcome.unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(
+            verified.bundle.jti.to_string(),
+            text(&case["payload"]["meta"], "jti"),
+            "{name}"
+        );
     }
-    assert_eq!(imported, 4);
+    assert_eq!(imported, 5);
 }
