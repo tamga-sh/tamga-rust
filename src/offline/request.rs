@@ -193,9 +193,7 @@ fn check_text(value: &str, max: usize, what: &'static str) -> Result<(), Offline
 pub(crate) fn new_nonce() -> Result<String, OfflineError> {
     let mut bytes = [0u8; NONCE_BYTES];
     getrandom::fill(&mut bytes).map_err(|_| {
-        OfflineError::Backend(std::io::Error::other(
-            "the operating system random number generator failed",
-        ))
+        OfflineError::Internal("the operating system random number generator failed")
     })?;
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }

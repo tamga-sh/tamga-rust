@@ -74,6 +74,7 @@ fn error_codes_use_the_cross_sdk_names() {
         ),
         (OfflineError::InvalidRequest("x"), None),
         (OfflineError::Config("x"), None),
+        (OfflineError::Internal("x"), None),
     ];
     for (err, expected) in cases {
         assert_eq!(err.code(), expected, "{err}");
@@ -86,4 +87,16 @@ fn the_system_clock_is_a_clock() {
     assert!(SystemClock.now_unix() > 1_700_000_000);
     let closure = || 42i64;
     assert_eq!(Clock::now_unix(&closure), 42);
+}
+
+#[test]
+fn an_internal_failure_is_not_reported_as_state_or_backend_trouble() {
+    let err = OfflineError::Internal("the operating system random number generator failed");
+    let text = err.to_string();
+    assert!(text.contains("internally") && text.contains("random number generator"));
+    assert!(err.code().is_none());
+    assert!(!matches!(
+        err,
+        OfflineError::StateTampered | OfflineError::Backend(_)
+    ));
 }

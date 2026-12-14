@@ -125,13 +125,12 @@ impl Sealer {
     /// `nonce(12) ‖ ciphertext ‖ tag(16)`, a fresh random nonce per write.
     pub(crate) fn seal(&self, record: &StateRecord) -> Result<Vec<u8>, OfflineError> {
         let plaintext = zeroize::Zeroizing::new(
-            serde_json::to_vec(record).map_err(|_| OfflineError::StateTampered)?,
+            serde_json::to_vec(record)
+                .map_err(|_| OfflineError::Internal("the state record could not be encoded"))?,
         );
         let mut nonce = [0u8; NONCE_LEN];
         getrandom::fill(&mut nonce).map_err(|_| {
-            OfflineError::Backend(std::io::Error::other(
-                "the operating system random number generator failed",
-            ))
+            OfflineError::Internal("the operating system random number generator failed")
         })?;
         let sealed = aes_gcm::encrypt_with_aad(&self.key, &nonce, AAD, &plaintext);
         let mut out = nonce.to_vec();

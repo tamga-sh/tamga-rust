@@ -20,7 +20,7 @@ use crate::error::CheckoutError;
 ///         E::BundleInvalid | E::NoPendingRequest | E::NonceMismatch | E::BundleOutdated
 ///         | E::BundleRevoked | E::ClockRollback { .. } | E::StateTampered
 ///         | E::StateMissing | E::Checkout(_) | E::InvalidRequest(_) | E::Config(_)
-///         | E::Backend(_) => 1,
+///         | E::Internal(_) | E::Backend(_) => 1,
 ///     }
 /// }
 /// ```
@@ -80,6 +80,11 @@ pub enum OfflineError {
     /// QR-code budget. Names the problem, never a value.
     #[error("invalid offline request: {0}")]
     InvalidRequest(&'static str),
+    /// Something that cannot fail in practice did: encoding the state record,
+    /// the operating system's random number generator, the AEAD. Never a
+    /// statement about the stored state or the backend.
+    #[error("offline activation failed internally: {0}")]
+    Internal(&'static str),
     /// The activator's configuration is unusable.
     #[error("invalid offline configuration: {0}")]
     Config(&'static str),
