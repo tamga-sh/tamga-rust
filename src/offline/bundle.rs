@@ -13,7 +13,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use super::error::OfflineError;
-use super::request::RequestKind;
+use super::request::{is_canonical_nonce, RequestKind};
 use crate::checkout::key_set::SigningKeySet;
 use crate::crypto::ml_dsa::Context;
 
@@ -23,6 +23,7 @@ const ALG: &str = "base64+ml-dsa-87";
 const RESOURCE_TYPE: &str = "offline-bundles";
 /// A bundle is ~25-30 KB; anything near this is not one.
 const MAX_BUNDLE_BYTES: usize = 1024 * 1024;
+const SHA256_HEX_LEN: usize = 64;
 
 /// Unknown members are tolerated here and in the payload: the signature covers
 /// `enc` as a string, so a member the server adds later cannot be smuggled in,
@@ -184,6 +185,18 @@ fn shape(payload: Payload) -> Result<OpenedBundle, OfflineError> {
     if data.resource_type != RESOURCE_TYPE
         || data.id != meta.jti
         || attrs.kind == RequestKind::Deactivate
+    {
+        return Err(OfflineError::BundleInvalid);
+    }
+    // The shape rules the server holds a bundle to when it issues one: checked
+    // again here, behind the signature, so a malformed payload is the same one
+    // opaque error.
+    let lower_hex = |c: char| c.is_ascii_digit() || ('a'..='f').contains(&c);
+    if meta.iat < 0
+        || meta.exp.is_some_and(|exp| exp <= meta.iat)
+        || !is_canonical_nonce(&attrs.request_nonce)
+        || attrs.request_digest.len() != SHA256_HEX_LEN
+        || !attrs.request_digest.chars().all(lower_hex)
     {
         return Err(OfflineError::BundleInvalid);
     }

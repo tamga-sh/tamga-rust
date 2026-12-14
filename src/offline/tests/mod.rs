@@ -125,5 +125,7 @@ mod no_panic;
 mod renewal;
 mod request;
 mod secrets;
+mod server_minted;
 mod state;
 mod time;
+mod vectors;

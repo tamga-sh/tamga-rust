@@ -254,12 +254,25 @@ fn check_sdk(sdk: &str) -> Result<(), OfflineError> {
     const WHAT: &str = "sdk identifier";
     check_text(sdk, MAX_SDK_BYTES, WHAT)?;
     match sdk.split_once('/') {
-        Some((name, version)) if !name.is_empty() && !version.is_empty() => Ok(()),
+        Some((name, version)) if has_visible(name) && has_visible(version) => Ok(()),
         _ => Err(OfflineError::InvalidRequest(WHAT)),
     }
 }
 
 /// A fresh random nonce, base64url without padding.
+/// Whether `part` holds at least one non-whitespace character.
+fn has_visible(part: &str) -> bool {
+    part.chars().any(|c| !c.is_whitespace())
+}
+
+/// Whether `nonce` is what [`new_nonce`] makes: base64url without padding of
+/// exactly [`NONCE_BYTES`] bytes, with no stray bits in the last character.
+pub(crate) fn is_canonical_nonce(nonce: &str) -> bool {
+    URL_SAFE_NO_PAD
+        .decode(nonce)
+        .is_ok_and(|bytes| bytes.len() == NONCE_BYTES)
+}
+
 pub(crate) fn new_nonce() -> Result<String, OfflineError> {
     let mut bytes = [0u8; NONCE_BYTES];
     getrandom::fill(&mut bytes).map_err(|_| {
@@ -295,7 +308,11 @@ pub(crate) fn encode(
     inputs: &RequestInputs<'_>,
     page_base_url: Option<&str>,
 ) -> Result<OfflineRequest, OfflineError> {
-    if inputs.fingerprint.is_empty() || inputs.fingerprint.len() > MAX_FINGERPRINT_BYTES {
+    // A Postgres text column cannot store U+0000, so the server refuses it.
+    if inputs.fingerprint.is_empty()
+        || inputs.fingerprint.len() > MAX_FINGERPRINT_BYTES
+        || inputs.fingerprint.contains('\0')
+    {
         return Err(OfflineError::InvalidRequest("fingerprint length"));
     }
     check_sdk(inputs.sdk)?;
