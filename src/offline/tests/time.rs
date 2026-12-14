@@ -121,3 +121,61 @@ fn trusted_now_without_state_is_the_system_clock() {
     let fx = fixture();
     assert_eq!(fx.act.trusted_now().unwrap(), NOW);
 }
+
+// --- A20: one clock reading per public call --------------------------------
+
+/// A clock that counts how often it is read and moves one second per reading,
+/// so a call that read it twice would see two different times.
+fn counting_fixture() -> (Fx, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let reads = Arc::new(AtomicUsize::new(0));
+    let ticking = Arc::new(AtomicI64::new(NOW));
+    let (counter, time) = (reads.clone(), ticking.clone());
+    let fx = fixture_with(|c| {
+        c.clock(Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            time.load(Ordering::SeqCst)
+        }))
+    });
+    (fx, reads)
+}
+
+#[test]
+fn every_public_call_reads_the_clock_once() {
+    use std::sync::atomic::Ordering;
+    let (fx, reads) = counting_fixture();
+    let mut once = |name: &str, call: &mut dyn FnMut()| {
+        reads.store(0, Ordering::SeqCst);
+        call();
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "{name}");
+    };
+    let mut req = None;
+    once("create_request(activate)", &mut || {
+        req = Some(fx.request(RequestKind::Activate));
+    });
+    once("create_request again", &mut || {
+        fx.request(RequestKind::Activate);
+    });
+    once("pending_request", &mut || {
+        fx.act.pending_request().unwrap();
+    });
+    once("status", &mut || {
+        fx.act.status().unwrap();
+    });
+    let bundle = fx.bundle_for(req.as_ref().unwrap(), NOW);
+    once("import_bundle", &mut || {
+        fx.act.import_bundle(&bundle).unwrap();
+    });
+    once("verify_installed", &mut || {
+        fx.act.verify_installed().unwrap();
+    });
+    once("trusted_now", &mut || {
+        fx.act.trusted_now().unwrap();
+    });
+    once("create_request(renew)", &mut || {
+        fx.request(RequestKind::Renew);
+    });
+    once("create_deactivation_receipt", &mut || {
+        fx.act.create_deactivation_receipt().unwrap();
+    });
+}

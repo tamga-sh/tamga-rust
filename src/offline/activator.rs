@@ -220,6 +220,7 @@ impl OfflineActivator {
             ));
         }
         let _guard = self.guard();
+        let now = self.cfg.clock.now_unix();
         let mut record = match self.load() {
             Ok(record) => record.unwrap_or_else(StateRecord::empty),
             Err(OfflineError::StateTampered) if kind == RequestKind::Activate => {
@@ -242,7 +243,7 @@ impl OfflineActivator {
             }
             _ => (self.cfg.license_id, None),
         };
-        if let Some(pending) = live_pending(&record, self.cfg.clock.now_unix()) {
+        if let Some(pending) = live_pending(&record, now) {
             if pending.kind == kind
                 && pending.license_id == license_id
                 && pending.machine_id == machine_id
@@ -250,12 +251,12 @@ impl OfflineActivator {
                 return Ok(self.rebuild(pending.kind, &pending.text, &pending.nonce));
             }
         }
-        let request = self.build(kind, license_id, machine_id, &machine)?;
+        let request = self.build(kind, license_id, machine_id, &machine, now)?;
         record.pending = Some(Pending {
             kind,
             nonce: request.nonce.clone(),
             digest: request.digest.clone(),
-            created: self.cfg.clock.now_unix(),
+            created: now,
             text: request.text.clone(),
             license_id,
             machine_id,
@@ -298,24 +299,10 @@ impl OfflineActivator {
         let opened = bundle::open(bundle_text, &self.cfg.trusted_keys, KeyUse::Import)?;
         self.check_identity(&opened)?;
         let _guard = self.guard();
+        let system_now = self.cfg.clock.now_unix();
         let mut record = self.load()?.unwrap_or_else(StateRecord::empty);
         let info = &opened.info;
-        // Ahead of the pending check so that a bundle handed back through a
-        // deactivation receipt reports REVOKED, which the pending check would
-        // otherwise always pre-empt (the receipt is the pending request).
-        if record.tombstones.contains(&info.jti) {
-            return Err(OfflineError::BundleRevoked);
-        }
-        let pending = live_pending(&record, self.cfg.clock.now_unix())
-            .ok_or(OfflineError::NoPendingRequest)?;
-        if pending.kind != info.kind
-            || !secrets_equal(&pending.nonce, &info.request_nonce)
-            || !secrets_equal(&pending.digest, &info.request_digest)
-            // A bundle cannot answer a request made after it was issued.
-            || info.iat < pending.created.saturating_sub(PENDING_CLOCK_SLACK_SECS)
-        {
-            return Err(OfflineError::NonceMismatch);
-        }
+        self.check_answers_pending(&record, info, system_now)?;
         if info.kind == RequestKind::Activate && record.installed.is_some() {
             return Err(OfflineError::AlreadyInstalled);
         }
@@ -328,7 +315,6 @@ impl OfflineActivator {
         // The one check that still looks at the device clock: a bundle issued
         // ahead of it means the device is behind, and only the user can fix
         // that. Everything else is checked at `max(system, iat)`.
-        let system_now = self.cfg.clock.now_unix();
         if info.iat > system_now.saturating_add(ISSUED_AT_SKEW_SECS) {
             return Err(CheckoutError::FileNotYetValid { iat: info.iat }.into());
         }
@@ -349,6 +335,32 @@ impl OfflineActivator {
         Ok(verified)
     }
 
+    /// The bundle must answer the pending request, and must not be one that was
+    /// handed back.
+    fn check_answers_pending(
+        &self,
+        record: &StateRecord,
+        info: &BundleInfo,
+        now: i64,
+    ) -> Result<(), OfflineError> {
+        // Ahead of the pending check so that a bundle handed back through a
+        // deactivation receipt reports REVOKED, which the pending check would
+        // otherwise always pre-empt (the receipt is the pending request).
+        if record.tombstones.contains(&info.jti) {
+            return Err(OfflineError::BundleRevoked);
+        }
+        let pending = live_pending(record, now).ok_or(OfflineError::NoPendingRequest)?;
+        if pending.kind != info.kind
+            || !secrets_equal(&pending.nonce, &info.request_nonce)
+            || !secrets_equal(&pending.digest, &info.request_digest)
+            // A bundle cannot answer a request made after it was issued.
+            || info.iat < pending.created.saturating_sub(PENDING_CLOCK_SLACK_SECS)
+        {
+            return Err(OfflineError::NonceMismatch);
+        }
+        Ok(())
+    }
+
     /// Verifies the installed bundle. Call it at every start.
     ///
     /// Nothing is cached between calls: each one opens and authenticates the
@@ -363,10 +375,10 @@ impl OfflineActivator {
     /// weaken the rollback protection.
     pub fn verify_installed(&self) -> Result<VerifiedOffline, OfflineError> {
         let _guard = self.guard();
+        let system_now = self.cfg.clock.now_unix();
         let mut record = self.load()?.ok_or(OfflineError::StateMissing)?;
         let installed = record.installed.clone().ok_or(OfflineError::StateMissing)?;
-        let system_now = self.cfg.clock.now_unix();
-        let trusted = self.trusted_from(&record)?;
+        let trusted = self.trusted_from(&record, system_now)?;
         let opened = bundle::open(&installed.bundle, &self.cfg.trusted_keys, KeyUse::Installed)?;
         self.check_identity(&opened)?;
         if opened.info.iat > trusted.saturating_add(ISSUED_AT_SKEW_SECS) {
@@ -400,6 +412,7 @@ impl OfflineActivator {
     /// [`OfflineActivator::clear_deactivation_receipt`].
     pub fn create_deactivation_receipt(&self) -> Result<DeactivationReceipt, OfflineError> {
         let _guard = self.guard();
+        let now = self.cfg.clock.now_unix();
         let mut record = self.load()?.ok_or(OfflineError::StateMissing)?;
         let Some(installed) = record.installed.take() else {
             return record
@@ -416,6 +429,7 @@ impl OfflineActivator {
             Some(installed.license_id),
             Some(installed.machine_id),
             &MachineInfo::default(),
+            now,
         )?;
         record.tombstone(installed.jti);
         // A renewal waiting for the seat just handed back can never complete.
@@ -430,7 +444,7 @@ impl OfflineActivator {
             jti: installed.jti,
             nonce: request.nonce.clone(),
             digest: request.digest.clone(),
-            created: self.cfg.clock.now_unix(),
+            created: now,
             text: request.text.clone(),
             license_id: installed.license_id,
             machine_id: installed.machine_id,
@@ -483,19 +497,21 @@ impl OfflineActivator {
     /// system clock is the trusted time.
     pub fn trusted_now(&self) -> Result<i64, OfflineError> {
         let _guard = self.guard();
+        let system_now = self.cfg.clock.now_unix();
         match self.load()? {
-            Some(record) => self.trusted_from(&record),
-            None => Ok(self.cfg.clock.now_unix()),
+            Some(record) => self.trusted_from(&record, system_now),
+            None => Ok(system_now),
         }
     }
 
     /// Where the activator stands.
     pub fn status(&self) -> Result<OfflineStatus, OfflineError> {
         let _guard = self.guard();
+        let now = self.cfg.clock.now_unix();
         let Some(record) = self.load()? else {
             return Ok(OfflineStatus::None);
         };
-        let pending = live_pending(&record, self.cfg.clock.now_unix());
+        let pending = live_pending(&record, now);
         Ok(match (&record.installed, pending) {
             (Some(installed), _) => OfflineStatus::Installed {
                 expiry: installed.exp,
@@ -538,6 +554,7 @@ impl OfflineActivator {
         license_id: Option<Uuid>,
         machine_id: Option<Uuid>,
         machine: &MachineInfo,
+        iat: i64,
     ) -> Result<OfflineRequest, OfflineError> {
         let nonce = request::new_nonce()?;
         request::encode(
@@ -551,7 +568,7 @@ impl OfflineActivator {
                 descriptor: self.cfg.fingerprint.descriptor(),
                 machine,
                 nonce: &nonce,
-                iat: self.cfg.clock.now_unix(),
+                iat,
                 sdk: SDK_ID,
             },
             self.cfg.page_base_url.as_deref(),
@@ -618,8 +635,7 @@ impl OfflineActivator {
         Ok(())
     }
 
-    fn trusted_from(&self, record: &StateRecord) -> Result<i64, OfflineError> {
-        let system_now = self.cfg.clock.now_unix();
+    fn trusted_from(&self, record: &StateRecord, system_now: i64) -> Result<i64, OfflineError> {
         if system_now.saturating_add(self.cfg.rollback_tolerance_secs) < record.high_water {
             return Err(OfflineError::ClockRollback {
                 system_now,
