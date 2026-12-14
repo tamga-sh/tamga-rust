@@ -303,11 +303,10 @@ impl OfflineActivator {
             }
         }
         let _guard = self.writer()?;
-        let Some(mut record) = self.load()? else {
-            return Ok(());
-        };
-        if record.pending.take().is_some() {
-            self.save(record)?;
+        if let Some(mut record) = self.load()? {
+            if record.pending.take().is_some() {
+                self.save(record)?;
+            }
         }
         Ok(())
     }
@@ -545,9 +544,7 @@ impl OfflineActivator {
         }
         // Something has to be made again: do it on a freshly loaded record.
         let _guard = self.writer()?;
-        let Some(mut record) = self.load()? else {
-            return Ok(Vec::new());
-        };
+        let mut record = self.load()?.unwrap_or_else(StateRecord::empty);
         let trusted = system_now.max(record.high_water);
         if self.remint_stale_receipts(&mut record, trusted)? {
             // The listing never hides a receipt because it could not be saved
@@ -630,13 +627,12 @@ impl OfflineActivator {
             }
         }
         let _guard = self.writer()?;
-        let Some(mut record) = self.load()? else {
-            return Ok(());
-        };
-        let before = record.receipts.len();
-        record.receipts.retain(|r| r.jti != jti);
-        if record.receipts.len() != before {
-            self.save(record)?;
+        if let Some(mut record) = self.load()? {
+            let before = record.receipts.len();
+            record.receipts.retain(|r| r.jti != jti);
+            if record.receipts.len() != before {
+                self.save(record)?;
+            }
         }
         Ok(())
     }

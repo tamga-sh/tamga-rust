@@ -272,24 +272,26 @@ impl FileStateBackend {
                     }
                     std::thread::sleep(LOCK_POLL);
                 }
-                Err(std::fs::TryLockError::Error(err))
-                    if err.kind() == std::io::ErrorKind::Unsupported =>
-                {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::Unsupported,
-                        format!(
-                            "{}: this file system cannot lock files, so the state cannot be \
-                             updated safely",
-                            lock_path.display()
-                        ),
-                    ));
+                // Fails closed: a file system that cannot lock (`Unsupported`)
+                // cannot be updated safely, so it is an error, not a skipped lock.
+                Err(std::fs::TryLockError::Error(err)) => {
+                    return Err(lock_failed(&lock_path, &err))
                 }
-                Err(std::fs::TryLockError::Error(err)) => return Err(err),
             }
         }
         // Dropping the file closes it, which releases the lock.
         Ok(StateGuard::new(file))
     }
+}
+
+fn lock_failed(path: &Path, err: &std::io::Error) -> std::io::Error {
+    std::io::Error::new(
+        err.kind(),
+        format!(
+            "{}: the state cannot be locked, so it is not updated: {err}",
+            path.display()
+        ),
+    )
 }
 
 fn not_regular_what(meta: &std::fs::Metadata) -> &'static str {
@@ -645,6 +647,17 @@ mod tests {
         waiter.join().unwrap();
         assert!(entered.load(std::sync::atomic::Ordering::SeqCst));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_lock_failure_names_the_path_and_keeps_the_kind() {
+        let err = lock_failed(
+            Path::new("/state/x.lock"),
+            &std::io::Error::from(std::io::ErrorKind::Unsupported),
+        );
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+        assert!(err.to_string().contains("/state/x.lock"), "{err}");
+        assert!(err.to_string().contains("not updated"), "{err}");
     }
 
     #[test]
