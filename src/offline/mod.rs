@@ -64,6 +64,7 @@
 
 mod activator;
 mod bundle;
+mod config;
 mod error;
 mod file_backend;
 mod request;
@@ -72,11 +73,13 @@ mod state;
 mod tests;
 
 pub use activator::{
-    Clock, DeactivationReceipt, OfflineActivator, OfflineConfig, OfflineStatus, SystemClock,
-    VerifiedOffline, DEFAULT_ROLLBACK_TOLERANCE_SECS, MAX_OUTSTANDING_RECEIPTS,
-    MAX_ROLLBACK_TOLERANCE_SECS, MIN_ROLLBACK_TOLERANCE_SECS,
+    DeactivationReceipt, OfflineActivator, OfflineStatus, VerifiedOffline, MAX_OUTSTANDING_RECEIPTS,
 };
 pub use bundle::BundleInfo;
+pub use config::{
+    Clock, OfflineConfig, SystemClock, DEFAULT_ROLLBACK_TOLERANCE_SECS,
+    MAX_ROLLBACK_TOLERANCE_SECS, MIN_ROLLBACK_TOLERANCE_SECS,
+};
 pub use error::OfflineError;
 pub use file_backend::FileStateBackend;
 pub use request::{
