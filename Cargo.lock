@@ -1691,6 +1691,7 @@ dependencies = [
  "hkdf",
  "insta",
  "jiff",
+ "libc",
  "objc2-core-foundation",
  "objc2-io-kit",
  "proptest",

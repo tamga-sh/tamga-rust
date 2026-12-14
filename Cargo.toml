@@ -81,6 +81,11 @@ zeroize = "1.9"
 # caller holds.
 subtle = "2"
 
+# `O_NOFOLLOW` and `O_NONBLOCK` for the offline state file's no-follow, non-blocking
+# open. Already in the tree through the runtime. MIT OR Apache-2.0.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # --- Hardware fingerprint platform bindings (target-gated, behind the feature) ---
 # Raw Win32 bindings: GetSystemFirmwareTable, DeviceIoControl, GetAdaptersAddresses and the
 # registry. MIT OR Apache-2.0, MSRV 1.85 (the crate as a whole needs 1.89).

@@ -101,36 +101,32 @@ fn non_empty_env(name: &str) -> Option<String> {
 }
 
 impl StateBackend for FileStateBackend {
-    /// Reads the file, refusing to follow a symbolic link. The path is
-    /// inspected first (`lstat`: a symbolic link, a directory, a FIFO or any
-    /// other non-regular entry is refused before it is opened, so a FIFO
-    /// cannot block the read), then opened, and on Unix the opened handle must
-    /// be the very file the inspection saw (same device and inode), which
-    /// closes the window in which the path could be swapped for a link.
-    /// Those cases and a file larger than 2 MiB are `InvalidData` errors, which
-    /// the activator reports as tampered state.
+    /// Reads the file through the handle it opens and nothing else: opened
+    /// without following a symbolic link and without blocking (so a FIFO
+    /// cannot hang a caller that holds a lock), then `fstat`ed, and it must be
+    /// a regular file within the 2 MiB cap. No earlier look at the path is
+    /// compared with the handle, so a file a concurrent store legitimately
+    /// replaced is simply read, never reported as tampered. A symbolic link, a
+    /// directory, a FIFO or device, and an oversized file are `InvalidData`
+    /// errors, which the activator reports as tampered state.
     fn load(&self) -> std::io::Result<Option<Vec<u8>>> {
         use std::io::Read as _;
-        let inspected = match std::fs::symlink_metadata(&self.path) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err),
-        };
-        if !inspected.is_file() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                not_regular_message(&self.path, &inspected),
-            ));
-        }
-        let file = match std::fs::File::open(&self.path) {
+        let file = match open_state_file(&self.path) {
             Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) if is_symlink_refusal(&err) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("{}: the state path is a symbolic link", self.path.display()),
+                ))
+            }
             Err(err) => return Err(err),
         };
-        if !same_file(&inspected, &file.metadata()?) {
+        let opened = file.metadata()?;
+        if !opened.is_file() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                "the state path changed while it was being opened",
+                not_regular_message(&self.path, &opened),
             ));
         }
         let mut bytes = Vec::new();
@@ -206,18 +202,38 @@ fn not_regular_message(path: &Path, meta: &std::fs::Metadata) -> String {
     format!("{}: {}", path.display(), not_regular_what(meta))
 }
 
-/// Whether the handle opened is the file `lstat` saw. Off Unix there is no
-/// inode to compare, and the earlier inspection stands alone.
-fn same_file(inspected: &std::fs::Metadata, opened: &std::fs::Metadata) -> bool {
+/// Opens the state file for reading without following a symbolic link and,
+/// on Unix, without blocking on a FIFO.
+fn open_state_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt as _;
-        opened.is_file() && inspected.dev() == opened.dev() && inspected.ino() == opened.ino()
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // Open a reparse point (a link) itself instead of what it points at.
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    options.open(path)
+}
+
+/// Whether `err` is the platform's refusal to open a symbolic link under
+/// `O_NOFOLLOW`.
+fn is_symlink_refusal(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        // Linux and macOS answer ELOOP; FreeBSD answers EMLINK.
+        matches!(err.raw_os_error(), Some(libc::ELOOP | libc::EMLINK))
     }
     #[cfg(not(unix))]
     {
-        let _ = inspected;
-        opened.is_file()
+        let _ = err;
+        false
     }
 }
 
@@ -586,19 +602,39 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    fn a_file_replaced_by_a_concurrent_store_is_never_tampering() {
+        let dir = scratch_dir("raceload");
+        let backend = FileStateBackend::in_dir(&dir);
+        backend.store(b"first").unwrap();
+        let writer = {
+            let backend = backend.clone();
+            std::thread::spawn(move || {
+                for round in 0..300u32 {
+                    backend.store(format!("record {round}").as_bytes()).unwrap();
+                }
+            })
+        };
+        // Every load lands before, between or after the renames: the opened
+        // handle is what counts, so none of them is "the path changed".
+        for _ in 0..600 {
+            let bytes = backend.load().expect("a replaced file is not tampering");
+            assert!(bytes.is_some_and(|b| b.starts_with(b"first") || b.starts_with(b"record")));
+        }
+        writer.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
-    fn the_opened_handle_must_be_the_inspected_file() {
-        let dir = scratch_dir("samefile");
+    fn a_dangling_symlink_is_tampered_not_missing() {
+        let dir = scratch_dir("dangling");
         std::fs::create_dir_all(&dir).unwrap();
-        let (a, b) = (dir.join("a"), dir.join("b"));
-        std::fs::write(&a, b"1").unwrap();
-        std::fs::write(&b, b"2").unwrap();
-        let seen = std::fs::symlink_metadata(&a).unwrap();
-        let same = std::fs::File::open(&a).unwrap().metadata().unwrap();
-        let other = std::fs::File::open(&b).unwrap().metadata().unwrap();
-        assert!(same_file(&seen, &same));
-        assert!(!same_file(&seen, &other));
+        let backend = FileStateBackend::in_dir(&dir);
+        std::os::unix::fs::symlink(dir.join("nowhere"), backend.path()).unwrap();
+        let err = backend.load().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("symbolic link"), "{err}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
