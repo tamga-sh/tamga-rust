@@ -141,7 +141,7 @@ fn a_failed_write_is_reported_and_the_old_state_stays() {
 
 #[test]
 fn state_survives_a_restart_through_the_file_backend() {
-    let dir = std::env::temp_dir().join(format!("tamga-offline-restart-{}", Uuid::now_v7()));
+    let dir = Scratch::new("restart");
     let key = TestKey::generate();
     let make = || {
         OfflineActivator::new(config(
@@ -198,7 +198,7 @@ fn start_up_fails_closed_when_the_high_water_mark_cannot_be_saved() {
 
 #[test]
 fn an_oversized_state_file_is_tampered_and_an_activation_recovers_from_it() {
-    let dir = std::env::temp_dir().join(format!("tamga-offline-big-{}", Uuid::now_v7()));
+    let dir = Scratch::new("big");
     std::fs::create_dir_all(&dir).unwrap();
     let key = TestKey::generate();
     let backend = FileStateBackend::in_dir(&dir);
@@ -254,7 +254,7 @@ fn invalid_data_from_a_backend_is_tampered_state_and_other_errors_are_not() {
 #[cfg(unix)]
 #[test]
 fn a_symlinked_state_file_is_tampered_state() {
-    let dir = std::env::temp_dir().join(format!("tamga-offline-link-{}", Uuid::now_v7()));
+    let dir = Scratch::new("link");
     std::fs::create_dir_all(&dir).unwrap();
     let backend = FileStateBackend::in_dir(&dir);
     let target = dir.join("target");
@@ -273,7 +273,7 @@ fn a_symlinked_state_file_is_tampered_state() {
 
 #[test]
 fn recovery_over_a_directory_fails_loudly_and_deletes_nothing() {
-    let dir = std::env::temp_dir().join(format!("tamga-offline-dirrec-{}", Uuid::now_v7()));
+    let dir = Scratch::new("dirrec");
     let backend = FileStateBackend::in_dir(&dir);
     std::fs::create_dir_all(backend.path()).unwrap();
     std::fs::write(backend.path().join("precious"), b"keep").unwrap();
@@ -303,7 +303,7 @@ fn recovery_over_a_directory_fails_loudly_and_deletes_nothing() {
 #[cfg(unix)]
 #[test]
 fn recovery_over_a_symlink_replaces_the_link_and_leaves_its_target_alone() {
-    let dir = std::env::temp_dir().join(format!("tamga-offline-linkrec-{}", Uuid::now_v7()));
+    let dir = Scratch::new("linkrec");
     std::fs::create_dir_all(&dir).unwrap();
     let backend = FileStateBackend::in_dir(&dir);
     let target = dir.join("target");
@@ -330,7 +330,7 @@ fn recovery_over_a_symlink_replaces_the_link_and_leaves_its_target_alone() {
 #[cfg(unix)]
 #[test]
 fn recovery_over_a_fifo_is_refused_and_leaves_it_in_place() {
-    let dir = std::env::temp_dir().join(format!("tamga-offline-fiforec-{}", Uuid::now_v7()));
+    let dir = Scratch::new("fiforec");
     std::fs::create_dir_all(&dir).unwrap();
     let backend = FileStateBackend::in_dir(&dir);
     let made = std::process::Command::new("mkfifo")
@@ -376,7 +376,7 @@ fn a_relative_state_directory_is_made_absolute_at_construction() {
 #[test]
 fn calls_that_change_nothing_never_create_the_state_directory_or_its_lock() {
     // A35: only a write makes the directory.
-    let dir = std::env::temp_dir().join(format!("tamga-offline-noread-{}", Uuid::now_v7()));
+    let dir = Scratch::new("noread");
     let key = TestKey::generate();
     let act = OfflineActivator::new(config(
         &key,
@@ -415,4 +415,27 @@ fn calls_that_change_nothing_never_create_the_state_directory_or_its_lock() {
     assert!(dir.join("offline-state-v1.bin").is_file());
     assert!(dir.join("offline-state-v1.bin.lock").is_file());
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_scratch_directory_is_removed_after_a_panic_even_with_permissions_taken_away() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe({
+        let seen = seen.clone();
+        move || {
+            let dir = Scratch::new("guard");
+            std::fs::create_dir_all(dir.join("sub")).unwrap();
+            std::fs::write(dir.join("sub").join("file"), b"x").unwrap();
+            std::fs::set_permissions(dir.join("sub"), std::fs::Permissions::from_mode(0o000))
+                .unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+            *seen.lock().unwrap() = Some(dir.to_path_buf());
+            panic!("a failing assertion");
+        }
+    }));
+    assert!(outcome.is_err());
+    let path = seen.lock().unwrap().clone().unwrap();
+    assert!(!path.exists(), "left behind: {}", path.display());
 }

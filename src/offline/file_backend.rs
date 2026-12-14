@@ -468,6 +468,7 @@ fn sync_dir(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::offline::tests::Scratch;
 
     const ACCOUNT: Uuid = Uuid::from_u128(4);
     const PRODUCT: Uuid = Uuid::from_u128(5);
@@ -1015,12 +1016,9 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    fn scratch_dir(tag: &str) -> PathBuf {
-        let mut suffix = [0u8; 6];
-        getrandom::fill(&mut suffix).unwrap();
-        std::env::temp_dir().join(format!(
-            "tamga-offline-test-{tag}-{}",
-            super::super::request::hex(&suffix)
-        ))
+    /// A directory name that is removed, permissions restored, when the test
+    /// ends, on a panic too.
+    fn scratch_dir(tag: &str) -> Scratch {
+        Scratch::new(&format!("test-{tag}"))
     }
 }
