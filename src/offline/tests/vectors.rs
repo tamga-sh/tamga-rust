@@ -6,8 +6,12 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::Value;
 use uuid::Uuid;
 
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
+
 use super::super::bundle::{self, KeyUse};
 use super::super::request::{self, RequestInputs};
+use super::super::state::{Pending, Sealer, StateRecord};
 use super::*;
 
 fn load(name: &str) -> Value {
@@ -205,4 +209,110 @@ fn every_bundle_vector_gets_its_expected_outcome() {
         }
     }
     assert!(ok >= 5 && refused >= 22, "ok {ok}, refused {refused}");
+}
+
+/// Vectors that are known to be defective upstream and are therefore refused
+/// by a cross-check this SDK is right to make (A8). Each entry fails the test
+/// as soon as the vector is fixed, so the pin cannot outlive its defect.
+const KNOWN_VECTOR_DEFECTS: &[(&str, &str)] = &[(
+    "valid_renew_without_exp",
+    "its machine file carries an exp but meta.exp is absent (A8 requires them to agree)",
+)];
+
+/// Imports `name` of the bundle vectors through the public flow: pending state
+/// seeded from the payload, the clock one minute after the bundle's `iat`.
+fn import_vector(
+    vectors: &Value,
+    case: &Value,
+    backend: &Arc<MemoryStateBackend>,
+    clock: &Arc<AtomicI64>,
+) -> Result<VerifiedOffline, OfflineError> {
+    let attrs = &case["payload"]["data"]["attributes"];
+    let meta = &case["payload"]["meta"];
+    let (account_id, product_id) = (id_of(attrs, "account_id"), id_of(attrs, "product_id"));
+    let fingerprint = text(vectors, "fingerprint");
+    let licence_key = text(vectors, "licence_key");
+    let iat = meta["iat"].as_i64().unwrap();
+    let keys = key_set(&case["trusted_keys"]).expect("a key set");
+    let cfg = OfflineConfig::new(account_id, product_id, licence_key, fingerprint, keys)
+        .state_backend(backend.clone())
+        .clock({
+            let clock = clock.clone();
+            Arc::new(move || clock.load(Ordering::SeqCst))
+        });
+    let act = OfflineActivator::new(cfg).unwrap();
+    let sealer = Sealer::new(licence_key, account_id, product_id, fingerprint).unwrap();
+    let mut record = backend
+        .snapshot()
+        .map(|b| sealer.open(&b).unwrap())
+        .unwrap_or_else(StateRecord::empty);
+    record.pending = Some(Pending {
+        kind: if text(attrs, "kind") == "renew" {
+            RequestKind::Renew
+        } else {
+            RequestKind::Activate
+        },
+        nonce: text(attrs, "request_nonce").to_owned(),
+        digest: text(attrs, "request_digest").to_owned(),
+        created: iat - 5,
+        text: "tor1.vector".to_owned(),
+        license_id: None,
+        machine_id: None,
+    });
+    backend.set(Some(sealer.seal(&record).unwrap()));
+    clock.store(iat + 60, Ordering::SeqCst);
+    act.import_bundle(text(case, "bundle"))
+}
+
+fn id_of(v: &Value, key: &str) -> Uuid {
+    text(v, key).parse().unwrap()
+}
+
+#[test]
+fn every_valid_bundle_vector_imports_through_the_pair_verifier() {
+    let vectors = load("offline-bundle-v1.json");
+    let by_name = |name: &str| {
+        vectors["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| text(c, "name") == name)
+            .unwrap_or_else(|| panic!("{name}"))
+    };
+    let mut imported = 0;
+    for case in vectors["cases"].as_array().unwrap() {
+        let name = text(case, "name");
+        if case["expect"] != "ok" {
+            continue;
+        }
+        let backend = Arc::new(MemoryStateBackend::new());
+        let clock = Arc::new(AtomicI64::new(0));
+        if text(&case["payload"]["data"]["attributes"], "kind") == "renew" {
+            // A renewal continues an installed activation.
+            import_vector(&vectors, by_name("valid_activate"), &backend, &clock)
+                .expect("the activation installs");
+        }
+        let outcome = import_vector(&vectors, case, &backend, &clock);
+        match KNOWN_VECTOR_DEFECTS.iter().find(|(n, _)| *n == name) {
+            Some((_, why)) => {
+                let err = outcome.expect_err(&format!(
+                    "{name} imports now: the vector is fixed, drop its entry from KNOWN_VECTOR_DEFECTS"
+                ));
+                assert!(
+                    matches!(err, OfflineError::BundleInvalid),
+                    "{name} ({why}): {err}"
+                );
+            }
+            None => {
+                imported += 1;
+                let verified = outcome.unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert_eq!(
+                    verified.bundle.jti.to_string(),
+                    text(&case["payload"]["meta"], "jti"),
+                    "{name}"
+                );
+            }
+        }
+    }
+    assert_eq!(imported, 4);
 }
