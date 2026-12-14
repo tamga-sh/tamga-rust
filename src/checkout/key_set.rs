@@ -251,11 +251,6 @@ impl SigningKeySet {
         self.entries.iter().map(|entry| entry.kid.as_str())
     }
 
-    /// Every key the set holds, in insertion order, retired ones included.
-    fn keys(&self) -> impl Iterator<Item = &PublicKey> {
-        self.entries.iter().map(|entry| &entry.key)
-    }
-
     /// Tries every held key against `signature` over `message` under
     /// `context`, returning the first that verifies.
     ///
