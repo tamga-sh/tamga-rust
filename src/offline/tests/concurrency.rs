@@ -28,7 +28,9 @@ impl StateBackend for Interleaving {
         if let Some(hook) = hook {
             hook();
         }
-        Ok(StateGuard::none())
+        // The memory backend's own lock: a real, non-reentrant one, so a
+        // writer that locks twice shows up as a hang, not as a pass.
+        self.inner.lock()
     }
 }
 
@@ -773,4 +775,46 @@ fn only_the_receipts_that_need_it_are_made_again() {
     assert_eq!(shown.len(), 2);
     assert_ne!(shown[0].request.nonce, first.request.nonce, "the stale one");
     assert_eq!(shown[1], second, "the fresh one is left alone");
+}
+
+/// Runs `work` on its own thread and fails, rather than hangs, when it does not
+/// finish in time: a lock taken twice by one thread never returns.
+fn within_a_few_seconds<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(work());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(3))
+        .expect("the call did not return: it locked the backend twice")
+}
+
+#[test]
+fn a_stale_receipt_for_a_seat_handed_back_while_this_one_waited_does_not_lock_twice() {
+    let key = TestKey::generate();
+    let clock = Arc::new(AtomicI64::new(NOW));
+    let memory = Arc::new(MemoryStateBackend::new());
+    let other = Arc::new(activator_over(&key, memory.clone(), &clock));
+    install(&key, &other, NOW);
+    let made = Arc::new(Mutex::new(None));
+    let interleaving = Arc::new(Interleaving {
+        inner: memory.clone(),
+        hook: Mutex::new(Some(Box::new({
+            let (other, made, memory) = (other.clone(), made.clone(), memory.clone());
+            move || {
+                *made.lock().unwrap() = Some(other.create_deactivation_receipt().unwrap());
+                // That receipt was made a long time ago.
+                let mut record = sealer().open(&memory.snapshot().unwrap()).unwrap();
+                record.receipts[0].created = NOW - 8 * 24 * 3600;
+                memory.set(Some(sealer().seal(&record).unwrap()));
+            }
+        }))),
+    });
+    let mine = activator_over(&key, interleaving, &clock);
+    let shown = within_a_few_seconds(move || mine.create_deactivation_receipt().unwrap());
+    let first = made.lock().unwrap().clone().unwrap();
+    assert_eq!(shown.jti, first.jti);
+    assert_ne!(shown.request.nonce, first.request.nonce, "made again");
+    // And stored, once.
+    let stored = sealer().open(&memory.snapshot().unwrap()).unwrap();
+    assert_eq!(stored.receipts[0].nonce, shown.request.nonce);
 }
