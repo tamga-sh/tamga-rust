@@ -901,14 +901,13 @@ mod tests {
         let made = std::process::Command::new("mkfifo")
             .arg(backend.path())
             .status();
-        if !matches!(made, Ok(status) if status.success()) {
-            std::fs::remove_dir_all(&dir).unwrap();
-            return; // no mkfifo on this machine
+        // Without a `mkfifo` on the machine there is nothing to look at.
+        if matches!(made, Ok(status) if status.success()) {
+            // A blocking open of a FIFO with no writer would hang this test.
+            let err = backend.load().unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+            assert!(backend.store(b"x").is_err());
         }
-        // A blocking open of a FIFO with no writer would hang this test.
-        let err = backend.load().unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-        assert!(backend.store(b"x").is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

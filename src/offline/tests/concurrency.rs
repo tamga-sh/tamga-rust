@@ -473,3 +473,75 @@ fn a_renewal_that_lands_during_the_check_is_verified_and_reported_instead() {
     let stored = sealer.open(&memory.snapshot().unwrap()).unwrap();
     assert_eq!(stored.installed.unwrap().jti, verified.bundle.jti);
 }
+
+// --- the write paths against a record that changes before they lock ----------
+
+/// An activator over a backend whose first lock runs `hook`, with a record
+/// installed and a receipt outstanding for it.
+fn raced(
+    hook: impl FnOnce(&Arc<MemoryStateBackend>) + Send + 'static,
+) -> (OfflineActivator, Uuid, Arc<AtomicI64>) {
+    let key = TestKey::generate();
+    let clock = Arc::new(AtomicI64::new(NOW));
+    let memory = Arc::new(MemoryStateBackend::new());
+    let setup = activator_over(&key, memory.clone(), &clock);
+    install(&key, &setup, NOW);
+    let jti = setup.create_deactivation_receipt().unwrap().jti;
+    setup
+        .create_request(RequestKind::Activate, MachineInfo::default())
+        .unwrap();
+    let interleaving = Arc::new(Interleaving {
+        inner: memory.clone(),
+        hook: Mutex::new(Some(Box::new(move || hook(&memory)))),
+    });
+    let act = activator_over(&key, interleaving, &clock);
+    (act, jti, clock)
+}
+
+fn sealer() -> Sealer {
+    Sealer::new(&license().key, ACCOUNT, license().product_id, FINGERPRINT).unwrap()
+}
+
+#[test]
+fn discarding_what_another_writer_already_discarded_changes_nothing() {
+    let (act, _, _) = raced(|memory| {
+        let mut record = sealer().open(&memory.snapshot().unwrap()).unwrap();
+        record.pending = None;
+        memory.set(Some(sealer().seal(&record).unwrap()));
+    });
+    assert!(matches!(act.status().unwrap(), OfflineStatus::Pending(_)));
+    act.discard_pending().unwrap();
+    // Only the receipt is left: nothing was written over the other writer's
+    // change.
+    assert_eq!(act.status().unwrap(), OfflineStatus::Tombstoned);
+}
+
+#[test]
+fn discarding_when_the_record_vanished_meanwhile_is_a_no_op() {
+    let (act, _, _) = raced(|memory| memory.set(None));
+    act.discard_pending().unwrap();
+    assert_eq!(act.status().unwrap(), OfflineStatus::None);
+}
+
+#[test]
+fn clearing_a_receipt_another_writer_cleared_or_a_record_that_vanished_is_a_no_op() {
+    let (act, jti, _) = raced(|memory| {
+        let mut record = sealer().open(&memory.snapshot().unwrap()).unwrap();
+        record.receipts.clear();
+        memory.set(Some(sealer().seal(&record).unwrap()));
+    });
+    act.clear_deactivation_receipt(jti).unwrap();
+    assert!(!act.receipt_outstanding().unwrap());
+
+    let (act, jti, _) = raced(|memory| memory.set(None));
+    act.clear_deactivation_receipt(jti).unwrap();
+    assert_eq!(act.status().unwrap(), OfflineStatus::None);
+}
+
+#[test]
+fn a_listing_whose_record_vanished_before_it_could_make_a_receipt_again_is_empty() {
+    let (act, _, clock) = raced(|memory| memory.set(None));
+    // Age the receipt past seven days so the listing has to lock.
+    clock.store(NOW + 8 * 24 * 3600, Ordering::SeqCst);
+    assert!(act.pending_receipts().unwrap().is_empty());
+}

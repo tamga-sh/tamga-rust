@@ -667,3 +667,25 @@ fn a_bundle_for_another_licence_than_the_configured_one_is_refused() {
         "{err}"
     );
 }
+
+#[test]
+fn a_bundle_for_the_configured_licence_imports() {
+    let key = TestKey::generate();
+    let clock = Arc::new(AtomicI64::new(NOW));
+    let lic = license();
+    let act = OfflineActivator::new(
+        config(&key, Arc::new(MemoryStateBackend::new()), clock).license_id(lic.id),
+    )
+    .unwrap();
+    let req = act
+        .create_request(RequestKind::Activate, MachineInfo::default())
+        .unwrap();
+    let params = OfflineBundleParams::answering(
+        &req.text,
+        LicensePayload::issued_at(NOW),
+        MachinePayload::issued_at(NOW),
+        NOW,
+    );
+    act.import_bundle(&build_offline_bundle(&key, &params))
+        .unwrap();
+}
