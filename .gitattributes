@@ -6,3 +6,7 @@
 # shared fixture exists to prevent, arriving by a route the spec does not
 # cover.
 tests/fixtures/fingerprint/*.json -text
+
+# The offline-activation vectors are copies hashed in PROVENANCE.md, and the
+# bundles and requests are compared byte for byte: no checkout may rewrite them.
+tests/fixtures/offline/** -text
