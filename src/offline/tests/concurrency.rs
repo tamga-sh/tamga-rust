@@ -430,3 +430,46 @@ fn a_record_that_vanishes_or_changes_under_the_check_is_never_reported_as_fine()
         assert_eq!(memory.snapshot().is_none(), wipe, "no record from nothing");
     }
 }
+
+// --- A34b --------------------------------------------------------------------
+
+#[test]
+fn a_renewal_that_lands_during_the_check_is_verified_and_reported_instead() {
+    let key = TestKey::from_seed(&[7u8; crate::testing::SEED_LEN]);
+    let clock = Arc::new(AtomicI64::new(NOW));
+    let memory = Arc::new(MemoryStateBackend::new());
+    let other = Arc::new(activator_over(&key, memory.clone(), &clock));
+    let (first, _) = install(&key, &other, NOW);
+    clock.store(NOW + 120, Ordering::SeqCst);
+
+    let interleaving = Arc::new(Interleaving {
+        inner: memory.clone(),
+        hook: Mutex::new(Some(Box::new({
+            let other = other.clone();
+            let key = TestKey::from_seed(&[7u8; crate::testing::SEED_LEN]);
+            move || {
+                let request = other
+                    .create_request(RequestKind::Renew, MachineInfo::default())
+                    .unwrap();
+                let params = OfflineBundleParams::answering(
+                    &request.text,
+                    LicensePayload::issued_at(NOW + 100),
+                    MachinePayload::issued_at(NOW + 100),
+                    NOW + 100,
+                );
+                other
+                    .import_bundle(&build_offline_bundle(&key, &params))
+                    .unwrap();
+            }
+        }))),
+    });
+    let checking = activator_over(&key, interleaving, &clock);
+    let verified = checking.verify_installed().unwrap();
+    assert_ne!(
+        verified.bundle.jti, first.bundle.jti,
+        "the renewal is what is reported"
+    );
+    let sealer = Sealer::new(&license().key, ACCOUNT, license().product_id, FINGERPRINT).unwrap();
+    let stored = sealer.open(&memory.snapshot().unwrap()).unwrap();
+    assert_eq!(stored.installed.unwrap().jti, verified.bundle.jti);
+}

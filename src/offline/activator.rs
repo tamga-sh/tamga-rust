@@ -401,24 +401,10 @@ impl OfflineActivator {
     /// weaken the rollback protection.
     pub fn verify_installed(&self) -> Result<VerifiedOffline, OfflineError> {
         let system_now = self.cfg.clock.now_unix();
-        let (verified, raise) = {
+        let (mut verified, raise) = {
             let _guard = self.guard();
             let record = self.load()?.ok_or(OfflineError::StateMissing)?;
-            let installed = record.installed.clone().ok_or(OfflineError::StateMissing)?;
-            if record.tombstones.contains(&installed.jti) {
-                return Err(OfflineError::BundleRevoked);
-            }
-            let trusted = self.trusted_from(&record, system_now)?;
-            let opened =
-                bundle::open(&installed.bundle, &self.cfg.trusted_keys, KeyUse::Installed)?;
-            self.check_identity(&opened)?;
-            if opened.info.iat > trusted.saturating_add(ISSUED_AT_SKEW_SECS) {
-                return Err(CheckoutError::FileNotYetValid {
-                    iat: opened.info.iat,
-                }
-                .into());
-            }
-            let verified = self.verify_files(&opened, trusted)?;
+            let verified = self.verify_record(&record, system_now)?;
             (
                 verified,
                 system_now >= record.high_water.saturating_add(PERSIST_INTERVAL_SECS),
@@ -426,19 +412,21 @@ impl OfflineActivator {
         };
         if raise {
             // Never write back the record verified above: another writer may
-            // have changed it since. Re-load under the lock and only raise
-            // the mark on that one (A27).
+            // have changed it since. Re-load under the lock, re-check what is
+            // about to be reported, and only raise the mark on that record
+            // (A27, A34).
             let _guard = self.writer()?;
             let mut fresh = self.load()?.ok_or(OfflineError::StateMissing)?;
-            // What is about to be reported must still be true on the fresh
-            // record: the same bundle installed, and not handed back since
-            // (A34).
             let jti = verified.bundle.jti;
             if fresh.tombstones.contains(&jti) {
                 return Err(OfflineError::BundleRevoked);
             }
-            if fresh.installed.as_ref().map(|i| i.jti) != Some(jti) {
-                return Err(OfflineError::StateMissing);
+            match fresh.installed.as_ref().map(|i| i.jti) {
+                Some(installed) if installed == jti => {}
+                // A renewal landed meanwhile: verify what is installed now,
+                // once, and report that (A34b).
+                Some(_) => verified = self.verify_record(&fresh, system_now)?,
+                None => return Err(OfflineError::StateMissing),
             }
             if system_now >= fresh.high_water.saturating_add(PERSIST_INTERVAL_SECS) {
                 fresh.high_water = fresh.high_water.max(system_now);
@@ -446,6 +434,31 @@ impl OfflineActivator {
             }
         }
         Ok(verified)
+    }
+
+    /// Verifies the bundle `record` holds, at the trusted time.
+    fn verify_record(
+        &self,
+        record: &StateRecord,
+        system_now: i64,
+    ) -> Result<VerifiedOffline, OfflineError> {
+        let installed = record
+            .installed
+            .as_ref()
+            .ok_or(OfflineError::StateMissing)?;
+        if record.tombstones.contains(&installed.jti) {
+            return Err(OfflineError::BundleRevoked);
+        }
+        let trusted = self.trusted_from(record, system_now)?;
+        let opened = bundle::open(&installed.bundle, &self.cfg.trusted_keys, KeyUse::Installed)?;
+        self.check_identity(&opened)?;
+        if opened.info.iat > trusted.saturating_add(ISSUED_AT_SKEW_SECS) {
+            return Err(CheckoutError::FileNotYetValid {
+                iat: opened.info.iat,
+            }
+            .into());
+        }
+        self.verify_files(&opened, trusted)
     }
 
     /// Hands the seat back: removes the installed bundle, remembers its id so it
