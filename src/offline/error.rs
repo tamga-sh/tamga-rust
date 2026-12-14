@@ -64,7 +64,10 @@ pub enum OfflineError {
     },
     /// The sealed state record failed authentication or is malformed
     /// (`STATE_TAMPERED`). Recover with a new activation request: the server
-    /// adopts the same machine, so no seat is lost.
+    /// adopts the same machine, so no seat is lost. A wrong licence key or
+    /// fingerprint in the configuration fails authentication the same way and
+    /// cannot be told from damage: check the configuration before recovering,
+    /// because recovery drops the rollback mark and any outstanding receipt.
     #[error("offline state record is corrupt or was modified (STATE_TAMPERED)")]
     StateTampered,
     /// There is nothing installed on this device (`STATE_MISSING`): no record,

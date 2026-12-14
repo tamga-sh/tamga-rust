@@ -427,3 +427,103 @@ fn importing_an_activation_bundle_over_an_installed_one_is_refused() {
         first.bundle.jti
     );
 }
+
+const SEVEN_DAYS: i64 = 7 * 24 * 60 * 60;
+
+#[test]
+fn a_future_dated_pending_request_is_not_live() {
+    // A request made while the clock ran ahead must not block every later
+    // import with a nonce mismatch once the clock is right again.
+    let fx = fixture();
+    fx.set_now(NOW + 10_000);
+    let ahead = fx.request(RequestKind::Activate);
+    let bundle = fx.bundle_for(&ahead, NOW);
+    fx.set_now(NOW);
+    assert_eq!(fx.act.status().unwrap(), OfflineStatus::None);
+    assert!(fx.act.pending_request().unwrap().is_none());
+    let err = fx.act.import_bundle(&bundle).unwrap_err();
+    assert!(matches!(err, OfflineError::NoPendingRequest), "{err}");
+    let fresh = fx.request(RequestKind::Activate);
+    assert_ne!(fresh.nonce, ahead.nonce);
+    assert_eq!(
+        request_json(&fresh)["iat"],
+        NOW,
+        "replaced by a request of the right time"
+    );
+}
+
+#[test]
+fn a_pending_request_up_to_five_minutes_ahead_is_still_live() {
+    let fx = fixture();
+    fx.set_now(NOW + 300);
+    let req = fx.request(RequestKind::Activate);
+    fx.set_now(NOW);
+    assert_eq!(
+        fx.act.status().unwrap(),
+        OfflineStatus::Pending(RequestKind::Activate)
+    );
+    assert_eq!(fx.act.pending_request().unwrap().unwrap().nonce, req.nonce);
+    fx.set_now(NOW - 1);
+    assert_eq!(fx.act.status().unwrap(), OfflineStatus::None);
+}
+
+#[test]
+fn a_stale_receipt_is_reminted_when_it_is_shown_again() {
+    let fx = fixture();
+    fx.activate();
+    let first = fx.act.create_deactivation_receipt().unwrap();
+    assert_eq!(first.created, NOW);
+
+    // Exactly seven days old: still the same request.
+    fx.set_now(NOW + SEVEN_DAYS);
+    assert_eq!(fx.act.pending_receipts().unwrap(), vec![first.clone()]);
+
+    // Older: same bundle, fresh nonce and time, stored.
+    fx.set_now(NOW + SEVEN_DAYS + 1);
+    let shown = fx.act.pending_receipts().unwrap();
+    assert_eq!(shown.len(), 1);
+    let fresh = &shown[0];
+    assert_eq!(fresh.jti, first.jti);
+    assert_eq!(fresh.created, NOW + SEVEN_DAYS + 1);
+    assert_ne!(fresh.request.nonce, first.request.nonce);
+    assert_ne!(fresh.request.digest, first.request.digest);
+    let (old, new) = (request_json(&first.request), request_json(&fresh.request));
+    assert_eq!(new["iat"], NOW + SEVEN_DAYS + 1);
+    for member in [
+        "kind",
+        "license_id",
+        "machine_id",
+        "account_id",
+        "fingerprint",
+    ] {
+        assert_eq!(old[member], new[member], "{member}");
+    }
+    let stored = fx.record().receipts;
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].nonce, fresh.request.nonce);
+    assert_eq!(stored[0].created, NOW + SEVEN_DAYS + 1);
+    // Showing it again changes nothing more.
+    assert_eq!(fx.act.pending_receipts().unwrap(), shown);
+}
+
+#[test]
+fn asking_for_a_stale_receipt_with_nothing_installed_remints_it_too() {
+    let fx = fixture();
+    fx.activate();
+    let first = fx.act.create_deactivation_receipt().unwrap();
+    fx.set_now(NOW + 20 * 24 * 60 * 60);
+    let again = fx.act.create_deactivation_receipt().unwrap();
+    assert_eq!(again.jti, first.jti);
+    assert_ne!(again.request.nonce, first.request.nonce);
+    assert_eq!(again.created, NOW + 20 * 24 * 60 * 60);
+    assert_eq!(fx.act.create_deactivation_receipt().unwrap(), again);
+}
+
+#[test]
+fn a_pending_activation_is_never_reminted() {
+    // A bundle for its nonce may be in flight.
+    let fx = fixture();
+    let req = fx.request(RequestKind::Activate);
+    fx.set_now(NOW + 10 * 24 * 60 * 60);
+    assert_eq!(fx.act.pending_request().unwrap().unwrap().nonce, req.nonce);
+}

@@ -30,7 +30,8 @@
 //! 3. Payload decoded; `kind` is `activate` or `renew`; account, product and
 //!    fingerprint (constant-time) match the configuration.
 //! 4. The bundle's `jti` is not tombstoned ([`OfflineError::BundleRevoked`]); a
-//!    request is pending and younger than 30 days
+//!    request is pending, younger than 30 days and not made more than five
+//!    minutes ahead of the trusted time
 //!    ([`OfflineError::NoPendingRequest`]) and its kind, nonce and digest equal
 //!    the bundle's, compared in constant time, with the bundle issued no more
 //!    than five minutes before the request was made

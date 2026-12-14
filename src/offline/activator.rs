@@ -22,6 +22,12 @@ pub const MAX_OUTSTANDING_RECEIPTS: usize = 16;
 /// A pending request older than this is forgotten (the server's own freshness
 /// window for a request's `iat`).
 const PENDING_TTL_SECS: i64 = 30 * 24 * 60 * 60;
+/// A request made this far ahead of the trusted clock is not live (it was
+/// made while the clock ran ahead).
+const PENDING_FUTURE_SLACK_SECS: i64 = 300;
+/// A stored deactivation receipt older than this is made again when it is
+/// shown: the server refuses a request older than 30 days.
+const RECEIPT_REMINT_AFTER_SECS: i64 = 7 * 24 * 60 * 60;
 /// A bundle may carry an `iat` this far before its request was created
 /// (device clock against server clock).
 const PENDING_CLOCK_SLACK_SECS: i64 = 300;
@@ -68,6 +74,9 @@ pub struct DeactivationReceipt {
     pub jti: Uuid,
     /// The request to carry to the page.
     pub request: OfflineRequest,
+    /// When the request was made (Unix seconds, device clock). A receipt shown
+    /// again after seven days is made again, so this moves forward then.
+    pub created: i64,
 }
 
 /// Where an activator stands.
@@ -415,6 +424,12 @@ impl OfflineActivator {
         let now = self.cfg.clock.now_unix();
         let mut record = self.load()?.ok_or(OfflineError::StateMissing)?;
         let Some(installed) = record.installed.take() else {
+            if record.receipts.is_empty() {
+                return Err(OfflineError::StateMissing);
+            }
+            if self.remint_stale_receipts(&mut record, now)? {
+                self.save(record.clone())?;
+            }
             return record
                 .receipts
                 .last()
@@ -456,13 +471,49 @@ impl OfflineActivator {
     }
 
     /// Every deactivation receipt that has not been cleared yet, oldest first,
-    /// to show again.
+    /// to show again. A receipt older than seven days is made again first
+    /// (fresh nonce and time, the same bundle, stored): the server refuses a
+    /// request older than 30 days, so a receipt is never shown stale. Pending
+    /// activation and renewal requests are not re-made, a bundle for their nonce
+    /// may be on its way.
     pub fn pending_receipts(&self) -> Result<Vec<DeactivationReceipt>, OfflineError> {
         let _guard = self.guard();
-        Ok(self
-            .load()?
-            .map(|record| record.receipts.iter().map(|r| self.receipt_of(r)).collect())
-            .unwrap_or_default())
+        let now = self.cfg.clock.now_unix();
+        let Some(mut record) = self.load()? else {
+            return Ok(Vec::new());
+        };
+        if self.remint_stale_receipts(&mut record, now)? {
+            self.save(record.clone())?;
+        }
+        Ok(record.receipts.iter().map(|r| self.receipt_of(r)).collect())
+    }
+
+    /// Makes every receipt older than seven days again (fresh nonce and time,
+    /// same bundle, licence and machine). Returns whether any changed.
+    fn remint_stale_receipts(
+        &self,
+        record: &mut StateRecord,
+        now: i64,
+    ) -> Result<bool, OfflineError> {
+        let mut changed = false;
+        for receipt in &mut record.receipts {
+            if now.saturating_sub(receipt.created) <= RECEIPT_REMINT_AFTER_SECS {
+                continue;
+            }
+            let request = self.build(
+                RequestKind::Deactivate,
+                Some(receipt.license_id),
+                Some(receipt.machine_id),
+                &MachineInfo::default(),
+                now,
+            )?;
+            receipt.nonce = request.nonce;
+            receipt.digest = request.digest;
+            receipt.text = request.text;
+            receipt.created = now;
+            changed = true;
+        }
+        Ok(changed)
     }
 
     /// Whether any deactivation receipt is still waiting to be carried to the
@@ -579,6 +630,7 @@ impl OfflineActivator {
         DeactivationReceipt {
             jti: receipt.jti,
             request: self.rebuild(RequestKind::Deactivate, &receipt.text, &receipt.nonce),
+            created: receipt.created,
         }
     }
 
@@ -682,10 +734,12 @@ impl OfflineActivator {
     }
 }
 
-/// The pending request, unless it is older than [`PENDING_TTL_SECS`].
-fn live_pending(record: &StateRecord, now: i64) -> Option<&Pending> {
-    record
-        .pending
-        .as_ref()
-        .filter(|p| now.saturating_sub(p.created) <= PENDING_TTL_SECS)
+/// The pending request, unless it is older than [`PENDING_TTL_SECS`] or was
+/// made more than [`PENDING_FUTURE_SLACK_SECS`] ahead of the trusted time.
+fn live_pending(record: &StateRecord, system_now: i64) -> Option<&Pending> {
+    let trusted = system_now.max(record.high_water);
+    record.pending.as_ref().filter(|p| {
+        p.created <= trusted.saturating_add(PENDING_FUTURE_SLACK_SECS)
+            && trusted.saturating_sub(p.created) <= PENDING_TTL_SECS
+    })
 }

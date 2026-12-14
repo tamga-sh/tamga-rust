@@ -815,14 +815,17 @@ match status {
 let verified = activator.import_bundle(&std::fs::read_to_string("licence.tamga")?)?;
 ```
 
-`create_request` is idempotent: while a request of that kind is waiting for its
+A request made while the clock ran more than five minutes ahead is not live
+once the clock is right (it is replaced, not matched). `create_request` is idempotent: while a request of that kind is waiting for its
 bundle, the same request comes back (and `discard_pending()` drops it). A request
 expires after 30 days. `create_request(RequestKind::Renew, ..)` asks for a fresh
 bundle before the installed one expires, and `create_deactivation_receipt()`
 hands the seat back: it disables the licence on the device first, then returns
 the request to carry to the page. Receipts are kept in a list (at most 16, then
 `OFFLINE_RECEIPT_LIMIT`), shown again with `pending_receipts()` and removed with
-`clear_deactivation_receipt(jti)` once the page accepted them; an activation in
+`clear_deactivation_receipt(jti)` once the page accepted them (one shown again
+after seven days is made again with a fresh nonce and time, because the server
+refuses requests older than 30 days; `created` says when); an activation in
 between never overwrites one. While a bundle is installed, a new activation
 is refused (`OFFLINE_ALREADY_INSTALLED`): renew it, or deactivate it first. The methods are synchronous and hold a lock across
 file I/O: from async code use `spawn_blocking`. `verify_installed()` is not cached:
@@ -879,7 +882,10 @@ Also:
   other; run one activator per (account, product) per device.
 - A failing state write fails the call (`verify_installed` included) rather than
   continuing with weaker rollback protection.
-- A state file that no longer authenticates is `STATE_TAMPERED`. The only way
+- A state file that no longer authenticates is `STATE_TAMPERED`. Authentication
+  also fails when the licence key or fingerprint in the configuration is wrong
+  (a mis-set key looks exactly like damage), so check the configuration before
+  you let the recovery below run. The only way
   out short of deleting it is an `Activate` request, which starts from an empty
   record: that drops the high-water mark, the handed-back bundle ids and any
   outstanding deactivation receipt (free that seat in the console instead).
