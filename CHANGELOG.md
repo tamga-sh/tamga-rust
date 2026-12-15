@@ -2,6 +2,24 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.10.0](https://github.com/tamga-sh/tamga-rust/compare/v0.9.1...v0.10.0) - 2026-12-15
+
+### Bug Fixes
+
+- Offline activation G-INT follow-ups (A39-A45, A47) ([#88](https://github.com/tamga-sh/tamga-rust/pull/88)) (50f6be3)
+
+
+### Features
+
+- [**breaking**] Add offline activation (requests, bundles, sealed state, trusted time) ([#86](https://github.com/tamga-sh/tamga-rust/pull/86)) (79ade0c)
+
+
+### Testing
+
+- Sync the offline request vector with the per-kind iat bound (A41) ([#89](https://github.com/tamga-sh/tamga-rust/pull/89)) (fce6558)
+
+
+
 ## [0.9.1](https://github.com/tamga-sh/tamga-rust/compare/v0.9.0...v0.9.1) - 2026-12-11
 
 ### Bug Fixes
