@@ -110,7 +110,7 @@ fn every_valid_request_vector_is_built_byte_for_byte() {
             assert_eq!(decoded_members(&built.text), server_reads, "{name}");
         }
     }
-    assert!(exact == 9 && equivalent == 4, "{exact} / {equivalent}");
+    assert!(exact == 10 && equivalent == 4, "{exact} / {equivalent}");
 }
 
 #[test]
