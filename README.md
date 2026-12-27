@@ -448,13 +448,15 @@ too. `ping_heartbeat` without an identity behaves as before.
 scoped to the fingerprint, under a policy with `clone_response = RESTRICT`. This
 version decodes it as `ValidationCode::Unknown("CLONE_DETECTED")` (a new variant
 would be a breaking change). Deleting a `CONFIRMED` machine with a licence key is
-refused with `409 CLONE_STATUS_LOCKED`.
+refused with `409 CLONE_STATUS_LOCKED`, and the dead-heartbeat cull does not
+remove it either.
 
 **Replicas.** Give every replica its own record (a per-replica volume, such as a
 StatefulSet claim), so each is a machine of its own. Several processes may share
 one identity only through shared storage with a working lock, which keeps the
 sequence consistent: the backend's lock is held across each heartbeat (on a
-blocking thread; a sharer waits up to 10 s for the built-in backends). That needs
+blocking thread; a sharer of the directory form waits up to 120 s, one of a
+`MemoryStateBackend` up to 10 s). That needs
 a file system whose locks the sharing processes all see, or a `StateBackend`
 whose `lock` really excludes them. *Copies* of a record are what gets detected.
 

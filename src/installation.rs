@@ -170,6 +170,10 @@ impl BeatTurn {
 /// Pass `&identity` where [`crate::Client::activate_machine`] takes a
 /// fingerprint, and it sends
 /// `metadata.fingerprint = {"scheme":"tamga-install-v1","source":"installation-id"}`.
+///
+/// A sequenced heartbeat occupies one blocking-pool thread for as long as its
+/// request runs, so leave `max_blocking_threads` room for the DNS lookup that
+/// request needs.
 pub struct InstallationIdentity {
     id: Uuid,
     fingerprint: String,

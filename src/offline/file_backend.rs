@@ -15,6 +15,9 @@ const TEMP_SUFFIX: &str = ".tmp";
 const LOCK_SUFFIX: &str = ".lock";
 /// How long a writer waits for another process's lock.
 const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// The installation identity's lock is held across a heartbeat request, so a
+/// sharer has to outwait a slow one and its retries.
+const IDENTITY_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(25);
 #[cfg(windows)]
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
@@ -48,6 +51,7 @@ const RENAME_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis
 pub struct FileStateBackend {
     dir: PathBuf,
     path: PathBuf,
+    lock_wait: std::time::Duration,
 }
 
 impl FileStateBackend {
@@ -61,6 +65,7 @@ impl FileStateBackend {
         FileStateBackend {
             path: dir.join(FILE_NAME),
             dir,
+            lock_wait: LOCK_WAIT,
         }
     }
 
@@ -68,6 +73,7 @@ impl FileStateBackend {
     pub(crate) fn named(dir: impl AsRef<Path>, file_name: &str) -> Self {
         let mut backend = Self::in_dir(dir);
         backend.path = backend.dir.join(file_name);
+        backend.lock_wait = IDENTITY_LOCK_WAIT;
         backend
     }
 
@@ -192,7 +198,7 @@ impl StateBackend for FileStateBackend {
     }
 
     fn lock(&self) -> std::io::Result<StateGuard<'_>> {
-        self.lock_within(LOCK_WAIT)
+        self.lock_within(self.lock_wait)
     }
 }
 
@@ -514,6 +520,14 @@ mod tests {
 
     const ACCOUNT: Uuid = Uuid::from_u128(4);
     const PRODUCT: Uuid = Uuid::from_u128(5);
+
+    #[test]
+    fn only_the_identity_record_waits_long_for_its_lock() {
+        let offline = FileStateBackend::in_dir("state");
+        let identity = FileStateBackend::named("state", "identity.bin");
+        assert_eq!(offline.lock_wait.as_secs(), 10);
+        assert_eq!(identity.lock_wait.as_secs(), 120);
+    }
 
     #[test]
     fn file_backend_round_trips_and_ignores_leftover_temp_files() {
