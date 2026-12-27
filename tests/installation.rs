@@ -333,3 +333,209 @@ async fn the_environment_header_is_sent_only_when_set() {
     assert_eq!(header(1), Some("sandbox".to_owned()));
     assert_eq!(header(2), None);
 }
+
+#[tokio::test]
+async fn every_sequence_status_is_typed() {
+    use HeartbeatSequenceStatus as S;
+    let server = MockServer::start().await;
+    let expected = [
+        ("DUPLICATE", S::Duplicate),
+        ("REGRESSED", S::Regressed),
+        ("UNKNOWN", S::Unknown),
+        ("RESET", S::Reset),
+    ];
+    for (wire, _) in &expected {
+        beats(&server, "s", wire).await;
+    }
+    let identity = InstallationIdentity::load_or_create(Shared::default()).unwrap();
+    let client = client(&server);
+
+    for (wire, status) in expected {
+        let beat = client
+            .ping_heartbeat_with_sequence(MACHINE, &identity)
+            .await
+            .unwrap();
+        assert_eq!(beat.status, Some(status), "{wire}");
+    }
+}
+
+#[tokio::test]
+async fn an_answer_without_a_sequence_keeps_the_stored_one() {
+    let server = MockServer::start().await;
+    beats(&server, "s1", "ENROLLED").await;
+    Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "data": machine() })),
+        )
+        .mount(&server)
+        .await;
+    let identity = InstallationIdentity::load_or_create(Shared::default()).unwrap();
+    let client = client(&server);
+
+    for _ in 0..3 {
+        client
+            .ping_heartbeat_with_sequence(MACHINE, &identity)
+            .await
+            .unwrap();
+    }
+
+    let sent = bodies(&server).await;
+    assert_eq!(sent[1]["meta"]["sequence"], "s1");
+    assert_eq!(sent[2]["meta"]["sequence"], "s1");
+}
+
+#[tokio::test]
+async fn a_refused_heartbeat_is_an_api_error_and_stores_nothing() {
+    let server = MockServer::start().await;
+    Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+    let backend = Shared::default();
+    let identity = InstallationIdentity::load_or_create(backend.again()).unwrap();
+    let before = backend.load().unwrap();
+
+    let err = client(&server)
+        .ping_heartbeat_with_sequence(MACHINE, &identity)
+        .await
+        .unwrap_err();
+
+    assert!(matches!(err, InstallationError::Api(_)), "{err}");
+    assert_eq!(backend.load().unwrap(), before);
+}
+
+#[tokio::test]
+async fn an_oversized_sequence_is_not_stored() {
+    let server = MockServer::start().await;
+    beats(&server, &"s".repeat(129), "OK").await;
+    let backend = Shared::default();
+    let identity = InstallationIdentity::load_or_create(backend.again()).unwrap();
+    let before = backend.load().unwrap();
+
+    let err = client(&server)
+        .ping_heartbeat_with_sequence(MACHINE, &identity)
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(err, InstallationError::SequenceNotStored { .. }),
+        "{err}"
+    );
+    assert_eq!(backend.load().unwrap(), before);
+}
+
+/// How a [`Faulty`] backend misbehaves once its fault is switched on.
+#[derive(Clone, Copy)]
+enum Fault {
+    LockFails,
+    LoadFails(std::io::ErrorKind),
+    LockPanics,
+    StorePanics,
+}
+
+#[derive(Default)]
+struct Faulty {
+    inner: MemoryStateBackend,
+    fault: std::sync::Arc<std::sync::Mutex<Option<Fault>>>,
+}
+
+impl Faulty {
+    fn fault(&self) -> Option<Fault> {
+        *self.fault.lock().unwrap()
+    }
+}
+
+impl StateBackend for Faulty {
+    fn load(&self) -> std::io::Result<Option<Vec<u8>>> {
+        match self.fault() {
+            Some(Fault::LoadFails(kind)) => Err(kind.into()),
+            _ => self.inner.load(),
+        }
+    }
+    fn store(&self, bytes: &[u8]) -> std::io::Result<()> {
+        assert!(
+            !matches!(self.fault(), Some(Fault::StorePanics)),
+            "store panics"
+        );
+        self.inner.store(bytes)
+    }
+    fn lock(&self) -> std::io::Result<StateGuard<'_>> {
+        match self.fault() {
+            Some(Fault::LockFails) => Err(std::io::Error::other("no locks here")),
+            Some(Fault::LockPanics) => panic!("lock panics"),
+            _ => self.inner.lock(),
+        }
+    }
+}
+
+/// The error of a heartbeat over a backend that turns faulty after enrolment.
+async fn beat_over(fault: Fault) -> (InstallationError, usize) {
+    let server = MockServer::start().await;
+    beats(&server, "s1", "ENROLLED").await;
+    let backend = Faulty::default();
+    let switch = backend.fault.clone();
+    let identity = InstallationIdentity::load_or_create(backend).unwrap();
+    *switch.lock().unwrap() = Some(fault);
+
+    let err = client(&server)
+        .ping_heartbeat_with_sequence(MACHINE, &identity)
+        .await
+        .unwrap_err();
+    (err, bodies(&server).await.len())
+}
+
+#[tokio::test]
+async fn a_record_that_cannot_be_read_sends_no_heartbeat() {
+    use std::io::ErrorKind;
+    for fault in [
+        Fault::LockFails,
+        Fault::LoadFails(ErrorKind::PermissionDenied),
+        Fault::LockPanics,
+    ] {
+        let (err, sent) = beat_over(fault).await;
+        assert!(matches!(err, InstallationError::Storage(_)), "{err}");
+        assert_eq!(sent, 0);
+    }
+    let (err, sent) = beat_over(Fault::LoadFails(ErrorKind::InvalidData)).await;
+    assert!(matches!(err, InstallationError::Corrupt), "{err}");
+    assert_eq!(sent, 0);
+}
+
+#[tokio::test]
+async fn a_store_that_panics_is_reported() {
+    let (err, sent) = beat_over(Fault::StorePanics).await;
+    assert!(
+        matches!(err, InstallationError::SequenceNotStored { .. }),
+        "{err}"
+    );
+    assert_eq!(sent, 1);
+}
+
+/// Accepts a write and keeps nothing.
+struct Forgetful;
+
+impl StateBackend for Forgetful {
+    fn load(&self) -> std::io::Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+    fn store(&self, _: &[u8]) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn lock(&self) -> std::io::Result<StateGuard<'_>> {
+        Ok(StateGuard::none())
+    }
+}
+
+#[test]
+fn a_backend_that_keeps_nothing_is_refused() {
+    let err = InstallationIdentity::load_or_create(Forgetful).unwrap_err();
+    assert!(matches!(err, InstallationError::Storage(_)), "{err}");
+}
+
+#[test]
+fn debug_shows_the_id_and_not_the_backend() {
+    let identity = InstallationIdentity::load_or_create(Shared::default()).unwrap();
+    let shown = format!("{identity:?}");
+    assert!(shown.contains(&identity.installation_id().to_string()));
+    assert!(!shown.contains("backend"));
+}

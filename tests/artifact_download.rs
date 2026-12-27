@@ -17,13 +17,8 @@ const SHA384_HEX: &str = "34fa35eeb1edebb567a2dce4c94248afc37d56ee85866043ec313a
 const SHA512_B64: &str =
     "5yw32HFXvndhf8t/WTo5qYDswzinhM2/c0PILt4PqcrgC+k2MaiPB0aidDh0rdFdB1+uCSJZ0Hu4E3S91WGU0Q";
 
-async fn run(
-    checksum: Option<&str>,
-    filesize: Option<i64>,
-    storage: ResponseTemplate,
-) -> (MockServer, Result<Vec<u8>, E>) {
-    let server = MockServer::start().await;
-    let url = format!("{}/blob?sig=secret", server.uri());
+/// Makes the API answer a download request with `url`.
+async fn hand_out(server: &MockServer, url: &str, checksum: Option<&str>, filesize: Option<i64>) {
     Mock::given(path(format!(
         "/v1/accounts/acc-123/artifacts/{ID}/actions/download"
     )))
@@ -35,8 +30,18 @@ async fn run(
             "created": "2026-01-01T00:00:00Z", "updated": "2026-01-01T00:00:00Z",
         }}
     })))
-    .mount(&server)
+    .mount(server)
     .await;
+}
+
+async fn run(
+    checksum: Option<&str>,
+    filesize: Option<i64>,
+    storage: ResponseTemplate,
+) -> (MockServer, Result<Vec<u8>, E>) {
+    let server = MockServer::start().await;
+    let url = format!("{}/blob?sig=secret", server.uri());
+    hand_out(&server, &url, checksum, filesize).await;
     Mock::given(path("/blob"))
         .respond_with(storage)
         .mount(&server)
@@ -88,7 +93,7 @@ async fn mismatches_are_typed() {
 #[tokio::test]
 async fn an_unverifiable_artifact_is_not_downloaded() {
     let sha1 = "c1dddf703c3efbba1b28a9e7b0f94d7382f625a9";
-    for checksum in [None, Some(sha1), Some("not a checksum")] {
+    for checksum in [None, Some(sha1), Some("not a checksum"), Some("abc")] {
         let (server, result) = run(checksum, Some(23), payload()).await;
         assert!(
             matches!(result, Err(E::ChecksumUnavailable)),
@@ -141,5 +146,88 @@ async fn the_file_appears_only_when_it_verifies() {
         let mode = std::fs::metadata(&target).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o750);
     }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+async fn download_from(url: &str) -> E {
+    let server = MockServer::start().await;
+    hand_out(&server, url, Some(SHA256_HEX), Some(23)).await;
+    client(&server)
+        .download_artifact_to(ID, None, &mut Vec::new())
+        .await
+        .unwrap_err()
+}
+
+#[tokio::test]
+async fn only_http_urls_are_fetched() {
+    let err = download_from("ftp://storage.example.test/blob").await;
+    assert!(
+        matches!(&err, E::UnsupportedRedirectScheme { scheme } if scheme == "ftp"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn an_unreachable_storage_host_is_a_fetch_error_without_the_signature() {
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/blob?sig=secret", closed.local_addr().unwrap());
+    drop(closed);
+
+    let err = download_from(&url).await;
+
+    assert!(matches!(err, E::Fetch(_)), "{err}");
+    assert!(!format!("{err:?}").contains("secret"), "{err:?}");
+}
+
+#[tokio::test]
+async fn a_body_cut_short_is_a_fetch_error() {
+    use std::io::{Read as _, Write as _};
+    let storage = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/blob?sig=secret", storage.local_addr().unwrap());
+    let served = std::thread::spawn(move || {
+        let (mut socket, _) = storage.accept().unwrap();
+        let _ = socket.read(&mut [0u8; 4096]).unwrap();
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 23\r\n\r\ntamga")
+            .unwrap();
+    });
+
+    let err = download_from(&url).await;
+
+    served.join().unwrap();
+    assert!(matches!(err, E::Fetch(_)), "{err}");
+    assert!(!format!("{err:?}").contains("secret"), "{err:?}");
+}
+
+#[tokio::test]
+async fn the_destination_decides_whether_the_file_can_land() {
+    let dir = std::env::temp_dir().join(format!("tamga-download-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(dir.join("taken")).unwrap();
+    let (server, _) = run(Some(SHA256_HEX), Some(23), payload()).await;
+    let client = client(&server);
+
+    let fresh = dir.join("new.bin");
+    client
+        .download_artifact_to_path(ID, None, &fresh)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&fresh).unwrap(), PAYLOAD);
+
+    let onto_directory = client
+        .download_artifact_to_path(ID, None, dir.join("taken"))
+        .await;
+    assert!(matches!(onto_directory, Err(E::Write(_))));
+
+    // A link to itself cannot be inspected, so it is not replaced blindly.
+    #[cfg(unix)]
+    {
+        let looped = dir.join("loop");
+        std::os::unix::fs::symlink(&looped, &looped).unwrap();
+        let result = client.download_artifact_to_path(ID, None, &looped).await;
+        assert!(matches!(result, Err(E::Write(_))));
+    }
+
+    let left = std::fs::read_dir(&dir).unwrap().count();
+    assert_eq!(left, if cfg!(unix) { 3 } else { 2 });
     std::fs::remove_dir_all(dir).unwrap();
 }

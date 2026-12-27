@@ -142,7 +142,7 @@ struct Record {
 /// leaves the stored sequence as it was.
 pub(crate) struct BeatTurn {
     next: oneshot::Sender<String>,
-    task: JoinHandle<Result<(), InstallationError>>,
+    task: JoinHandle<std::io::Result<()>>,
 }
 
 impl BeatTurn {
@@ -154,14 +154,10 @@ impl BeatTurn {
                 "the server returned an unusable heartbeat sequence",
             ));
         }
-        // A failed send means the task is gone; joining it says why.
-        let sent = self.next.send(sequence);
-        match self.task.await.map_err(std::io::Error::other)? {
-            Ok(()) if sent.is_ok() => Ok(()),
-            Ok(()) => Err(std::io::Error::other("the sequence was not stored")),
-            Err(InstallationError::Storage(err)) => Err(err),
-            Err(err) => Err(std::io::Error::other(err)),
-        }
+        // The task waits for this until `next` is dropped, so a failed send
+        // means it panicked, which joining it reports.
+        let _ = self.next.send(sequence);
+        self.task.await.map_err(std::io::Error::other)?
     }
 }
 
@@ -262,17 +258,27 @@ impl InstallationIdentity {
     ) -> Result<(Option<String>, BeatTurn), InstallationError> {
         let backend = Arc::clone(&self.backend);
         let id = self.id;
-        let (current_tx, current_rx) = oneshot::channel();
+        let (current_tx, current_rx) =
+            oneshot::channel::<Result<Option<String>, InstallationError>>();
         let (next_tx, next_rx) = oneshot::channel::<String>();
-        let task = tokio::task::spawn_blocking(move || {
-            let _guard = backend.lock().map_err(InstallationError::Storage)?;
-            let current = load(backend.as_ref())?
+        let task = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            let read = backend
+                .lock()
+                .map_err(InstallationError::Storage)
+                .and_then(|guard| Ok((guard, load(backend.as_ref())?)));
+            let (_guard, record) = match read {
+                Ok(read) => read,
+                Err(err) => {
+                    // Nobody listening means the caller has gone.
+                    let _ = current_tx.send(Err(err));
+                    return Ok(());
+                }
+            };
+            let current = record
                 .filter(|r| r.installation_id == id && r.machine_id == Some(machine_id))
                 .and_then(|r| r.sequence);
-            if current_tx.send(current).is_err() {
-                return Ok(());
-            }
-            // A dropped sender means there is nothing to store.
+            // A caller that has gone also dropped `next_tx`, which ends the wait.
+            let _ = current_tx.send(Ok(current));
             let Ok(sequence) = next_rx.blocking_recv() else {
                 return Ok(());
             };
@@ -282,25 +288,19 @@ impl InstallationIdentity {
                 machine_id: Some(machine_id),
                 sequence: Some(sequence),
             };
-            store(backend.as_ref(), &record).map_err(InstallationError::Storage)
+            store(backend.as_ref(), &record)
         });
-        match current_rx.await {
-            Ok(current) => Ok((
-                current,
-                BeatTurn {
-                    next: next_tx,
-                    task,
-                },
-            )),
-            // The task ended before answering: it says why.
-            Err(_) => Err(match task.await {
-                Ok(Err(err)) => err,
-                Ok(Ok(())) => InstallationError::Storage(std::io::Error::other(
-                    "the state backend gave no answer",
-                )),
-                Err(join) => InstallationError::Storage(std::io::Error::other(join)),
-            }),
-        }
+        // Only a panicking backend drops the channel unanswered.
+        let current = current_rx
+            .await
+            .map_err(|closed| InstallationError::Storage(std::io::Error::other(closed)))??;
+        Ok((
+            current,
+            BeatTurn {
+                next: next_tx,
+                task,
+            },
+        ))
     }
 
     pub(crate) async fn ping_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
@@ -354,10 +354,8 @@ pub(crate) fn boot_nonce() -> Result<String, InstallationError> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let pid = std::process::id();
-    if let Some((owner, nonce)) = held.as_ref() {
-        if *owner == pid {
-            return Ok(nonce.clone());
-        }
+    if let Some((_, nonce)) = held.as_ref().filter(|(owner, _)| *owner == pid) {
+        return Ok(nonce.clone());
     }
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|_| InstallationError::Rng)?;
