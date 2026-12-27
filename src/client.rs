@@ -582,11 +582,13 @@ impl Client {
             data: T,
         }
 
-        let mut builder = self
-            .request(method.clone(), path, otp)
-            .header(reqwest::header::CONTENT_TYPE, "application/vnd.api+json");
+        let mut builder = self.request(method.clone(), path, otp);
+        // Only with a body: the server parses an optional one that claims to
+        // be JSON, and refuses an empty one.
         if let Some(body) = body {
-            builder = builder.json(&body);
+            builder = builder
+                .header(reqwest::header::CONTENT_TYPE, "application/vnd.api+json")
+                .json(&body);
         }
         let response = self.send_with_retry(builder, &method, path).await?;
         if !response.status().is_success() {
@@ -616,11 +618,13 @@ impl Client {
             meta: M,
         }
 
-        let mut builder = self
-            .request(method.clone(), path, otp)
-            .header(reqwest::header::CONTENT_TYPE, "application/vnd.api+json");
+        let mut builder = self.request(method.clone(), path, otp);
+        // Only with a body: the server parses an optional one that claims to
+        // be JSON, and refuses an empty one.
         if let Some(body) = body {
-            builder = builder.json(&body);
+            builder = builder
+                .header(reqwest::header::CONTENT_TYPE, "application/vnd.api+json")
+                .json(&body);
         }
         let response = self.send_with_retry(builder, &method, path).await?;
         if !response.status().is_success() {

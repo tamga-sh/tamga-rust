@@ -499,6 +499,10 @@ needs a running server, is ignored in a plain `cargo test`, and fails unless all
 of `TAMGA_TEST_URL`, `TAMGA_TEST_ACCOUNT` and `TAMGA_TEST_LICENSE_KEY` (a licence
 with a free machine seat) are set.
 
+The licence's policy must allow licence-key authentication
+(`authentication_strategy` `LICENSE` or `MIXED`); the server's default, `TOKEN`,
+answers `401 LICENSE_NOT_ALLOWED`.
+
 ## Secure integration checklist
 
 One account has **one** signing key set, shared by every product on it. A
