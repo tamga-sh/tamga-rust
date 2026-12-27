@@ -115,25 +115,6 @@ impl<'de> serde::Deserialize<'de> for EntitlementKind {
     }
 }
 
-#[cfg(test)]
-mod entitlement_kind_tests {
-    use super::*;
-
-    #[test]
-    fn deserializes_both_known_wire_strings() {
-        let flag: EntitlementKind = serde_json::from_str("\"flag\"").unwrap();
-        assert_eq!(flag, EntitlementKind::Flag);
-        let meter: EntitlementKind = serde_json::from_str("\"meter\"").unwrap();
-        assert_eq!(meter, EntitlementKind::Meter);
-    }
-
-    #[test]
-    fn deserializes_unknown_value_to_unknown_variant() {
-        let parsed: EntitlementKind = serde_json::from_str("\"future_kind\"").unwrap();
-        assert_eq!(parsed, EntitlementKind::Unknown("future_kind".to_string()));
-    }
-}
-
 /// One row of `GET /licenses/{id}/entitlements` — an
 /// [`EntitlementResource`] plus the licence-scoped `inherited` flag the
 /// shared resource type has no field for.
@@ -214,4 +195,23 @@ pub struct LicenseEntitlementAttributes {
     /// this field today.
     #[serde(default)]
     pub current_value: i32,
+}
+
+#[cfg(test)]
+mod entitlement_kind_tests {
+    use super::*;
+
+    #[test]
+    fn deserializes_both_known_wire_strings() {
+        let flag: EntitlementKind = serde_json::from_str("\"flag\"").unwrap();
+        assert_eq!(flag, EntitlementKind::Flag);
+        let meter: EntitlementKind = serde_json::from_str("\"meter\"").unwrap();
+        assert_eq!(meter, EntitlementKind::Meter);
+    }
+
+    #[test]
+    fn deserializes_unknown_value_to_unknown_variant() {
+        let parsed: EntitlementKind = serde_json::from_str("\"future_kind\"").unwrap();
+        assert_eq!(parsed, EntitlementKind::Unknown("future_kind".to_string()));
+    }
 }
