@@ -4,8 +4,9 @@
 //! A random id is generated once per installation and kept, together with the
 //! latest heartbeat sequence, in one record behind the offline activator's
 //! [`StateBackend`]. Because both live in that record, a copied data directory
-//! carries both, and the server notices two installations presenting the same
-//! sequence. The boot nonce is the opposite: it belongs to the running process
+//! carries both, and the server notices the copies presenting values the other
+//! has used up. Processes sharing one record take turns under the backend's
+//! lock, which is held across a heartbeat. The boot nonce is the opposite: it belongs to the running process
 //! and is never stored.
 //!
 //! ```no_run
@@ -24,9 +25,12 @@
 //! ```
 
 use std::path::Path;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::fingerprint::FingerprintInput;
@@ -134,6 +138,33 @@ struct Record {
     sequence: Option<String>,
 }
 
+/// The locked record of one heartbeat. Dropping it releases the lock and
+/// leaves the stored sequence as it was.
+pub(crate) struct BeatTurn {
+    next: oneshot::Sender<String>,
+    task: JoinHandle<Result<(), InstallationError>>,
+}
+
+impl BeatTurn {
+    /// Stores the sequence the server answered, then releases the lock.
+    pub(crate) async fn store(self, sequence: String) -> std::io::Result<()> {
+        if sequence.len() > SEQUENCE_MAX {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the server returned an unusable heartbeat sequence",
+            ));
+        }
+        // A failed send means the task is gone; joining it says why.
+        let sent = self.next.send(sequence);
+        match self.task.await.map_err(std::io::Error::other)? {
+            Ok(()) if sent.is_ok() => Ok(()),
+            Ok(()) => Err(std::io::Error::other("the sequence was not stored")),
+            Err(InstallationError::Storage(err)) => Err(err),
+            Err(err) => Err(std::io::Error::other(err)),
+        }
+    }
+}
+
 /// A persistent installation id and the fingerprint derived from it.
 ///
 /// Pass `&identity` where [`crate::Client::activate_machine`] takes a
@@ -142,7 +173,7 @@ struct Record {
 pub struct InstallationIdentity {
     id: Uuid,
     fingerprint: String,
-    backend: Box<dyn StateBackend>,
+    backend: Arc<dyn StateBackend>,
     /// Held across a heartbeat: two concurrent ones would present one value.
     ping: tokio::sync::Mutex<()>,
 }
@@ -151,6 +182,9 @@ impl InstallationIdentity {
     /// Loads the identity from `backend`, or creates and stores one when
     /// nothing is stored. Give it a record of its own, never the offline
     /// activator's.
+    ///
+    /// This blocks on the backend's lock and I/O; from async code, call it
+    /// through `tokio::task::spawn_blocking`.
     ///
     /// # Errors
     ///
@@ -173,14 +207,22 @@ impl InstallationIdentity {
                         sequence: None,
                     };
                     store(&backend, &record).map_err(InstallationError::Storage)?;
-                    id
+                    // A backend whose lock excludes nobody: adopt whatever is
+                    // stored now, another process's id if it wrote later.
+                    load(&backend)?
+                        .ok_or_else(|| {
+                            InstallationError::Storage(std::io::Error::other(
+                                "the state backend did not keep the installation identity",
+                            ))
+                        })?
+                        .installation_id
                 }
             }
         };
         Ok(Self {
             id,
             fingerprint: installation_fingerprint(id),
-            backend: Box::new(backend),
+            backend: Arc::new(backend),
             ping: tokio::sync::Mutex::new(()),
         })
     }
@@ -207,34 +249,54 @@ impl InstallationIdentity {
         &self.fingerprint
     }
 
-    /// The sequence to present for `machine_id`, if one is stored.
-    pub(crate) fn sequence_for(
+    /// Locks the record and reads the sequence to present for `machine_id`.
+    /// Both happen on a blocking thread, which keeps the lock until the returned
+    /// turn is stored or dropped, so processes sharing the record take turns.
+    pub(crate) async fn begin_beat(
         &self,
         machine_id: Uuid,
-    ) -> Result<Option<String>, InstallationError> {
-        let record = load(self.backend.as_ref())?;
-        Ok(record
-            .filter(|r| r.installation_id == self.id && r.machine_id == Some(machine_id))
-            .and_then(|r| r.sequence))
-    }
-
-    pub(crate) fn store_sequence(&self, machine_id: Uuid, sequence: &str) -> std::io::Result<()> {
-        if sequence.len() > SEQUENCE_MAX {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "the server returned an unusable heartbeat sequence",
-            ));
-        }
-        let _guard = self.backend.lock()?;
-        store(
-            self.backend.as_ref(),
-            &Record {
+    ) -> Result<(Option<String>, BeatTurn), InstallationError> {
+        let backend = Arc::clone(&self.backend);
+        let id = self.id;
+        let (current_tx, current_rx) = oneshot::channel();
+        let (next_tx, next_rx) = oneshot::channel::<String>();
+        let task = tokio::task::spawn_blocking(move || {
+            let _guard = backend.lock().map_err(InstallationError::Storage)?;
+            let current = load(backend.as_ref())?
+                .filter(|r| r.installation_id == id && r.machine_id == Some(machine_id))
+                .and_then(|r| r.sequence);
+            if current_tx.send(current).is_err() {
+                return Ok(());
+            }
+            // A dropped sender means there is nothing to store.
+            let Ok(sequence) = next_rx.blocking_recv() else {
+                return Ok(());
+            };
+            let record = Record {
                 v: 1,
-                installation_id: self.id,
+                installation_id: id,
                 machine_id: Some(machine_id),
-                sequence: Some(sequence.to_owned()),
-            },
-        )
+                sequence: Some(sequence),
+            };
+            store(backend.as_ref(), &record).map_err(InstallationError::Storage)
+        });
+        match current_rx.await {
+            Ok(current) => Ok((
+                current,
+                BeatTurn {
+                    next: next_tx,
+                    task,
+                },
+            )),
+            // The task ended before answering: it says why.
+            Err(_) => Err(match task.await {
+                Ok(Err(err)) => err,
+                Ok(Ok(())) => InstallationError::Storage(std::io::Error::other(
+                    "the state backend gave no answer",
+                )),
+                Err(join) => InstallationError::Storage(std::io::Error::other(join)),
+            }),
+        }
     }
 
     pub(crate) async fn ping_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {

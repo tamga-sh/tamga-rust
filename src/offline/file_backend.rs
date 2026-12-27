@@ -327,8 +327,19 @@ impl FileStateBackend {
                 }
             }
         }
-        // Dropping the file closes it, which releases the lock.
-        Ok(StateGuard::new(file))
+        Ok(StateGuard::new(LockedFile(file)))
+    }
+}
+
+/// Unlocks on drop. Closing alone is not enough: a child being spawned holds a
+/// duplicate of the descriptor until it execs, and the lock would live that long.
+struct LockedFile(std::fs::File);
+
+impl Drop for LockedFile {
+    fn drop(&mut self) {
+        // Nothing can be reported from here, and closing the file still
+        // releases the lock.
+        let _ = self.0.unlock();
     }
 }
 

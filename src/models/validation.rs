@@ -372,6 +372,16 @@ mod tests {
         );
     }
 
+    /// Pinned: naming this code as a variant would be a breaking change.
+    #[test]
+    fn clone_detected_decodes_as_unknown() {
+        let parsed: ValidationCode = serde_json::from_str("\"CLONE_DETECTED\"").unwrap();
+        assert_eq!(
+            parsed,
+            ValidationCode::Unknown("CLONE_DETECTED".to_string())
+        );
+    }
+
     #[test]
     fn too_many_uses_is_retired_and_falls_back_to_unknown() {
         // The retired global `licenses.uses`/`max_uses` counter this code

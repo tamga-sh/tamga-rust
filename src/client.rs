@@ -1337,8 +1337,9 @@ impl Client {
         }
 
         let _turn = identity.ping_lock().await;
+        let (sequence, turn) = identity.begin_beat(machine_id).await?;
         let body = serde_json::json!({ "meta": {
-            "sequence": identity.sequence_for(machine_id)?,
+            "sequence": sequence,
             "boot": crate::installation::boot_nonce()?,
         }});
         let method = reqwest::Method::POST;
@@ -1359,7 +1360,7 @@ impl Client {
         };
         // A server without sequences answers none: keep what is stored.
         if let Some(sequence) = meta.sequence {
-            if let Err(source) = identity.store_sequence(machine_id, &sequence) {
+            if let Err(source) = turn.store(sequence).await {
                 return Err(crate::installation::InstallationError::SequenceNotStored {
                     heartbeat: Box::new(heartbeat),
                     source,
@@ -3039,6 +3040,7 @@ impl Client {
         let artifact = self
             .download_artifact_to(artifact_id, ttl, &mut file)
             .await?;
+        download::TempFile::keep_mode(&file, path).map_err(E::Write)?;
         file.sync_all().map_err(E::Write)?;
         drop(file);
         temp.persist(path).map_err(E::Write)?;

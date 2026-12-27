@@ -114,6 +114,11 @@ async fn the_file_appears_only_when_it_verifies() {
     std::fs::create_dir_all(&dir).unwrap();
     let target = dir.join("app.bin");
     std::fs::write(&target, "previous").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o750)).unwrap();
+    }
 
     let (bad, _) = run(Some(SHA256_HEX), Some(23), ResponseTemplate::new(200)).await;
     let result = client(&bad)
@@ -130,5 +135,11 @@ async fn the_file_appears_only_when_it_verifies() {
         .unwrap();
     assert_eq!(std::fs::read(&target).unwrap(), PAYLOAD);
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o750);
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }

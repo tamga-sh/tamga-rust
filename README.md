@@ -434,18 +434,32 @@ To keep the record in your database instead, implement
 with a record of its own.
 
 **The heartbeat sequence.** Each sequenced heartbeat presents the value the
-previous answer returned, with a nonce that is random per process and never
-stored. The new value is persisted before the call returns. Two installations
-running from a copy of the same record soon present values the other has used
-up, and the server flags the machine (`SUSPECTED` or `CONFIRMED`; the
-validation code `CLONE_DETECTED`, decoded as `ValidationCode::Unknown`, only
-when the policy restricts clones). `beat.status` says what the server made of
-the call. Restoring a backup can raise a flag too. `ping_heartbeat` without an
-identity behaves as before.
+previous answer returned, with a boot nonce that is random per process and never
+stored. The new value is persisted before the call returns. A clone is detected
+by *conflicts*: a value that was already used (`DUPLICATE`) or an older one
+(`REGRESSED`), presented by a process other than the one that advanced it.
+Different processes taking turns is not a conflict. The first conflict makes the
+machine `SUSPECTED`, sustained conflicts make it `CONFIRMED`, and `SUSPECTED`
+clears by itself after the policy's grace period without new ones. `beat.status`
+says what the server made of the call. Restoring a backup can raise a conflict
+too. `ping_heartbeat` without an identity behaves as before.
 
-**Replicas.** Every replica that runs at the same time is a machine of its own
-and needs its own record — a per-replica volume, such as a StatefulSet claim.
-Replicas sharing one record are what a clone looks like.
+**What a detected clone does.** `CLONE_DETECTED` appears only on a validation
+scoped to the fingerprint, under a policy with `clone_response = RESTRICT`. This
+version decodes it as `ValidationCode::Unknown("CLONE_DETECTED")` (a new variant
+would be a breaking change). Deleting a `CONFIRMED` machine with a licence key is
+refused with `409 CLONE_STATUS_LOCKED`.
+
+**Replicas.** Give every replica its own record (a per-replica volume, such as a
+StatefulSet claim), so each is a machine of its own. Several processes may share
+one identity only through shared storage with a working lock, which keeps the
+sequence consistent: the backend's lock is held across each heartbeat (on a
+blocking thread; a sharer waits up to 10 s for the built-in backends). That needs
+a file system whose locks the sharing processes all see, or a `StateBackend`
+whose `lock` really excludes them. *Copies* of a record are what gets detected.
+
+`load_or_create` and `in_directory` block on the lock and the file; from async
+code call them through `tokio::task::spawn_blocking`.
 
 **Without persistent storage: a lease.** Use
 `InstallationIdentity::load_or_create(MemoryStateBackend::new())`, so each
@@ -477,10 +491,10 @@ every account request. A CE server answers `402 EE_REQUIRED`.
 
 ## Live server tests
 
-`cargo test --test live_installation -- --nocapture` activates a machine with an
+`cargo test --test live_installation -- --ignored` activates a machine with an
 installation identity, sends two sequenced heartbeats and deactivates it. It
-needs a running server and does nothing (and still reports `ok`) unless all of
-`TAMGA_TEST_URL`, `TAMGA_TEST_ACCOUNT` and `TAMGA_TEST_LICENSE_KEY` (a licence
+needs a running server, is ignored in a plain `cargo test`, and fails unless all
+of `TAMGA_TEST_URL`, `TAMGA_TEST_ACCOUNT` and `TAMGA_TEST_LICENSE_KEY` (a licence
 with a free machine seat) are set.
 
 ## Secure integration checklist

@@ -191,6 +191,95 @@ async fn the_heartbeat_sends_and_stores_the_sequence() {
 }
 
 #[tokio::test]
+async fn the_record_stays_locked_until_the_new_sequence_is_stored() {
+    let server = MockServer::start().await;
+    Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_millis(500))
+                .set_body_json(serde_json::json!({
+                    "data": machine(),
+                    "meta": { "sequence": "s1", "sequence_status": "ENROLLED" },
+                })),
+        )
+        .mount(&server)
+        .await;
+    let backend = Shared::default();
+    let identity = InstallationIdentity::load_or_create(backend.again()).unwrap();
+    let client = client(&server);
+
+    let beat = client.ping_heartbeat_with_sequence(MACHINE, &identity);
+    // Another process sharing the record, arriving while the request is out.
+    let sharer = async {
+        while server.received_requests().await.unwrap().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let other = backend.again();
+        tokio::task::spawn_blocking(move || {
+            let _guard = other.lock().unwrap();
+            other.load().unwrap().unwrap()
+        })
+        .await
+        .unwrap()
+    };
+    let (beat, seen) = tokio::join!(beat, sharer);
+
+    beat.unwrap();
+    let record: serde_json::Value = serde_json::from_slice(&seen).unwrap();
+    assert_eq!(record["sequence"], "s1");
+}
+
+#[tokio::test]
+async fn an_abandoned_heartbeat_releases_the_record() {
+    let server = MockServer::start().await;
+    Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(30)))
+        .mount(&server)
+        .await;
+    let backend = Shared::default();
+    let identity = InstallationIdentity::load_or_create(backend.again()).unwrap();
+    let client = client(&server);
+
+    let abandoned = tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        client.ping_heartbeat_with_sequence(MACHINE, &identity),
+    )
+    .await;
+
+    assert!(abandoned.is_err());
+    let other = backend.again();
+    tokio::task::spawn_blocking(move || drop(other.lock().unwrap()))
+        .await
+        .unwrap();
+}
+
+/// Its record is overwritten just after this process stored one.
+#[derive(Default)]
+struct Raced(MemoryStateBackend);
+
+impl StateBackend for Raced {
+    fn load(&self) -> std::io::Result<Option<Vec<u8>>> {
+        self.0.load()
+    }
+    fn store(&self, _: &[u8]) -> std::io::Result<()> {
+        self.0
+            .store(br#"{"v":1,"installation_id":"2f1e4c9a-7b3d-4e8f-9a41-5b6c7d8e9f00"}"#)
+    }
+    fn lock(&self) -> std::io::Result<StateGuard<'_>> {
+        Ok(StateGuard::none())
+    }
+}
+
+#[test]
+fn an_identity_lost_to_a_concurrent_create_is_adopted() {
+    let identity = InstallationIdentity::load_or_create(Raced::default()).unwrap();
+    assert_eq!(
+        identity.installation_id().to_string(),
+        "2f1e4c9a-7b3d-4e8f-9a41-5b6c7d8e9f00"
+    );
+}
+
+#[tokio::test]
 async fn a_sequence_that_cannot_be_stored_is_reported_with_the_answer() {
     let server = MockServer::start().await;
     beats(&server, "s1", "ENROLLED").await;

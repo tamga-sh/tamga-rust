@@ -93,6 +93,27 @@ impl TempFile {
         ))
     }
 
+    /// Gives `file` the permission bits (an executable bit, say) of the file
+    /// at `destination` that it is about to replace.
+    pub(super) fn keep_mode(file: &std::fs::File, destination: &Path) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            match std::fs::metadata(destination) {
+                Ok(existing) if existing.is_file() => {
+                    let mode = existing.permissions().mode() & 0o777;
+                    file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (file, destination);
+        Ok(())
+    }
+
     pub(super) fn persist(mut self, destination: &Path) -> std::io::Result<()> {
         std::fs::rename(&self.path, destination)?;
         self.persisted = true;

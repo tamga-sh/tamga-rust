@@ -1,8 +1,8 @@
 //! The integration group against a real server: activate with an installation
-//! identity, two sequenced heartbeats, deactivate. It runs only when
-//! `TAMGA_TEST_URL`, `TAMGA_TEST_ACCOUNT` and `TAMGA_TEST_LICENSE_KEY` are all
-//! set, and then activates a new machine on that licence and deletes it again.
-//! Without them the test does nothing and says so.
+//! identity, two sequenced heartbeats, deactivate. It is ignored by default;
+//! run with `-- --ignored` it needs `TAMGA_TEST_URL`, `TAMGA_TEST_ACCOUNT` and
+//! `TAMGA_TEST_LICENSE_KEY`, activates a new machine on that licence and
+//! deletes it again.
 
 use tamga::installation::{HeartbeatSequenceStatus, InstallationIdentity};
 use tamga::offline::MemoryStateBackend;
@@ -10,18 +10,17 @@ use tamga::transport::AuthTransport;
 use tamga::{Client, ClientConfig};
 
 #[tokio::test]
+#[ignore = "needs a live server"]
 async fn activate_beat_twice_deactivate() {
-    let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
-    let (Some(url), Some(account), Some(key)) = (
-        var("TAMGA_TEST_URL"),
-        var("TAMGA_TEST_ACCOUNT"),
-        var("TAMGA_TEST_LICENSE_KEY"),
-    ) else {
-        eprintln!(
-            "live group not run: set TAMGA_TEST_URL, TAMGA_TEST_ACCOUNT and TAMGA_TEST_LICENSE_KEY"
-        );
-        return;
+    let var = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| panic!("{name} must be set to run the live group"))
     };
+    let url = var("TAMGA_TEST_URL");
+    let account = var("TAMGA_TEST_ACCOUNT");
+    let key = var("TAMGA_TEST_LICENSE_KEY");
     let config = ClientConfig::builder(account, url)
         .auth(AuthTransport::License(key.clone()))
         .build();
