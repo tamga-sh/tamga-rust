@@ -220,9 +220,9 @@ client
 
 **Custom fingerprint** (`tamga::fingerprint::compute`). You choose the
 components yourself and pass the resulting string to `activate_machine`. Use it
-where the machine has no stable hardware identity of its own: containers and
-Kubernetes (use a deployment id), auto-scaled fleets, CI runners, and per-user
-licensing. A hardware read inside a container sees the host's SMBIOS, or
+where the machine has no stable hardware identity of its own: auto-scaled
+fleets, CI runners and per-user licensing (for containers see "Licensing in
+containers"). A hardware read inside a container sees the host's SMBIOS, or
 nothing, and would give every container on a host one seat.
 
 Either way, activation writes a descriptor to the machine's
@@ -405,6 +405,83 @@ Run the bundled example to see what a machine yields:
 ```bash
 cargo run --example machine_fingerprint -- <account-uuid>
 ```
+
+## Licensing in containers
+
+A container has no usable hardware identifier: what it exposes changes on every
+redeploy, or is the same in every copy of an image. Pick by whether anything
+survives a redeploy.
+
+**With persistent storage: an installation identity.** A random id, generated
+once, kept where the application's data is:
+
+```rust,ignore
+use tamga::installation::InstallationIdentity;
+
+let identity = InstallationIdentity::in_directory("/var/lib/myapp/tamga")?;
+client
+    .activate_machine(license_id, &identity, Default::default(), None, true)
+    .await?;
+// On a restart the machine already exists:
+// client.find_machine_by_fingerprint(license_id, identity.fingerprint())
+
+// every third of the heartbeat window
+let beat = client.ping_heartbeat_with_sequence(machine_id, &identity).await?;
+```
+
+To keep the record in your database instead, implement
+`tamga::offline::StateBackend` and use `InstallationIdentity::load_or_create`,
+with a record of its own.
+
+**The heartbeat sequence.** Each sequenced heartbeat presents the value the
+previous answer returned, with a nonce that is random per process and never
+stored. The new value is persisted before the call returns. Two installations
+running from a copy of the same record soon present values the other has used
+up, and the server flags the machine (`SUSPECTED` or `CONFIRMED`; the
+validation code `CLONE_DETECTED`, decoded as `ValidationCode::Unknown`, only
+when the policy restricts clones). `beat.status` says what the server made of
+the call. Restoring a backup can raise a flag too. `ping_heartbeat` without an
+identity behaves as before.
+
+**Replicas.** Every replica that runs at the same time is a machine of its own
+and needs its own record — a per-replica volume, such as a StatefulSet claim.
+Replicas sharing one record are what a clone looks like.
+
+**Without persistent storage: a lease.** Use
+`InstallationIdentity::load_or_create(MemoryStateBackend::new())`, so each
+process start is a new identity, and a policy that requires heartbeats and
+deactivates dead machines (`require_heartbeat`, `DEACTIVATE_DEAD`). The
+licence's machine limit then caps how many run at once; leave room in it for
+rolling deploys and call `delete_machine` on shutdown. A lease does not identify
+an installation: a copy is simply another seat.
+
+## Verified artifact downloads
+
+```rust,ignore
+client.download_artifact_to_path(artifact_id, None, "update.bin").await?;
+```
+
+The bytes are streamed to a temporary file beside the target and moved into
+place only when the recorded size and the SHA-256, SHA-384 or SHA-512 checksum
+match; otherwise the temporary file is removed and the call returns a typed
+`ArtifactDownloadError`. An artifact with no usable checksum is not downloaded.
+No credential or environment header reaches the presigned URL.
+`download_artifact_to` writes into any `std::io::Write`, which receives bytes
+**before** they are verified: discard them on any error. `download_artifact`
+(in memory) does not verify.
+
+## Environments (EE)
+
+`Client::new(config)?.with_environment("sandbox")` sends `Tamga-Environment` on
+every account request. A CE server answers `402 EE_REQUIRED`.
+
+## Live server tests
+
+`cargo test --test live_installation -- --nocapture` activates a machine with an
+installation identity, sends two sequenced heartbeats and deactivates it. It
+needs a running server and does nothing (and still reports `ok`) unless all of
+`TAMGA_TEST_URL`, `TAMGA_TEST_ACCOUNT` and `TAMGA_TEST_LICENSE_KEY` (a licence
+with a free machine seat) are set.
 
 ## Secure integration checklist
 

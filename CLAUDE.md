@@ -320,8 +320,16 @@ exposed as `Client::check_for_upgrade` — see the first bullet for the trap in 
   always verified; a non-2xx is an ordinary API error. `quick_validate`'s flat body carries `ts` at
   the top level, not under `meta`. Contract: `tamga-api/docs/sdk.md` §2a; vectors (version 4) in
   `tests/fixtures/ml-dsa/response-signature.json`.
-- **`Tamga-Environment` request header is not implemented server-side** (planned EE feature, no
-  read path yet). Don't add it to the request builder.
+- **`Tamga-Environment` is opt-in per client** (`Client::with_environment`). It is an EE feature
+  (`402 EE_REQUIRED` on CE) added by `request_on`, so it reaches every account request and never the
+  presigned download or `/v1/health`.
+- **Verified downloads fail closed.** `download_artifact_to`/`_to_path` download nothing without a
+  SHA-256/384/512 checksum, use their own client (no total timeout, no redirects, no credential) and
+  report success only after size and digest match. `download_artifact` still buffers and does not
+  verify.
+- **Installation identity and heartbeat sequence** (`src/installation.rs`) share one record behind
+  the offline `StateBackend`. The sequence is sent only for the machine it was issued to; the boot
+  nonce is per process and never stored; a corrupt record is never replaced.
 - **`x-ratelimit-*` IS set — the old "CORS allowlist only" note was wrong.** The rate-limit
   middleware attaches all **four** headers (`limit`, `remaining`, `reset` and `window`) to the
   response it is about to return, on the throttled `429` and on the requests it lets through alike

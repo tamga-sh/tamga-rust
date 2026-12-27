@@ -45,8 +45,8 @@
 //! [`ResponseInfo::rate_limit`], and on the `response_info` field of
 //! [`crate::TamgaError::RateLimited`].
 //!
-//! Still deliberately **not** implemented: the `Tamga-Environment` request
-//! header (no server-side read path yet).
+//! The `Tamga-Environment` request header (EE environments) is opt-in per
+//! client: [`crate::Client::with_environment`].
 
 /// Auth transport variants matching the server's try-order — see the module
 /// doc comment for which header or query parameter each one produces.

@@ -1076,6 +1076,24 @@ pub enum ArtifactDownloadError {
     /// transport level (DNS, TLS, timeout, connection reset).
     #[error("failed to fetch the presigned URL: {0}")]
     Fetch(#[source] reqwest::Error),
+    /// The artifact has no SHA-256, SHA-384 or SHA-512 checksum, so a
+    /// download could not be verified. Nothing is downloaded.
+    #[error("the artifact has no SHA-256, SHA-384 or SHA-512 checksum")]
+    ChecksumUnavailable,
+    /// The downloaded bytes do not match the artifact's checksum.
+    #[error("the downloaded bytes do not match the artifact's checksum")]
+    ChecksumMismatch,
+    /// The download is shorter or longer than the artifact's recorded size.
+    #[error("the download is {received} bytes, the artifact {expected}")]
+    SizeMismatch {
+        /// The size the server recorded.
+        expected: u64,
+        /// The bytes received when the mismatch was noticed.
+        received: u64,
+    },
+    /// The destination could not be written.
+    #[error("failed to write the download: {0}")]
+    Write(#[source] std::io::Error),
     /// The storage host answered a non-success status.
     ///
     /// Most often `403` — a presigned URL is short-lived and this one had

@@ -99,9 +99,9 @@ impl FingerprintInput {
         }
     }
 
-    /// A detected fingerprint. Only the hardware module builds these.
-    #[cfg(feature = "hardware-fingerprint")]
-    pub(crate) fn detected(value: String, descriptor: Value) -> Self {
+    /// A fingerprint the SDK derived itself (hardware detection or an
+    /// installation identity), with its descriptor.
+    pub(crate) fn described(value: String, descriptor: Value) -> Self {
         Self { value, descriptor }
     }
 

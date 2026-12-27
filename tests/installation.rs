@@ -1,0 +1,246 @@
+//! The environment header, the installation identity and the sequenced
+//! heartbeat, asserted on the requests that reach a mock server.
+
+use tamga::installation::{
+    installation_fingerprint, HeartbeatSequenceStatus, InstallationError, InstallationIdentity,
+};
+use tamga::offline::{MemoryStateBackend, StateBackend, StateGuard};
+use tamga::transport::AuthTransport;
+use tamga::{Client, ClientConfig};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const MACHINE: uuid::Uuid = uuid::Uuid::from_u128(2);
+const OTHER_MACHINE: uuid::Uuid = uuid::Uuid::from_u128(3);
+const LICENSE: uuid::Uuid = uuid::Uuid::from_u128(1);
+
+fn client(server: &MockServer) -> Client {
+    let config = ClientConfig::builder("acc-123", server.uri())
+        .auth(AuthTransport::License("lic-abc".to_string()))
+        .build();
+    Client::new(config).unwrap()
+}
+
+fn machine() -> serde_json::Value {
+    serde_json::json!({
+        "type": "machines",
+        "id": MACHINE.to_string(),
+        "attributes": {
+            "fingerprint": "f",
+            "name": null, "ip": null, "hostname": null, "platform": null,
+            "cores": null, "memory": null, "disk": null,
+            "metadata": {},
+            "heartbeat_status": "ALIVE",
+            "next_heartbeat_at": null, "last_heartbeat_at": null,
+            "created": "2026-01-01T00:00:00Z", "updated": "2026-01-01T00:00:00Z",
+        }
+    })
+}
+
+async fn beats(server: &MockServer, sequence: &str, status: &str) {
+    Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": machine(),
+            "meta": { "sequence": sequence, "sequence_status": status },
+        })))
+        .up_to_n_times(1)
+        .mount(server)
+        .await;
+}
+
+async fn bodies(server: &MockServer) -> Vec<serde_json::Value> {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| serde_json::from_slice(&r.body).unwrap_or(serde_json::Value::Null))
+        .collect()
+}
+
+/// A backend that keeps its record in memory and can refuse to write.
+#[derive(Default)]
+struct Shared {
+    inner: std::sync::Arc<MemoryStateBackend>,
+    fail_store: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Shared {
+    fn again(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            fail_store: self.fail_store.clone(),
+        }
+    }
+}
+
+impl StateBackend for Shared {
+    fn load(&self) -> std::io::Result<Option<Vec<u8>>> {
+        self.inner.load()
+    }
+    fn store(&self, bytes: &[u8]) -> std::io::Result<()> {
+        if self.fail_store.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::Error::other("disk full"));
+        }
+        self.inner.store(bytes)
+    }
+    fn lock(&self) -> std::io::Result<StateGuard<'_>> {
+        self.inner.lock()
+    }
+}
+
+#[test]
+fn the_fingerprint_matches_the_shared_vector() {
+    let id = uuid::Uuid::parse_str("2f1e4c9a-7b3d-4e8f-9a41-5b6c7d8e9f00").unwrap();
+    assert_eq!(
+        installation_fingerprint(id),
+        "2b573eac3c2c555872209a38c5f52d28c0d74ec4d040e8a855039484e0b4b186"
+    );
+}
+
+#[test]
+fn the_identity_is_created_once_and_reloaded() {
+    let backend = Shared::default();
+    let first = InstallationIdentity::load_or_create(backend.again()).unwrap();
+    let second = InstallationIdentity::load_or_create(backend.again()).unwrap();
+    assert_eq!(first.installation_id(), second.installation_id());
+    assert_eq!(first.installation_id().get_version_num(), 4);
+    assert_eq!(
+        first.fingerprint(),
+        installation_fingerprint(first.installation_id())
+    );
+}
+
+#[test]
+fn a_damaged_record_never_mints_a_new_identity() {
+    let backend = Shared::default();
+    backend.store(b"{}").unwrap();
+    let err = InstallationIdentity::load_or_create(backend.again()).unwrap_err();
+    assert!(matches!(err, InstallationError::Corrupt), "{err}");
+    assert_eq!(backend.load().unwrap().unwrap(), b"{}");
+}
+
+#[test]
+fn the_directory_form_keeps_its_record() {
+    let dir = std::env::temp_dir().join(format!("tamga-identity-{}", uuid::Uuid::now_v7()));
+    let first = InstallationIdentity::in_directory(&dir).unwrap();
+    let second = InstallationIdentity::in_directory(&dir).unwrap();
+    assert_eq!(first.installation_id(), second.installation_id());
+    assert!(dir.join("installation-identity-rust-v1.bin").is_file());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn activation_claims_the_installation_scheme() {
+    let server = MockServer::start().await;
+    let identity = InstallationIdentity::load_or_create(Shared::default()).unwrap();
+
+    // Only the create request matters here; it is answered with a refusal.
+    let _ = client(&server)
+        .activate_machine(LICENSE, &identity, Default::default(), None, false)
+        .await;
+
+    let sent = &bodies(&server).await[0]["data"]["attributes"];
+    assert_eq!(sent["fingerprint"], identity.fingerprint());
+    assert_eq!(
+        sent["metadata"]["fingerprint"],
+        serde_json::json!({ "scheme": "tamga-install-v1", "source": "installation-id" })
+    );
+}
+
+#[tokio::test]
+async fn the_heartbeat_sends_and_stores_the_sequence() {
+    let server = MockServer::start().await;
+    beats(&server, "s1", "ENROLLED").await;
+    beats(&server, "s2", "OK").await;
+    beats(&server, "o1", "SOMETHING_NEW").await;
+    let backend = Shared::default();
+    let identity = InstallationIdentity::load_or_create(backend.again()).unwrap();
+    let client = client(&server);
+
+    let first = client
+        .ping_heartbeat_with_sequence(MACHINE, &identity)
+        .await
+        .unwrap();
+    assert_eq!(first.status, Some(HeartbeatSequenceStatus::Enrolled));
+
+    // Another handle over the same record, as after a restart of a component.
+    let reopened = InstallationIdentity::load_or_create(backend.again()).unwrap();
+    client
+        .ping_heartbeat_with_sequence(MACHINE, &reopened)
+        .await
+        .unwrap();
+    // Another machine must not be sent this one's sequence.
+    let third = client
+        .ping_heartbeat_with_sequence(OTHER_MACHINE, &identity)
+        .await
+        .unwrap();
+    assert_eq!(
+        third.status,
+        Some(HeartbeatSequenceStatus::Unrecognized(
+            "SOMETHING_NEW".into()
+        ))
+    );
+
+    let sent = bodies(&server).await;
+    assert!(sent[0]["meta"]["sequence"].is_null());
+    assert_eq!(sent[1]["meta"]["sequence"], "s1");
+    assert!(sent[2]["meta"]["sequence"].is_null());
+    let boot = sent[0]["meta"]["boot"].as_str().unwrap();
+    assert_eq!(boot.len(), 32);
+    assert_eq!(sent[1]["meta"]["boot"], boot);
+}
+
+#[tokio::test]
+async fn a_sequence_that_cannot_be_stored_is_reported_with_the_answer() {
+    let server = MockServer::start().await;
+    beats(&server, "s1", "ENROLLED").await;
+    let backend = Shared::default();
+    let identity = InstallationIdentity::load_or_create(backend.again()).unwrap();
+    backend
+        .fail_store
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let err = client(&server)
+        .ping_heartbeat_with_sequence(MACHINE, &identity)
+        .await
+        .unwrap_err();
+
+    match err {
+        InstallationError::SequenceNotStored { heartbeat, .. } => {
+            assert_eq!(heartbeat.machine.id, MACHINE);
+        }
+        other => panic!("{other}"),
+    }
+}
+
+#[tokio::test]
+async fn the_plain_heartbeat_still_has_no_body() {
+    let server = MockServer::start().await;
+    beats(&server, "s1", "ENROLLED").await;
+
+    client(&server).ping_heartbeat(MACHINE).await.unwrap();
+
+    assert!(server.received_requests().await.unwrap()[0].body.is_empty());
+}
+
+#[tokio::test]
+async fn the_environment_header_is_sent_only_when_set() {
+    let server = MockServer::start().await;
+    let plain = client(&server);
+    let scoped = client(&server).with_environment("sandbox");
+
+    let _ = plain.ping_heartbeat(MACHINE).await;
+    let _ = scoped.ping_heartbeat(MACHINE).await;
+    let _ = scoped.with_environment("").ping_heartbeat(MACHINE).await;
+
+    let sent = server.received_requests().await.unwrap();
+    let header = |i: usize| {
+        sent[i]
+            .headers
+            .get("Tamga-Environment")
+            .map(|v| v.to_str().unwrap().to_owned())
+    };
+    assert_eq!(header(0), None);
+    assert_eq!(header(1), Some("sandbox".to_owned()));
+    assert_eq!(header(2), None);
+}

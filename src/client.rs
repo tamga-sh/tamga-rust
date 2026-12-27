@@ -88,6 +88,8 @@ mod signed;
 
 use crate::fingerprint::FingerprintInput;
 
+mod download;
+
 /// Configuration for a [`Client`].
 ///
 /// Build via [`ClientConfig::builder`]. `account_id` and `host` are always
@@ -343,6 +345,11 @@ pub struct Client {
     /// patch release, and none of them redirects today, so tightening their
     /// behaviour is not this change's to make.
     pub(crate) no_redirect_http: reqwest::Client,
+    /// For streaming artifact downloads: no total timeout, which would cut off
+    /// a large file, but a bound on connecting and on each stall; no redirects.
+    download_http: reqwest::Client,
+    /// The `Tamga-Environment` value. See [`Client::with_environment`].
+    environment: Option<String>,
     pub(crate) config: ClientConfig,
 }
 
@@ -362,11 +369,34 @@ impl Client {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(crate::TamgaError::http)?;
+        let download_http = reqwest::Client::builder()
+            .connect_timeout(config.timeout)
+            .read_timeout(config.timeout)
+            .user_agent(concat!("tamga-rust/", env!("CARGO_PKG_VERSION")))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(crate::TamgaError::http)?;
         Ok(Client {
             http,
             no_redirect_http,
+            download_http,
+            environment: None,
             config,
         })
+    }
+
+    /// Makes every account request act in one environment, by sending
+    /// `Tamga-Environment: <id-or-code>`. An empty string sends no header.
+    ///
+    /// Environments are an EE feature: a CE server answers `402 EE_REQUIRED`,
+    /// an unknown value `400 ENVIRONMENT_INVALID`, and a credential that may
+    /// not enter the environment `403 ENVIRONMENT_FORBIDDEN`. A value that is
+    /// not a legal header makes every request fail with a transport error. The
+    /// header is never sent to the presigned URL of an artifact download.
+    #[must_use]
+    pub fn with_environment(mut self, environment: impl Into<String>) -> Self {
+        self.environment = Some(environment.into()).filter(|e| !e.is_empty());
+        self
     }
 
     /// Builds a request against `{base_url}{path}`, applying the configured
@@ -408,6 +438,9 @@ impl Client {
         );
         if let Some(otp) = otp {
             builder = builder.header("Tamga-OTP", otp);
+        }
+        if let Some(environment) = &self.environment {
+            builder = builder.header("Tamga-Environment", environment);
         }
         builder
     }
@@ -1270,6 +1303,70 @@ impl Client {
             None,
         )
         .await
+    }
+
+    /// [`Self::ping_heartbeat`] with a heartbeat sequence, which lets the
+    /// server detect a copied installation.
+    ///
+    /// Sends the sequence stored for this machine (`null` the first time) and a
+    /// boot nonce that is random per process and never stored. The returned
+    /// sequence is stored **before** this returns. Concurrent calls on one
+    /// identity run one after the other.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::installation::InstallationError::SequenceNotStored`] when the
+    /// server accepted the heartbeat but the new value could not be stored;
+    /// otherwise the request's or the storage's error.
+    pub async fn ping_heartbeat_with_sequence(
+        &self,
+        machine_id: uuid::Uuid,
+        identity: &crate::installation::InstallationIdentity,
+    ) -> Result<crate::installation::HeartbeatSequence, crate::installation::InstallationError>
+    {
+        #[derive(serde::Deserialize, Default)]
+        struct Meta {
+            sequence: Option<String>,
+            sequence_status: Option<String>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Envelope {
+            data: crate::models::machine::MachineResource,
+            #[serde(default)]
+            meta: Option<Meta>,
+        }
+
+        let _turn = identity.ping_lock().await;
+        let body = serde_json::json!({ "meta": {
+            "sequence": identity.sequence_for(machine_id)?,
+            "boot": crate::installation::boot_nonce()?,
+        }});
+        let method = reqwest::Method::POST;
+        let path = format!("/machines/{machine_id}/actions/ping-heartbeat");
+        let builder = self
+            .request(method.clone(), &path, None)
+            .header(reqwest::header::CONTENT_TYPE, "application/vnd.api+json")
+            .json(&body);
+        let response = self.send_with_retry(builder, &method, &path).await?;
+        if !response.status().is_success() {
+            return Err(Self::api_error(response).await.into());
+        }
+        let envelope: Envelope = response.json().await.map_err(crate::TamgaError::http)?;
+        let meta = envelope.meta.unwrap_or_default();
+        let heartbeat = crate::installation::HeartbeatSequence {
+            machine: envelope.data,
+            status: meta.sequence_status.map(Into::into),
+        };
+        // A server without sequences answers none: keep what is stored.
+        if let Some(sequence) = meta.sequence {
+            if let Err(source) = identity.store_sequence(machine_id, &sequence) {
+                return Err(crate::installation::InstallationError::SequenceNotStored {
+                    heartbeat: Box::new(heartbeat),
+                    source,
+                });
+            }
+        }
+        Ok(heartbeat)
     }
 
     /// `POST /machines/{machine_id}/actions/reset-heartbeat` — no body,
@@ -2733,8 +2830,7 @@ impl Client {
     /// buffer is dropped.
     ///
     /// To stream to disk instead, or to download something larger than fits
-    /// in memory, call [`Self::artifact_download_url`] and fetch the URL
-    /// yourself — with an unauthenticated client.
+    /// in memory, use [`Self::download_artifact_to_path`].
     ///
     /// # Timeout
     ///
@@ -2746,10 +2842,9 @@ impl Client {
     /// # Integrity
     ///
     /// The bytes are **not** checked against
-    /// [`crate::models::artifact::ArtifactAttributes::checksum`]. No algorithm is declared on the
-    /// wire — the server only infers one from the string's shape — so
-    /// verifying here would mean guessing, and a guessed pass is worse than
-    /// no check. Verify against your own upload-side convention.
+    /// [`crate::models::artifact::ArtifactAttributes::checksum`]. Use
+    /// [`Self::download_artifact_to`] or
+    /// [`Self::download_artifact_to_path`], which stream and verify.
     ///
     /// # Errors
     ///
@@ -2840,6 +2935,114 @@ impl Client {
             body.extend_from_slice(&chunk);
         }
         Ok(body)
+    }
+
+    /// Streams an artifact into `sink`, verifying its size and checksum, and
+    /// returns the artifact.
+    ///
+    /// The presigned URL is fetched with no credential and no
+    /// `Tamga-Environment` header, and no redirect is followed. There is no
+    /// total time limit; the client timeout bounds connecting and each stall.
+    ///
+    /// ⚠️ `sink` receives bytes **before** they are verified. Only `Ok` means
+    /// they are the artifact; on any error discard what was written.
+    /// [`Self::download_artifact_to_path`] does that for you. Writes are
+    /// synchronous.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::error::ArtifactDownloadError::ChecksumUnavailable`] when the
+    /// artifact has no SHA-256, SHA-384 or SHA-512 checksum (nothing is
+    /// downloaded), `ChecksumMismatch`, `SizeMismatch`, `Write`, and the errors
+    /// of [`Self::download_artifact`].
+    pub async fn download_artifact_to<W: std::io::Write + ?Sized>(
+        &self,
+        artifact_id: uuid::Uuid,
+        ttl: Option<std::time::Duration>,
+        sink: &mut W,
+    ) -> Result<crate::models::artifact::ArtifactResource, crate::error::ArtifactDownloadError>
+    {
+        use crate::error::ArtifactDownloadError as E;
+
+        let artifact = self.artifact_download_url(artifact_id, ttl).await?;
+        let url = artifact
+            .attributes
+            .redirect_url
+            .as_deref()
+            .ok_or(E::MissingRedirectUrl)?;
+        let url = reqwest::Url::parse(url).map_err(|_| E::MalformedRedirectUrl)?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(E::UnsupportedRedirectScheme {
+                scheme: url.scheme().to_string(),
+            });
+        }
+        let mut digest = download::Digest::expecting(artifact.attributes.checksum.as_deref())
+            .ok_or(E::ChecksumUnavailable)?;
+        let size = artifact
+            .attributes
+            .filesize
+            .and_then(|size| u64::try_from(size).ok());
+
+        let mut response = self
+            .download_http
+            .get(url)
+            .send()
+            .await
+            .map_err(|err| E::Fetch(crate::error::scrub_url(err)))?;
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(E::StorageStatus {
+                status: response.status().as_u16(),
+            });
+        }
+        let mut received = 0u64;
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|err| E::Fetch(crate::error::scrub_url(err)))?
+        {
+            received = received.saturating_add(chunk.len() as u64);
+            if let Some(expected) = size.filter(|expected| received > *expected) {
+                return Err(E::SizeMismatch { expected, received });
+            }
+            digest.update(&chunk);
+            sink.write_all(&chunk).map_err(E::Write)?;
+        }
+        if let Some(expected) = size.filter(|expected| received != *expected) {
+            return Err(E::SizeMismatch { expected, received });
+        }
+        if !digest.matches() {
+            return Err(E::ChecksumMismatch);
+        }
+        sink.flush().map_err(E::Write)?;
+        Ok(artifact)
+    }
+
+    /// [`Self::download_artifact_to`] into a file. The bytes go to a temporary
+    /// file next to `path`, which replaces `path` only after verification; on
+    /// any failure (or if the future is dropped) the temporary file is removed
+    /// and an existing `path` is untouched.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::download_artifact_to`].
+    pub async fn download_artifact_to_path(
+        &self,
+        artifact_id: uuid::Uuid,
+        ttl: Option<std::time::Duration>,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<crate::models::artifact::ArtifactResource, crate::error::ArtifactDownloadError>
+    {
+        use crate::error::ArtifactDownloadError as E;
+
+        let path = path.as_ref();
+        let (temp, mut file) = download::TempFile::beside(path).map_err(E::Write)?;
+        let artifact = self
+            .download_artifact_to(artifact_id, ttl, &mut file)
+            .await?;
+        file.sync_all().map_err(E::Write)?;
+        drop(file);
+        temp.persist(path).map_err(E::Write)?;
+        Ok(artifact)
     }
 
     // ── Health ───────────────────────────────────────────────────────────

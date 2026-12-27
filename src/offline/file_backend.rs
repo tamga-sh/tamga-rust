@@ -64,6 +64,13 @@ impl FileStateBackend {
         }
     }
 
+    /// [`Self::in_dir`] with another file name, for the installation identity.
+    pub(crate) fn named(dir: impl AsRef<Path>, file_name: &str) -> Self {
+        let mut backend = Self::in_dir(dir);
+        backend.path = backend.dir.join(file_name);
+        backend
+    }
+
     /// The platform's default directory for (account, product): Linux
     /// `$XDG_DATA_HOME/tamga/<account>/<product>/` (fallback
     /// `~/.local/share/...`), macOS `~/Library/Application Support/tamga/...`,
