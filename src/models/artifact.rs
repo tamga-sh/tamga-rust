@@ -64,7 +64,12 @@ pub struct ArtifactResource {
 pub struct ArtifactAttributes {
     /// Filename as uploaded, e.g. `"acme-2.0.0-x86_64.tar.gz"`.
     pub filename: String,
-    /// MIME type, when the uploader set one.
+    /// The owning release's ID (wire name `releaseId`). `None` only if the
+    /// server sends none.
+    #[serde(default)]
+    pub release_id: Option<uuid::Uuid>,
+    /// The artifact's file type key (`bin`, `tar.gz`, `oci`, …), not a MIME
+    /// type, when the uploader set one.
     pub filetype: Option<String>,
     /// Size in bytes, when known.
     ///
@@ -121,7 +126,8 @@ mod tests {
             "id": "01926b3e-0000-7000-8000-000000000000",
             "attributes": {
                 "filename": "acme-2.0.0-x86_64.tar.gz",
-                "filetype": "application/gzip",
+                "releaseId": "01926b3e-1111-7000-8000-000000000000",
+                "filetype": "tar.gz",
                 "filesize": 1048576,
                 "checksum": "d41d8cd98f00b204e9800998ecf8427e",
                 "platform": "linux",
@@ -144,6 +150,22 @@ mod tests {
         let r: ArtifactResource = serde_json::from_value(full_attributes_json()).unwrap();
         assert_eq!(r.attributes.created.to_string(), "2026-01-01T00:00:00Z");
         assert_eq!(r.attributes.updated.to_string(), "2026-01-02T00:00:00Z");
+    }
+
+    #[test]
+    fn decodes_the_release_id_and_tolerates_its_absence() {
+        let r: ArtifactResource = serde_json::from_value(full_attributes_json()).unwrap();
+        assert_eq!(
+            r.attributes.release_id,
+            Some("01926b3e-1111-7000-8000-000000000000".parse().unwrap())
+        );
+        let mut json = full_attributes_json();
+        json["attributes"]
+            .as_object_mut()
+            .unwrap()
+            .remove("releaseId");
+        let r: ArtifactResource = serde_json::from_value(json).unwrap();
+        assert_eq!(r.attributes.release_id, None);
     }
 
     #[test]

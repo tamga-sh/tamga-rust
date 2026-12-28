@@ -2610,6 +2610,85 @@ impl Client {
         Ok(UpgradeCheck::Available(Box::new(envelope.data)))
     }
 
+    // ── Releases ─────────────────────────────────────────────────────────
+
+    /// `GET /releases` — one page of releases, **offset** paginated
+    /// (`page[number]`/`page[size]`, with `meta.page`); advance with
+    /// [`crate::models::page::OffsetPage::next_page_number`].
+    ///
+    /// A licence key sees only the releases it may reach, and `total` counts
+    /// only those.
+    pub async fn list_releases(
+        &self,
+        opts: ListReleasesOptions,
+    ) -> Result<
+        crate::models::page::OffsetPage<crate::models::release::ReleaseResource>,
+        crate::TamgaError,
+    > {
+        #[derive(serde::Deserialize)]
+        struct Envelope {
+            data: Vec<crate::models::release::ReleaseResource>,
+            meta: Meta,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct Meta {
+            page: crate::models::page::OffsetPageMeta,
+        }
+
+        let path = "/releases";
+        let mut builder = self.request(reqwest::Method::GET, path, None);
+        if let Some(number) = opts.page_number {
+            builder = builder.query(&[("page[number]", number.to_string())]);
+        }
+        if let Some(size) = opts.page_size {
+            builder = builder.query(&[("page[size]", size.to_string())]);
+        }
+        if let Some(product_id) = opts.product_id {
+            builder = builder.query(&[("filter[product]", product_id.to_string())]);
+        }
+        if let Some(channel) = opts.channel {
+            builder = builder.query(&[("filter[channel]", channel)]);
+        }
+        if let Some(status) = opts.status {
+            builder = builder.query(&[("filter[status]", status)]);
+        }
+
+        let response = self
+            .send_with_retry(builder, &reqwest::Method::GET, path)
+            .await?;
+        if !response.status().is_success() {
+            return Err(Self::api_error(response).await);
+        }
+        let envelope: Envelope = response.json().await?;
+        Ok(crate::models::page::OffsetPage {
+            items: envelope.data,
+            page: envelope.meta.page,
+        })
+    }
+
+    /// `GET /releases/{release_id}` — one release.
+    pub async fn get_release(
+        &self,
+        release_id: uuid::Uuid,
+    ) -> Result<crate::models::release::ReleaseResource, crate::TamgaError> {
+        #[derive(serde::Deserialize)]
+        struct Envelope {
+            data: crate::models::release::ReleaseResource,
+        }
+
+        let path = format!("/releases/{release_id}");
+        let builder = self.request(reqwest::Method::GET, &path, None);
+        let response = self
+            .send_with_retry(builder, &reqwest::Method::GET, &path)
+            .await?;
+        if !response.status().is_success() {
+            return Err(Self::api_error(response).await);
+        }
+        let envelope: Envelope = response.json().await?;
+        Ok(envelope.data)
+    }
+
     // ── Artifacts ────────────────────────────────────────────────────────
     //
     // `Role::LicenseToken` already carried `artifact.read`, so the listing and
@@ -3190,6 +3269,22 @@ pub struct MachineActivation {
     /// The distinction is not cosmetic: an adopted machine is never rolled
     /// back, because this call did not create it.
     pub reused: bool,
+}
+
+/// Filters and page of [`Client::list_releases`]. `None` leaves a parameter
+/// out.
+#[derive(Debug, Clone, Default)]
+pub struct ListReleasesOptions {
+    /// `filter[product]`.
+    pub product_id: Option<uuid::Uuid>,
+    /// `filter[channel]`, e.g. `"stable"`.
+    pub channel: Option<String>,
+    /// `filter[status]`: `DRAFT`, `PUBLISHED` or `YANKED`.
+    pub status: Option<String>,
+    /// `page[number]`, 1-based. Defaults to 1 server-side.
+    pub page_number: Option<i64>,
+    /// `page[size]`. Defaults to 25 server-side and is clamped to 100.
+    pub page_size: Option<i64>,
 }
 
 /// Which release [`Client::check_for_upgrade`] is asking about.

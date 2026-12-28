@@ -9,7 +9,7 @@
 //! | Style | Request | Response | Used by |
 //! |---|---|---|---|
 //! | Keyset (synthetic cursor) | `limit`, `page[after]` | bare `{data: […]}`, no metadata | [`crate::Client::list_components`], [`crate::Client::list_machine_processes`] |
-//! | Offset | `page[number]`, `page[size]` | `{data: […], meta: {page: {number, size, total, totalPages}}}` | [`crate::Client::list_machines`] |
+//! | Offset | `page[number]`, `page[size]` | `{data: […], meta: {page: {number, size, total, totalPages}}}` | [`crate::Client::list_machines`], [`crate::Client::list_releases`] |
 //!
 //! The keyset routes are the SDK-facing nested sub-collections; they are
 //! hand-written queries that return no page metadata at all, so "is this page
@@ -18,8 +18,8 @@
 //! top-level collections, which run through the server's shared list-query
 //! layer and do report a total.
 //!
-//! `GET /machines` is the only route this crate calls that is offset
-//! paginated. Handing it a `page[after]` cursor is not an error — the
+//! `GET /machines` and `GET /releases` are the routes this crate calls that are
+//! offset paginated. Handing either a `page[after]` cursor is not an error — the
 //! parameter is simply ignored, and the first page comes back forever, which
 //! is exactly the failure mode `page[after]` already has on the entitlements
 //! listing (see [`crate::Client::list_entitlements`]) but arrived at from the

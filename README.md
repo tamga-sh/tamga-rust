@@ -471,6 +471,13 @@ licence's machine limit then caps how many run at once; leave room in it for
 rolling deploys and call `delete_machine` on shutdown. A lease does not identify
 an installation: a copy is simply another seat.
 
+## Releases and updates
+
+`list_releases` reads one page of releases (`page[number]`/`page[size]`,
+filtered by product, channel and status) and `get_release` reads one. A licence
+key sees only the releases it may reach. An artifact names its release in
+`release_id`.
+
 ## Verified artifact downloads
 
 ```rust,ignore
@@ -481,7 +488,10 @@ The bytes are streamed to a temporary file beside the target and moved into
 place only when the recorded size and the SHA-256, SHA-384 or SHA-512 checksum
 match; otherwise the temporary file is removed and the call returns a typed
 `ArtifactDownloadError`. An artifact with no usable checksum is not downloaded.
-No credential or environment header reaches the presigned URL.
+No credential or environment header reaches the presigned URL. Downloading an
+artifact whose upload is not finished fails with `ARTIFACT_NOT_READY`
+(`TamgaError::is_artifact_not_ready`) for vendor credentials and `404` for
+everyone else.
 `download_artifact_to` writes into any `std::io::Write`, which receives bytes
 **before** they are verified: discard them on any error. `download_artifact`
 (in memory) does not verify.
@@ -1267,8 +1277,9 @@ never on the bytes of a signature.
   refuses to distinguish them on purpose — a denial would leak that a version
   the caller cannot have is out there. Report it as *no update available*,
   never as *you are on the latest version*.
-- `Client::list_machines` is offset paginated (`page[number]`/`page[size]`,
-  with a `meta.page` total) while every other listing here is keyset. It has no
+- `Client::list_machines` and `Client::list_releases` are offset paginated
+  (`page[number]`/`page[size]`, with a `meta.page` total) while every other
+  listing here is keyset. The machine listing has no
   `page[after]`, and no `filter[fingerprint]` either — `filter[q]` is a
   substring search across name/hostname/fingerprint, so
   `Client::find_machine_by_fingerprint` narrows with it and then matches
