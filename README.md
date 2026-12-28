@@ -536,7 +536,9 @@ The bytes are streamed to a temporary file beside the target and moved into
 place only when the recorded size and the SHA-256, SHA-384 or SHA-512 checksum
 match; otherwise the temporary file is removed and the call returns a typed
 `ArtifactDownloadError`. An artifact with no usable checksum is not downloaded.
-No credential or environment header reaches the presigned URL. Downloading an
+No credential or environment header reaches the presigned URL, which is valid
+for 300 seconds by default and never longer with a licence key; vendor and
+product tokens may ask for up to a week. Downloading an
 artifact whose upload is not finished fails with `ARTIFACT_NOT_READY`
 (`TamgaError::is_artifact_not_ready`) for vendor credentials and `404` for
 everyone else.

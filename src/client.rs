@@ -2881,8 +2881,11 @@ impl Client {
     /// is not available: `TamgaError` is public and not `#[non_exhaustive]`,
     /// so that would be a breaking change.
     ///
-    /// `None` leaves the server's own 300s default in place. Sub-second
-    /// precision is truncated — the parameter is whole seconds on the wire.
+    /// `None` leaves the server's own 300s default in place. For a licence key
+    /// (or an anonymous caller) the URL is valid for at most 300 seconds
+    /// whatever `ttl` asks for; vendor and product tokens may ask for up to a
+    /// week. Sub-second precision is truncated — the parameter is whole seconds
+    /// on the wire.
     ///
     /// # A `403` here is not necessarily an auth misconfiguration
     ///
