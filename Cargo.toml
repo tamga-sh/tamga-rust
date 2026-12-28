@@ -41,11 +41,12 @@ hardware-fingerprint = [
 # --- Transport ---
 # `default-features = false` so the `rustls-tls`/`native-tls` crate features above
 # actually select the TLS backend instead of reqwest's own default (native-tls).
-reqwest = { version = "0.12", default-features = false, features = ["json"] }
-# `time` only, for the rate-limit backoff sleep. reqwest already requires tokio,
+reqwest = { version = "0.12.4", default-features = false, features = ["json"] }
+# `time` for the rate-limit backoff sleep, `sync` to serialise heartbeats. reqwest already requires tokio,
 # so this pulls in nothing new — it just makes the dependency explicit instead
 # of reaching through another crate's tree.
-tokio = { version = "1", default-features = false, features = ["time"] }
+# `rt` for the blocking thread that holds the installation record's lock.
+tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.157"
 thiserror = "2"

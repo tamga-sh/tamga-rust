@@ -219,6 +219,7 @@ pub mod client;
 pub mod crypto;
 pub mod error;
 pub mod fingerprint;
+pub mod installation;
 pub mod models;
 pub mod offline;
 pub mod proof_v3;

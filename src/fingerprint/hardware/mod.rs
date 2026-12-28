@@ -431,14 +431,14 @@ impl fmt::Debug for HardwareFingerprint {
 
 impl From<&HardwareFingerprint> for FingerprintInput {
     fn from(fingerprint: &HardwareFingerprint) -> Self {
-        FingerprintInput::detected(fingerprint.value.clone(), fingerprint.metadata())
+        FingerprintInput::described(fingerprint.value.clone(), fingerprint.metadata())
     }
 }
 
 impl From<HardwareFingerprint> for FingerprintInput {
     fn from(fingerprint: HardwareFingerprint) -> Self {
         let descriptor = fingerprint.metadata();
-        FingerprintInput::detected(fingerprint.value, descriptor)
+        FingerprintInput::described(fingerprint.value, descriptor)
     }
 }
 

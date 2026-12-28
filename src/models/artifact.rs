@@ -75,12 +75,9 @@ pub struct ArtifactAttributes {
     pub filesize: Option<i64>,
     /// Integrity checksum, when the uploader supplied one.
     ///
-    /// Free-form: the algorithm is not declared anywhere on the wire. The
-    /// server itself only *infers* it from the string's length and character
-    /// set (`artifacts/model.rs::infer_checksum_algorithm`), so this crate
-    /// does not verify downloaded bytes against it — guessing an algorithm
-    /// and reporting a pass would be worse than not checking. Verify it
-    /// against whatever convention your upload side actually uses.
+    /// The algorithm is not declared on the wire; it follows from the
+    /// encoding and length (SHA-256, SHA-384 or SHA-512, hex or base64), which
+    /// is how [`crate::Client::download_artifact_to`] verifies it.
     pub checksum: Option<String>,
     /// Target platform, e.g. `"darwin"`, `"linux"`, `"win32"`.
     pub platform: Option<String>,

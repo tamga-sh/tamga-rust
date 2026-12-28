@@ -220,9 +220,9 @@ client
 
 **Custom fingerprint** (`tamga::fingerprint::compute`). You choose the
 components yourself and pass the resulting string to `activate_machine`. Use it
-where the machine has no stable hardware identity of its own: containers and
-Kubernetes (use a deployment id), auto-scaled fleets, CI runners, and per-user
-licensing. A hardware read inside a container sees the host's SMBIOS, or
+where the machine has no stable hardware identity of its own: auto-scaled
+fleets, CI runners and per-user licensing (for containers see "Licensing in
+containers"). A hardware read inside a container sees the host's SMBIOS, or
 nothing, and would give every container on a host one seat.
 
 Either way, activation writes a descriptor to the machine's
@@ -405,6 +405,103 @@ Run the bundled example to see what a machine yields:
 ```bash
 cargo run --example machine_fingerprint -- <account-uuid>
 ```
+
+## Licensing in containers
+
+A container has no usable hardware identifier: what it exposes changes on every
+redeploy, or is the same in every copy of an image. Pick by whether anything
+survives a redeploy.
+
+**With persistent storage: an installation identity.** A random id, generated
+once, kept where the application's data is:
+
+```rust,ignore
+use tamga::installation::InstallationIdentity;
+
+let identity = InstallationIdentity::in_directory("/var/lib/myapp/tamga")?;
+client
+    .activate_machine(license_id, &identity, Default::default(), None, true)
+    .await?;
+// On a restart the machine already exists:
+// client.find_machine_by_fingerprint(license_id, identity.fingerprint())
+
+// every third of the heartbeat window
+let beat = client.ping_heartbeat_with_sequence(machine_id, &identity).await?;
+```
+
+To keep the record in your database instead, implement
+`tamga::offline::StateBackend` and use `InstallationIdentity::load_or_create`,
+with a record of its own.
+
+**The heartbeat sequence.** Each sequenced heartbeat presents the value the
+previous answer returned, with a boot nonce that is random per process and never
+stored. The new value is persisted before the call returns. A clone is detected
+by *conflicts*: a value that was already used (`DUPLICATE`) or an older one
+(`REGRESSED`), presented by a process other than the one that advanced it.
+Different processes taking turns is not a conflict. The first conflict makes the
+machine `SUSPECTED`, sustained conflicts make it `CONFIRMED`, and `SUSPECTED`
+clears by itself after the policy's grace period without new ones. `beat.status`
+says what the server made of the call. Restoring a backup can raise a conflict
+too. `ping_heartbeat` without an identity behaves as before.
+
+**What a detected clone does.** `CLONE_DETECTED` appears only on a validation
+scoped to the fingerprint, under a policy with `clone_response = RESTRICT`. This
+version decodes it as `ValidationCode::Unknown("CLONE_DETECTED")` (a new variant
+would be a breaking change). Deleting a `CONFIRMED` machine with a licence key is
+refused with `409 CLONE_STATUS_LOCKED`, and the dead-heartbeat cull does not
+remove it either.
+
+**Replicas.** Give every replica its own record (a per-replica volume, such as a
+StatefulSet claim), so each is a machine of its own. Several processes may share
+one identity only through shared storage with a working lock, which keeps the
+sequence consistent: the backend's lock is held across each heartbeat (on a
+blocking thread; a sharer of the directory form waits up to 120 s, one of a
+`MemoryStateBackend` up to 10 s). That needs
+a file system whose locks the sharing processes all see, or a `StateBackend`
+whose `lock` really excludes them. *Copies* of a record are what gets detected.
+
+`load_or_create` and `in_directory` block on the lock and the file; from async
+code call them through `tokio::task::spawn_blocking`.
+
+**Without persistent storage: a lease.** Use
+`InstallationIdentity::load_or_create(MemoryStateBackend::new())`, so each
+process start is a new identity, and a policy that requires heartbeats and
+deactivates dead machines (`require_heartbeat`, `DEACTIVATE_DEAD`). The
+licence's machine limit then caps how many run at once; leave room in it for
+rolling deploys and call `delete_machine` on shutdown. A lease does not identify
+an installation: a copy is simply another seat.
+
+## Verified artifact downloads
+
+```rust,ignore
+client.download_artifact_to_path(artifact_id, None, "update.bin").await?;
+```
+
+The bytes are streamed to a temporary file beside the target and moved into
+place only when the recorded size and the SHA-256, SHA-384 or SHA-512 checksum
+match; otherwise the temporary file is removed and the call returns a typed
+`ArtifactDownloadError`. An artifact with no usable checksum is not downloaded.
+No credential or environment header reaches the presigned URL.
+`download_artifact_to` writes into any `std::io::Write`, which receives bytes
+**before** they are verified: discard them on any error. `download_artifact`
+(in memory) does not verify.
+
+## Environments (EE)
+
+`Client::new(config)?.with_environment("sandbox")` sends `Tamga-Environment` on
+every account request. A CE server answers `402 EE_REQUIRED`.
+
+## Live server tests
+
+`cargo test --test live_installation -- --ignored` activates a machine with an
+installation identity, sends two sequenced heartbeats and deactivates it. It
+needs a running server, is ignored in a plain `cargo test`, and fails unless all
+of `TAMGA_TEST_URL`, `TAMGA_TEST_ACCOUNT` and `TAMGA_TEST_LICENSE_KEY` (a licence
+with a free machine seat) are set.
+
+The licence's policy must allow licence-key authentication
+(`authentication_strategy` `LICENSE` or `MIXED`); the server's default, `TOKEN`,
+answers `401 LICENSE_NOT_ALLOWED`.
 
 ## Secure integration checklist
 
