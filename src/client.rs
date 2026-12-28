@@ -331,7 +331,8 @@ pub struct Client {
     pub(crate) http: reqwest::Client,
     /// Identical to `http` except that it follows **no** redirects.
     ///
-    /// Used only by [`Client::artifact_download_url`]. That route answers
+    /// Used by [`Client::artifact_download_url`] and by
+    /// [`Client::download_artifact`]'s storage request. The API route answers
     /// `303 See Other` to a presigned storage URL unless asked not to, and
     /// `reqwest`'s default policy follows up to 10 redirects — carrying this
     /// client's `Authorization` header along whenever the hop stays on the
@@ -2573,9 +2574,38 @@ impl Client {
     /// the product's distribution-strategy gate runs before any of the
     /// release logic, so a non-`Open` product answers `401`/`403` to a caller
     /// whose credential it does not accept.
+    ///
+    /// ⚠️ Without a [`UpgradeQuery::constraint`] the server offers **patch
+    /// releases only** (`~x.y.z` of `version`): a client on `1.2.0` is not told
+    /// about `1.3.0`. Pass for example `>=1.0.0` to widen it. `version` is
+    /// plain semver; a `v` prefix is `422 INVALID_VERSION`.
     pub async fn check_for_upgrade(
         &self,
         query: UpgradeQuery,
+    ) -> Result<UpgradeCheck, crate::TamgaError> {
+        self.upgrade_check(query, None).await
+    }
+
+    /// [`Self::check_for_upgrade`] narrowed to one package's container image:
+    /// `package` is the package key.
+    ///
+    /// With [`UpgradeQuery::filetype`] `"oci"` the check offers releases that
+    /// bind a container image, and `platform` is `os[/arch[/variant]]`
+    /// (`linux`, `linux/arm64`, `linux/arm/v7`; a part left out matches any,
+    /// and it is checked only for multi-platform images). The constraint rule
+    /// of [`Self::check_for_upgrade`] applies.
+    pub async fn check_for_package_upgrade(
+        &self,
+        query: UpgradeQuery,
+        package: &str,
+    ) -> Result<UpgradeCheck, crate::TamgaError> {
+        self.upgrade_check(query, Some(package)).await
+    }
+
+    async fn upgrade_check(
+        &self,
+        query: UpgradeQuery,
+        package: Option<&str>,
     ) -> Result<UpgradeCheck, crate::TamgaError> {
         #[derive(serde::Deserialize)]
         struct Envelope {
@@ -2595,6 +2625,9 @@ impl Client {
         if let Some(constraint) = query.constraint {
             builder = builder.query(&[("constraint", constraint)]);
         }
+        if let Some(package) = package {
+            builder = builder.query(&[("package", package)]);
+        }
 
         let response = self
             .send_with_retry(builder, &reqwest::Method::GET, path)
@@ -2607,6 +2640,85 @@ impl Client {
         }
         let envelope: Envelope = response.json().await?;
         Ok(UpgradeCheck::Available(Box::new(envelope.data)))
+    }
+
+    // ── Releases ─────────────────────────────────────────────────────────
+
+    /// `GET /releases` — one page of releases, **offset** paginated
+    /// (`page[number]`/`page[size]`, with `meta.page`); advance with
+    /// [`crate::models::page::OffsetPage::next_page_number`].
+    ///
+    /// A licence key sees only the releases it may reach, and `total` counts
+    /// only those.
+    pub async fn list_releases(
+        &self,
+        opts: ListReleasesOptions,
+    ) -> Result<
+        crate::models::page::OffsetPage<crate::models::release::ReleaseResource>,
+        crate::TamgaError,
+    > {
+        #[derive(serde::Deserialize)]
+        struct Envelope {
+            data: Vec<crate::models::release::ReleaseResource>,
+            meta: Meta,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct Meta {
+            page: crate::models::page::OffsetPageMeta,
+        }
+
+        let path = "/releases";
+        let mut builder = self.request(reqwest::Method::GET, path, None);
+        if let Some(number) = opts.page_number {
+            builder = builder.query(&[("page[number]", number.to_string())]);
+        }
+        if let Some(size) = opts.page_size {
+            builder = builder.query(&[("page[size]", size.to_string())]);
+        }
+        if let Some(product_id) = opts.product_id {
+            builder = builder.query(&[("filter[product]", product_id.to_string())]);
+        }
+        if let Some(channel) = opts.channel {
+            builder = builder.query(&[("filter[channel]", channel)]);
+        }
+        if let Some(status) = opts.status {
+            builder = builder.query(&[("filter[status]", status)]);
+        }
+
+        let response = self
+            .send_with_retry(builder, &reqwest::Method::GET, path)
+            .await?;
+        if !response.status().is_success() {
+            return Err(Self::api_error(response).await);
+        }
+        let envelope: Envelope = response.json().await?;
+        Ok(crate::models::page::OffsetPage {
+            items: envelope.data,
+            page: envelope.meta.page,
+        })
+    }
+
+    /// `GET /releases/{release_id}` — one release.
+    pub async fn get_release(
+        &self,
+        release_id: uuid::Uuid,
+    ) -> Result<crate::models::release::ReleaseResource, crate::TamgaError> {
+        #[derive(serde::Deserialize)]
+        struct Envelope {
+            data: crate::models::release::ReleaseResource,
+        }
+
+        let path = format!("/releases/{release_id}");
+        let builder = self.request(reqwest::Method::GET, &path, None);
+        let response = self
+            .send_with_retry(builder, &reqwest::Method::GET, &path)
+            .await?;
+        if !response.status().is_success() {
+            return Err(Self::api_error(response).await);
+        }
+        let envelope: Envelope = response.json().await?;
+        Ok(envelope.data)
     }
 
     // ── Artifacts ────────────────────────────────────────────────────────
@@ -2769,8 +2881,11 @@ impl Client {
     /// is not available: `TamgaError` is public and not `#[non_exhaustive]`,
     /// so that would be a breaking change.
     ///
-    /// `None` leaves the server's own 300s default in place. Sub-second
-    /// precision is truncated — the parameter is whole seconds on the wire.
+    /// `None` leaves the server's own 300s default in place. For a licence key
+    /// (or an anonymous caller) the URL is valid for at most 300 seconds
+    /// whatever `ttl` asks for; vendor and product tokens may ask for up to a
+    /// week. Sub-second precision is truncated — the parameter is whole seconds
+    /// on the wire.
     ///
     /// # A `403` here is not necessarily an auth misconfiguration
     ///
@@ -2815,8 +2930,8 @@ impl Client {
     /// Fetches an artifact's bytes: [`Self::artifact_download_url`], then an
     /// **unauthenticated** GET of the presigned URL.
     ///
-    /// The second request deliberately goes through `self.http` directly
-    /// rather than through this client's request builder, so it carries no
+    /// The second request deliberately bypasses this client's request builder
+    /// and follows no redirect, so it carries no
     /// `Authorization` header and no `?token=` parameter — the same
     /// deliberate exception [`Self::health`] makes, for a different reason.
     /// Handing a Tamga credential to a storage host is the failure this
@@ -2892,11 +3007,11 @@ impl Client {
             }
         }
 
-        // `self.http` carries the timeout and User-Agent but no credential:
-        // auth is applied per-request in `Self::request`, which this
-        // deliberately bypasses.
+        // Carries the timeout and User-Agent but no credential: auth is applied
+        // per-request in `Self::request`, which this deliberately bypasses. A
+        // redirect from the storage host is an error, not followed.
         let response = self
-            .http
+            .no_redirect_http
             .get(parsed)
             .send()
             .await
@@ -3191,6 +3306,22 @@ pub struct MachineActivation {
     pub reused: bool,
 }
 
+/// Filters and page of [`Client::list_releases`]. `None` leaves a parameter
+/// out.
+#[derive(Debug, Clone, Default)]
+pub struct ListReleasesOptions {
+    /// `filter[product]`.
+    pub product_id: Option<uuid::Uuid>,
+    /// `filter[channel]`, e.g. `"stable"`.
+    pub channel: Option<String>,
+    /// `filter[status]`: `DRAFT`, `PUBLISHED` or `YANKED`.
+    pub status: Option<String>,
+    /// `page[number]`, 1-based. Defaults to 1 server-side.
+    pub page_number: Option<i64>,
+    /// `page[size]`. Defaults to 25 server-side and is clamped to 100.
+    pub page_size: Option<i64>,
+}
+
 /// Which release [`Client::check_for_upgrade`] is asking about.
 ///
 /// `product_id`, `platform`, `filetype` and `version` are all required by the
@@ -3199,17 +3330,19 @@ pub struct MachineActivation {
 pub struct UpgradeQuery {
     /// The product whose releases to search. Not the licence id.
     pub product_id: uuid::Uuid,
-    /// Target platform string, as the product's releases are published for.
+    /// Target platform string, as the product's releases are published for;
+    /// `os[/arch[/variant]]` for images.
     pub platform: String,
-    /// Target artifact filetype.
+    /// Target artifact file type key (`bin`, `tar.gz`, `oci`, …), not a MIME
+    /// type.
     pub filetype: String,
     /// The version currently installed — the baseline "newer than" is
     /// measured against.
     pub version: String,
     /// Optional release channel to stay within.
     pub channel: Option<String>,
-    /// Optional version constraint narrowing what counts as an acceptable
-    /// upgrade.
+    /// Version constraint saying what counts as an acceptable upgrade, e.g.
+    /// `>=1.0.0`. `None` means patch releases only.
     pub constraint: Option<String>,
 }
 

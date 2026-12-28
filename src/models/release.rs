@@ -1,5 +1,6 @@
 //! `ReleaseResource` — the `releases` JSON:API resource returned by the
-//! auto-update check.
+//! auto-update check, [`crate::Client::list_releases`] and
+//! [`crate::Client::get_release`].
 //!
 //! ⚠️ **This resource's attributes are camelCase**, unlike every other
 //! resource in this crate. The server's `ReleaseAttributes` carries

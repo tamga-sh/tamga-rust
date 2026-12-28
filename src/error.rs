@@ -808,6 +808,13 @@ impl TamgaError {
         self.code() == Some("SIGNING_KEY_MISSING")
     }
 
+    /// Whether this is the server's `409 ARTIFACT_NOT_READY`: the artifact has
+    /// no finished upload, so it cannot be downloaded. Only vendor credentials
+    /// are told this; anyone else gets `404`. Arrives on [`TamgaError::Api`].
+    pub fn is_artifact_not_ready(&self) -> bool {
+        self.code() == Some("ARTIFACT_NOT_READY")
+    }
+
     /// Whether this is the server's `422 BODY_INVALID`: a validate-key request
     /// body was rejected (unknown member, wrong type, invalid JSON, or a
     /// missing JSON content type). Classified by the code, not the status: the
