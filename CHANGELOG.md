@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.0](https://github.com/tamga-sh/tamga-rust/compare/v0.10.0...v0.11.0) - 2026-12-28
+
+### Features
+
+- Add verified downloads, installation identity and heartbeat sequence ([#95](https://github.com/tamga-sh/tamga-rust/pull/95)) (b60fa2c)
+
+- Add release listing and reads and the package upgrade check for container images ([#97](https://github.com/tamga-sh/tamga-rust/pull/97)) (910bb0a)
+
+
+
 ## [0.10.0](https://github.com/tamga-sh/tamga-rust/compare/v0.9.1...v0.10.0) - 2026-12-15
 
 ### Bug Fixes
