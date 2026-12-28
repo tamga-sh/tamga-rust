@@ -114,6 +114,26 @@ async fn a_storage_refusal_or_redirect_is_not_the_artifact() {
 }
 
 #[tokio::test]
+async fn the_in_memory_download_does_not_follow_a_storage_redirect() {
+    let server = MockServer::start().await;
+    let url = format!("{}/blob?sig=secret", server.uri());
+    hand_out(&server, &url, Some(SHA256_HEX), Some(23)).await;
+    let redirect = ResponseTemplate::new(302).insert_header("Location", "/elsewhere");
+    Mock::given(path("/blob"))
+        .respond_with(redirect)
+        .mount(&server)
+        .await;
+    Mock::given(path("/elsewhere"))
+        .respond_with(payload())
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let result = client(&server).download_artifact(ID, None, 1024).await;
+    assert!(matches!(result, Err(E::StorageStatus { status: 302 })));
+}
+
+#[tokio::test]
 async fn the_file_appears_only_when_it_verifies() {
     let dir = std::env::temp_dir().join(format!("tamga-download-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir_all(&dir).unwrap();

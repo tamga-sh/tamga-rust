@@ -331,7 +331,8 @@ pub struct Client {
     pub(crate) http: reqwest::Client,
     /// Identical to `http` except that it follows **no** redirects.
     ///
-    /// Used only by [`Client::artifact_download_url`]. That route answers
+    /// Used by [`Client::artifact_download_url`] and by
+    /// [`Client::download_artifact`]'s storage request. The API route answers
     /// `303 See Other` to a presigned storage URL unless asked not to, and
     /// `reqwest`'s default policy follows up to 10 redirects — carrying this
     /// client's `Authorization` header along whenever the hop stays on the
@@ -2815,8 +2816,8 @@ impl Client {
     /// Fetches an artifact's bytes: [`Self::artifact_download_url`], then an
     /// **unauthenticated** GET of the presigned URL.
     ///
-    /// The second request deliberately goes through `self.http` directly
-    /// rather than through this client's request builder, so it carries no
+    /// The second request deliberately bypasses this client's request builder
+    /// and follows no redirect, so it carries no
     /// `Authorization` header and no `?token=` parameter — the same
     /// deliberate exception [`Self::health`] makes, for a different reason.
     /// Handing a Tamga credential to a storage host is the failure this
@@ -2892,11 +2893,11 @@ impl Client {
             }
         }
 
-        // `self.http` carries the timeout and User-Agent but no credential:
-        // auth is applied per-request in `Self::request`, which this
-        // deliberately bypasses.
+        // Carries the timeout and User-Agent but no credential: auth is applied
+        // per-request in `Self::request`, which this deliberately bypasses. A
+        // redirect from the storage host is an error, not followed.
         let response = self
-            .http
+            .no_redirect_http
             .get(parsed)
             .send()
             .await
