@@ -478,6 +478,54 @@ filtered by product, channel and status) and `get_release` reads one. A licence
 key sees only the releases it may reach. An artifact names its release in
 `release_id`.
 
+The update check offers **patch releases only** (`~x.y.z` of the version you
+send) unless you pass a `constraint`; `>=1.0.0` widens it. `version` is plain
+semver (a `v` prefix is `422 INVALID_VERSION`), and `NoUpdateOffered` (`204`)
+means nothing newer is available to you. Pick the file by platform, arch and
+status, never the first one in the list:
+
+```rust,ignore
+let query = UpgradeQuery {
+    product_id,
+    platform: "linux".to_string(),
+    filetype: "tar.gz".to_string(),
+    version: "1.2.0".to_string(),
+    channel: None,
+    constraint: Some(">=1.0.0".to_string()),
+};
+if let UpgradeCheck::Available(release) = client.check_for_upgrade(query).await? {
+    let artifacts = client
+        .list_release_artifacts(release.id, Some(100), None)
+        .await?;
+    let wanted = artifacts.iter().find(|a| {
+        a.attributes.platform.as_deref() == Some("linux")
+            && a.attributes.arch.as_deref() == Some("x86_64")
+            && a.attributes.status == "UPLOADED"
+    });
+    if let Some(artifact) = wanted {
+        client
+            .download_artifact_to_path(artifact.id, None, "update.tar.gz")
+            .await?;
+    }
+}
+```
+
+For container images, ask with `filetype` `"oci"` and, to narrow to one package,
+its key. `platform` is `os[/arch[/variant]]`. The answer is a release; pull its
+tag from the registry.
+
+```rust,ignore
+let query = UpgradeQuery {
+    product_id,
+    platform: "linux/amd64".to_string(),
+    filetype: "oci".to_string(),
+    version: "1.2.0".to_string(),
+    channel: None,
+    constraint: Some(">=1.0.0".to_string()),
+};
+let update = client.check_for_package_upgrade(query, "api").await?;
+```
+
 ## Verified artifact downloads
 
 ```rust,ignore

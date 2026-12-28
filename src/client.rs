@@ -2574,9 +2574,38 @@ impl Client {
     /// the product's distribution-strategy gate runs before any of the
     /// release logic, so a non-`Open` product answers `401`/`403` to a caller
     /// whose credential it does not accept.
+    ///
+    /// ⚠️ Without a [`UpgradeQuery::constraint`] the server offers **patch
+    /// releases only** (`~x.y.z` of `version`): a client on `1.2.0` is not told
+    /// about `1.3.0`. Pass for example `>=1.0.0` to widen it. `version` is
+    /// plain semver; a `v` prefix is `422 INVALID_VERSION`.
     pub async fn check_for_upgrade(
         &self,
         query: UpgradeQuery,
+    ) -> Result<UpgradeCheck, crate::TamgaError> {
+        self.upgrade_check(query, None).await
+    }
+
+    /// [`Self::check_for_upgrade`] narrowed to one package's container image:
+    /// `package` is the package key.
+    ///
+    /// With [`UpgradeQuery::filetype`] `"oci"` the check offers releases that
+    /// bind a container image, and `platform` is `os[/arch[/variant]]`
+    /// (`linux`, `linux/arm64`, `linux/arm/v7`; a part left out matches any,
+    /// and it is checked only for multi-platform images). The constraint rule
+    /// of [`Self::check_for_upgrade`] applies.
+    pub async fn check_for_package_upgrade(
+        &self,
+        query: UpgradeQuery,
+        package: &str,
+    ) -> Result<UpgradeCheck, crate::TamgaError> {
+        self.upgrade_check(query, Some(package)).await
+    }
+
+    async fn upgrade_check(
+        &self,
+        query: UpgradeQuery,
+        package: Option<&str>,
     ) -> Result<UpgradeCheck, crate::TamgaError> {
         #[derive(serde::Deserialize)]
         struct Envelope {
@@ -2595,6 +2624,9 @@ impl Client {
         }
         if let Some(constraint) = query.constraint {
             builder = builder.query(&[("constraint", constraint)]);
+        }
+        if let Some(package) = package {
+            builder = builder.query(&[("package", package)]);
         }
 
         let response = self
@@ -3295,17 +3327,19 @@ pub struct ListReleasesOptions {
 pub struct UpgradeQuery {
     /// The product whose releases to search. Not the licence id.
     pub product_id: uuid::Uuid,
-    /// Target platform string, as the product's releases are published for.
+    /// Target platform string, as the product's releases are published for;
+    /// `os[/arch[/variant]]` for images.
     pub platform: String,
-    /// Target artifact filetype.
+    /// Target artifact file type key (`bin`, `tar.gz`, `oci`, …), not a MIME
+    /// type.
     pub filetype: String,
     /// The version currently installed — the baseline "newer than" is
     /// measured against.
     pub version: String,
     /// Optional release channel to stay within.
     pub channel: Option<String>,
-    /// Optional version constraint narrowing what counts as an acceptable
-    /// upgrade.
+    /// Version constraint saying what counts as an acceptable upgrade, e.g.
+    /// `>=1.0.0`. `None` means patch releases only.
     pub constraint: Option<String>,
 }
 

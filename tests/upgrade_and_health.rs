@@ -118,6 +118,35 @@ async fn optional_channel_and_constraint_are_sent_only_when_set() {
 }
 
 #[tokio::test]
+async fn the_package_check_names_the_package() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/accounts/acc-123/releases/actions/upgrade"))
+        .and(query_param("filetype", "oci"))
+        .and(query_param("platform", "linux/amd64"))
+        .and(query_param("constraint", ">=1.0.0"))
+        .and(query_param("package", "api"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let outcome = test_client(&mock_server)
+        .check_for_package_upgrade(
+            UpgradeQuery {
+                platform: "linux/amd64".to_string(),
+                filetype: "oci".to_string(),
+                constraint: Some(">=1.0.0".to_string()),
+                ..upgrade_query(uuid::Uuid::from_u128(1))
+            },
+            "api",
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, UpgradeCheck::NoUpdateOffered));
+}
+
+#[tokio::test]
 async fn a_suspended_licence_is_a_403_not_a_no_update_answer() {
     // The third outcome, and it is deliberately not folded into 204: a
     // suspension is the licence's own state, not information about a release.
